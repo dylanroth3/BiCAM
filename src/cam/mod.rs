@@ -1,0 +1,9852 @@
+//! A small CAM system for flat (2.5D) parts: drawing geometry in, operations
+//! on it, G-code out.
+//!
+//! Tool offsets are not worked out curve by curve. The selected shapes are
+//! turned into a distance map (how far every point is from the nearest edge,
+//! negative inside) and a path at a tool radius from the part is simply the
+//! line on that map where the distance equals the radius. That holds for any
+//! shape, with islands, without special cases; its accuracy is a small
+//! fraction of the map's cell.
+
+pub mod collide;
+pub mod dxf;
+pub mod import;
+pub mod mesh;
+pub mod nest;
+pub mod offsets;
+pub mod order;
+pub mod features;
+pub mod feeds;
+pub mod machine;
+pub mod subs;
+pub mod text;
+pub mod torch;
+pub mod output;
+pub mod probe;
+pub mod recreate;
+pub mod step;
+pub mod turn;
+pub mod wire;
+
+use crate::stock::ToolKind;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// A run of points: a closed outline, or an open line.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Chain {
+    pub pts: Vec<[f64; 2]>,
+    pub closed: bool,
+}
+
+impl Chain {
+    /// Signed area: positive when the points run counter-clockwise.
+    pub fn area(&self) -> f64 {
+        let n = self.pts.len();
+        (0..n).map(|i| self.pts[i][0] * self.pts[(i + 1) % n][1] - self.pts[(i + 1) % n][0] * self.pts[i][1]).sum::<f64>() / 2.0
+    }
+
+    pub fn bounds(&self) -> Option<([f64; 2], [f64; 2])> {
+        bounds_of(self.pts.iter().copied())
+    }
+
+    /// Distance from `p` to the nearest point on the chain.
+    pub fn distance(&self, p: [f64; 2]) -> f64 {
+        let n = self.pts.len();
+        let last = if self.closed { n } else { n.saturating_sub(1) };
+        let mut best = f64::MAX;
+        for i in 0..last {
+            best = best.min(seg_dist2(p, self.pts[i], self.pts[(i + 1) % n]));
+        }
+        if n == 1 {
+            best = (p[0] - self.pts[0][0]).powi(2) + (p[1] - self.pts[0][1]).powi(2);
+        }
+        best.sqrt()
+    }
+}
+
+fn bounds_of(pts: impl Iterator<Item = [f64; 2]>) -> Option<([f64; 2], [f64; 2])> {
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    let mut any = false;
+    for p in pts {
+        any = true;
+        for a in 0..2 {
+            lo[a] = lo[a].min(p[a]);
+            hi[a] = hi[a].max(p[a]);
+        }
+    }
+    any.then_some((lo, hi))
+}
+
+fn seg_dist2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 < 1e-18 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0) };
+    let (ex, ey) = (p[0] - a[0] - t * dx, p[1] - a[1] - t * dy);
+    ex * ex + ey * ey
+}
+
+/// A place to drill: the centre of a circle, or a point.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Hole {
+    pub at: [f64; 2],
+    /// 0 for a bare point.
+    pub diameter: f64,
+    /// The circle's outline among the chains.
+    pub chain: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Geometry {
+    pub chains: Vec<Chain>,
+    pub holes: Vec<Hole>,
+    /// Things worth telling the user about the import.
+    pub notes: Vec<String>,
+    /// The 3D model the drawing was taken from, if it came from one.
+    #[serde(default)]
+    pub model: Option<mesh::Mesh>,
+    /// The stock's footprint, once the part has been placed: what facing covers.
+    #[serde(default)]
+    pub stock_xy: Option<([f64; 2], [f64; 2])>,
+    /// The stock's underside and top, once placed.
+    #[serde(default)]
+    pub stock_z: Option<(f64, f64)>,
+}
+
+impl Geometry {
+    // ---- drawing: shapes added by size and place ------------------------------------------
+
+    /// Points round a circle, close enough together to be within 5 microns of it.
+    fn round(c: [f64; 2], r: f64, from: f64, sweep: f64) -> Vec<[f64; 2]> {
+        let whole = ((std::f64::consts::PI / (1.0 - (0.005 / r.max(0.01)).min(0.5)).acos()).ceil() as usize).clamp(24, 720);
+        let n = ((whole as f64 * sweep.abs() / std::f64::consts::TAU).ceil() as usize).max(2);
+        (0..=n).map(|k| { let a = from + sweep * k as f64 / n as f64; [c[0] + r * a.cos(), c[1] + r * a.sin()] }).collect()
+    }
+
+    /// A rectangle from its lower left corner, with its corners rounded if a radius is given. Returns the outline's number.
+    pub fn add_rect(&mut self, at: [f64; 2], size: [f64; 2], corner: f64) -> usize {
+        let (w, h) = (size[0].abs().max(1e-6), size[1].abs().max(1e-6));
+        let r = corner.clamp(0.0, w.min(h) / 2.0);
+        let mut pts = Vec::new();
+        if r < 1e-6 {
+            pts = vec![at, [at[0] + w, at[1]], [at[0] + w, at[1] + h], [at[0], at[1] + h]];
+        } else {
+            use std::f64::consts::FRAC_PI_2;
+            for (k, c) in [[at[0] + w - r, at[1] + r], [at[0] + w - r, at[1] + h - r], [at[0] + r, at[1] + h - r], [at[0] + r, at[1] + r]].into_iter().enumerate() {
+                pts.extend(Self::round(c, r, (k as f64 - 1.0) * FRAC_PI_2, FRAC_PI_2));
+            }
+            pts.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9);
+        }
+        self.chains.push(Chain { pts, closed: true });
+        self.chains.len() - 1
+    }
+
+    /// A circle, which is also a hole that can be drilled or milled.
+    pub fn add_circle(&mut self, centre: [f64; 2], diameter: f64) -> usize {
+        let mut pts = Self::round(centre, (diameter / 2.0).max(1e-3), 0.0, std::f64::consts::TAU);
+        pts.pop();
+        self.chains.push(Chain { pts, closed: true });
+        self.holes.push(Hole { at: centre, diameter: diameter.max(2e-3), chain: Some(self.chains.len() - 1) });
+        self.chains.len() - 1
+    }
+
+    /// A slot with round ends: from the middle of one end to the middle of the other, so wide.
+    pub fn add_slot(&mut self, from: [f64; 2], to: [f64; 2], width: f64) -> usize {
+        let r = (width / 2.0).max(1e-3);
+        let along = (to[1] - from[1]).atan2(to[0] - from[0]);
+        let mut pts = Self::round(to, r, along - std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        pts.extend(Self::round(from, r, along + std::f64::consts::FRAC_PI_2, std::f64::consts::PI));
+        self.chains.push(Chain { pts, closed: true });
+        self.chains.len() - 1
+    }
+
+    /// A regular polygon: so many sides, so far across its flats, turned by an angle (degrees).
+    pub fn add_polygon(&mut self, centre: [f64; 2], sides: usize, across: f64, turned: f64) -> usize {
+        let n = sides.clamp(3, 360);
+        let r = (across / 2.0).max(1e-3) / (std::f64::consts::PI / n as f64).cos();
+        let pts = (0..n).map(|k| { let a = turned.to_radians() + std::f64::consts::TAU * (k as f64 + 0.5) / n as f64; [centre[0] + r * a.cos(), centre[1] + r * a.sin()] }).collect();
+        self.chains.push(Chain { pts, closed: true });
+        self.chains.len() - 1
+    }
+
+    /// A line through points, closed back to its start or left open.
+    pub fn add_line(&mut self, pts: Vec<[f64; 2]>, closed: bool) -> Option<usize> {
+        (pts.len() >= 2).then(|| {
+            self.chains.push(Chain { closed: closed && pts.len() > 2, pts });
+            self.chains.len() - 1
+        })
+    }
+
+    /// A point: somewhere to drill.
+    pub fn add_point(&mut self, at: [f64; 2]) {
+        self.holes.push(Hole { at, diameter: 0.0, chain: None });
+    }
+
+    /// Holes evenly spaced round a circle: so many, of a size, the first at an angle (degrees).
+    pub fn add_bolt_circle(&mut self, centre: [f64; 2], pitch_dia: f64, count: usize, hole: f64, first: f64) {
+        for k in 0..count.clamp(1, 360) {
+            let a = first.to_radians() + std::f64::consts::TAU * k as f64 / count.clamp(1, 360) as f64;
+            let at = [centre[0] + pitch_dia / 2.0 * a.cos(), centre[1] + pitch_dia / 2.0 * a.sin()];
+            if hole > 1e-6 { self.add_circle(at, hole); } else { self.add_point(at); }
+        }
+    }
+
+    /// Lettering to engrave: single strokes, `height` high, the foot of its
+    /// first character at `at`, turned by an angle (degrees). Returns the
+    /// numbers of the lines it made and how many characters had no letter.
+    pub fn add_text(&mut self, text: &str, at: [f64; 2], height: f64, turned: f64) -> (Vec<usize>, usize) {
+        let (strokes, missing) = text::strokes(text, height);
+        let (sin, cos) = turned.to_radians().sin_cos();
+        let mut made = Vec::with_capacity(strokes.len());
+        for stroke in strokes {
+            // (a letter that comes back to where it began, like an O, is still a line to follow, not an outline to pocket)
+            self.chains.push(Chain { pts: stroke.iter().map(|q| [at[0] + q[0] * cos - q[1] * sin, at[1] + q[0] * sin + q[1] * cos]).collect(), closed: false });
+            made.push(self.chains.len() - 1);
+        }
+        (made, missing)
+    }
+
+    // ---- drawing: changing what is there ---------------------------------------------------
+
+    /// Take an outline away. The outlines after it move up one: returns what
+    /// each old number has become, for whatever referred to them.
+    pub fn remove_chain(&mut self, index: usize) -> Vec<Option<usize>> {
+        let n = self.chains.len();
+        if index >= n {
+            return (0..n).map(Some).collect();
+        }
+        self.chains.remove(index);
+        self.holes.retain(|h| h.chain != Some(index));
+        for h in &mut self.holes {
+            if let Some(c) = h.chain.as_mut().filter(|c| **c > index) {
+                *c -= 1;
+            }
+        }
+        (0..n).map(|k| if k == index { None } else { Some(if k > index { k - 1 } else { k }) }).collect()
+    }
+
+    /// Move, turn, scale or mirror one outline. `m` takes each of its points to where it goes.
+    pub fn transform_chain(&mut self, index: usize, m: impl Fn([f64; 2]) -> [f64; 2], scale: f64, mirrored: bool) {
+        let Some(c) = self.chains.get_mut(index) else { return };
+        for p in &mut c.pts {
+            *p = m(*p);
+        }
+        if mirrored {
+            // (a mirror turns it inside out: keep it going the same way round)
+            c.pts.reverse();
+        }
+        for h in self.holes.iter_mut().filter(|h| h.chain == Some(index)) {
+            h.at = m(h.at);
+            h.diameter *= scale.abs();
+        }
+    }
+
+    /// A copy of a closed outline, bigger all round by `by` (smaller if negative). Returns the new outlines' numbers.
+    pub fn offset_chain(&mut self, index: usize, by: f64) -> Vec<usize> {
+        let Some(c) = self.chains.get(index).filter(|c| c.closed).cloned() else { return Vec::new() };
+        let Some(field) = Field::new(&[&c], by.abs() + 1.0, RESOLUTION) else { return Vec::new() };
+        let mut made = Vec::new();
+        for line in field.contours(by) {
+            self.chains.push(Chain { pts: simplify(&line.pts, true, 0.002), closed: true });
+            made.push(self.chains.len() - 1);
+        }
+        made
+    }
+
+    /// The corners of an outline: the points where it turns sharply, as
+    /// against the many small turns of a curve drawn as short lines.
+    fn corners(&self, index: usize) -> Vec<usize> {
+        let Some(c) = self.chains.get(index) else { return Vec::new() };
+        let n = c.pts.len();
+        let range = if c.closed { 0..n } else { 1..n.saturating_sub(1) };
+        range
+            .filter(|k| {
+                let (p, v, q) = (c.pts[(k + n - 1) % n], c.pts[*k], c.pts[(k + 1) % n]);
+                let (a, b) = ([v[0] - p[0], v[1] - p[1]], [q[0] - v[0], q[1] - v[1]]);
+                let (la, lb) = (a[0].hypot(a[1]), b[0].hypot(b[1]));
+                la > 1e-9 && lb > 1e-9 && ((a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1])).abs() > 20f64.to_radians()
+            })
+            .collect()
+    }
+
+    /// The corner nearest a place: which outline it is on, and which of its points.
+    pub fn nearest_corner(&self, at: [f64; 2]) -> Option<(usize, usize)> {
+        (0..self.chains.len())
+            .flat_map(|k| self.corners(k).into_iter().map(move |v| (k, v)))
+            .min_by(|a, b| {
+                let d = |x: &(usize, usize)| { let q = self.chains[x.0].pts[x.1]; (q[0] - at[0]).hypot(q[1] - at[1]) };
+                d(a).total_cmp(&d(b))
+            })
+    }
+
+    /// Round the corners of an outline to a radius, or cut them off straight
+    /// (`chamfer`, when `size` is how far along each side the cut begins).
+    /// `only` is one point of the outline to do; without it, every corner
+    /// with room for it. Returns how many were done and how many had no room.
+    pub fn fillet_chain(&mut self, index: usize, size: f64, chamfer: bool, only: Option<usize>) -> (usize, usize) {
+        let corners = self.corners(index);
+        let Some(c) = self.chains.get(index).cloned() else { return (0, 0) };
+        let n = c.pts.len();
+        if size <= 1e-9 || n < 3 {
+            return (0, 0);
+        }
+        let all = only.is_none();
+        let (mut done, mut tight) = (0, 0);
+        let mut pts: Vec<[f64; 2]> = Vec::with_capacity(n + corners.len() * 12);
+        for k in 0..n {
+            let v = c.pts[k];
+            if !corners.contains(&k) || only.is_some_and(|o| o != k) {
+                pts.push(v);
+                continue;
+            }
+            let (p, q) = (c.pts[(k + n - 1) % n], c.pts[(k + 1) % n]);
+            let (la, lb) = ((p[0] - v[0]).hypot(p[1] - v[1]), (q[0] - v[0]).hypot(q[1] - v[1]));
+            let (u1, u2) = ([(p[0] - v[0]) / la, (p[1] - v[1]) / la], [(q[0] - v[0]) / lb, (q[1] - v[1]) / lb]);
+            // the angle the corner is open by, and how far along each side the round begins
+            let open = (u1[0] * u2[0] + u1[1] * u2[1]).clamp(-1.0, 1.0).acos();
+            let along = if chamfer { size } else { size / (open / 2.0).tan() };
+            // (when every corner is done, each side is shared between the corners at its two ends)
+            let room = if all { 0.5 } else { 1.0 };
+            if along > la * room + 1e-9 || along > lb * room + 1e-9 {
+                tight += 1;
+                pts.push(v);
+                continue;
+            }
+            let (t1, t2) = ([v[0] + u1[0] * along, v[1] + u1[1] * along], [v[0] + u2[0] * along, v[1] + u2[1] * along]);
+            if chamfer {
+                pts.extend([t1, t2]);
+            } else {
+                let bis = [u1[0] + u2[0], u1[1] + u2[1]];
+                let lb2 = bis[0].hypot(bis[1]).max(1e-12);
+                let far = size / (open / 2.0).sin();
+                let centre = [v[0] + bis[0] / lb2 * far, v[1] + bis[1] / lb2 * far];
+                let (a1, a2) = ((t1[1] - centre[1]).atan2(t1[0] - centre[0]), (t2[1] - centre[1]).atan2(t2[0] - centre[0]));
+                // the short way round from one side to the other
+                let sweep = (a2 - a1 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+                let mut arc = Self::round(centre, size, a1, sweep);
+                // (exactly on the sides at each end)
+                arc[0] = t1;
+                *arc.last_mut().unwrap() = t2;
+                pts.extend(arc);
+            }
+            done += 1;
+        }
+        pts.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9);
+        if done > 0 {
+            self.chains[index].pts = pts;
+        }
+        (done, tight)
+    }
+
+    /// Cut away the stretch of an outline that a place is on, back to where
+    /// other outlines cross it on either side. A closed outline becomes an
+    /// open line; an open one may become two. Says whether anything was cut.
+    pub fn trim_chain(&mut self, index: usize, at: [f64; 2]) -> bool {
+        let Some(c) = self.chains.get(index).cloned() else { return false };
+        let mut line = c.pts.clone();
+        if c.closed && !line.is_empty() {
+            line.push(line[0]);
+        }
+        if line.len() < 2 {
+            return false;
+        }
+        let lens: Vec<f64> = line.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).collect();
+        let total: f64 = lens.iter().sum();
+        // where along it the other outlines cross
+        let mut cuts: Vec<f64> = Vec::new();
+        let mut gone = 0.0;
+        for (k, w) in line.windows(2).enumerate() {
+            let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+            for (o, other) in self.chains.iter().enumerate().filter(|(o, _)| *o != index) {
+                let m = other.pts.len();
+                let last = if other.closed { m } else { m.saturating_sub(1) };
+                for i in 0..last {
+                    let (a, b) = (other.pts[i], other.pts[(i + 1) % m]);
+                    let e = [b[0] - a[0], b[1] - a[1]];
+                    let det = d[0] * e[1] - d[1] * e[0];
+                    if det.abs() < 1e-12 {
+                        continue;
+                    }
+                    let f = [a[0] - w[0][0], a[1] - w[0][1]];
+                    let (t, u) = ((f[0] * e[1] - f[1] * e[0]) / det, (f[0] * d[1] - f[1] * d[0]) / det);
+                    if (-1e-9..=1.0 + 1e-9).contains(&t) && (-1e-9..=1.0 + 1e-9).contains(&u) {
+                        cuts.push(gone + t.clamp(0.0, 1.0) * lens[k]);
+                    }
+                }
+                let _ = o;
+            }
+            gone += lens[k];
+        }
+        cuts.sort_by(|a, b| a.total_cmp(b));
+        cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+        // where along it the place is
+        let (mut here, mut best, mut gone) = (0.0, f64::MAX, 0.0);
+        for (k, w) in line.windows(2).enumerate() {
+            let d2 = seg_dist2(at, w[0], w[1]);
+            if d2 < best {
+                let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+                let t = if lens[k] > 1e-12 { (((at[0] - w[0][0]) * d[0] + (at[1] - w[0][1]) * d[1]) / (lens[k] * lens[k])).clamp(0.0, 1.0) } else { 0.0 };
+                best = d2;
+                here = gone + t * lens[k];
+            }
+            gone += lens[k];
+        }
+        // the points of the line from one distance along it to another
+        let part = |from: f64, to: f64| -> Vec<[f64; 2]> {
+            let place = |s: f64| {
+                let mut left = s;
+                for (k, l) in lens.iter().enumerate() {
+                    if left <= *l || k + 1 == lens.len() {
+                        let t = if *l > 1e-12 { (left / l).clamp(0.0, 1.0) } else { 0.0 };
+                        return [line[k][0] + (line[k + 1][0] - line[k][0]) * t, line[k][1] + (line[k + 1][1] - line[k][1]) * t];
+                    }
+                    left -= l;
+                }
+                line[0]
+            };
+            let mut out = vec![place(from)];
+            let mut gone = 0.0;
+            for (k, l) in lens.iter().enumerate() {
+                gone += l;
+                if gone > from + 1e-9 && gone < to - 1e-9 {
+                    out.push(line[k + 1]);
+                }
+            }
+            out.push(place(to));
+            out.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9);
+            out
+        };
+        let below = cuts.iter().copied().filter(|s| *s < here - 1e-7).last();
+        let above = cuts.iter().copied().find(|s| *s > here + 1e-7);
+        if c.closed {
+            // round the loop: from the crossing after the place, on past the start, to the one before it
+            let (Some(first), Some(last)) = (cuts.first().copied(), cuts.last().copied()) else { return false };
+            if cuts.len() < 2 {
+                return false;
+            }
+            let (from, to) = (above.unwrap_or(first), below.unwrap_or(last));
+            let mut kept = if from < to { part(from, to) } else { let mut k = part(from, total); k.extend(part(0.0, to)); k };
+            kept.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9);
+            self.chains[index] = Chain { pts: kept, closed: false };
+        } else {
+            let before = below.map(|s| part(0.0, s)).filter(|v| v.len() > 1);
+            let after = above.map(|s| part(s, total)).filter(|v| v.len() > 1);
+            match (before, after) {
+                (None, None) => return false,
+                (Some(a), None) | (None, Some(a)) => self.chains[index].pts = a,
+                (Some(a), Some(b)) => {
+                    self.chains[index].pts = a;
+                    self.chains.push(Chain { pts: b, closed: false });
+                }
+            }
+        }
+        // (what is left of a circle is no longer a hole)
+        self.holes.retain(|h| h.chain != Some(index));
+        true
+    }
+
+    /// Join the open lines whose ends meet (to within `tol`) into longer ones,
+    /// closing any that come back to their own start. Returns what each
+    /// outline's number has become.
+    pub fn join_lines(&mut self, tol: f64) -> Vec<Option<usize>> {
+        let mut map: Vec<Option<usize>> = (0..self.chains.len()).map(Some).collect();
+        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= tol;
+        loop {
+            let open: Vec<usize> = (0..self.chains.len()).filter(|k| !self.chains[*k].closed && self.chains[*k].pts.len() > 1).collect();
+            let mut pair = None;
+            'find: for (x, i) in open.iter().enumerate() {
+                for j in &open[x + 1..] {
+                    let (a, b) = (&self.chains[*i].pts, &self.chains[*j].pts);
+                    // which ends meet: i's end to j's start, i's end to j's end, and so on
+                    let how = if near(a[a.len() - 1], b[0]) { 0 } else if near(a[a.len() - 1], b[b.len() - 1]) { 1 } else if near(a[0], b[b.len() - 1]) { 2 } else if near(a[0], b[0]) { 3 } else { continue };
+                    pair = Some((*i, *j, how));
+                    break 'find;
+                }
+            }
+            let Some((i, j, how)) = pair else { break };
+            let mut b = self.chains.remove(j).pts;
+            let a = &mut self.chains[i].pts;
+            match how {
+                0 => a.extend(b.into_iter().skip(1)),
+                1 => {
+                    b.reverse();
+                    a.extend(b.into_iter().skip(1));
+                }
+                2 => {
+                    b.pop();
+                    b.extend(a.drain(..));
+                    *a = b;
+                }
+                _ => {
+                    b.reverse();
+                    b.pop();
+                    b.extend(a.drain(..));
+                    *a = b;
+                }
+            }
+            for h in &mut self.holes {
+                if let Some(c) = h.chain.as_mut().filter(|c| **c > j) {
+                    *c -= 1;
+                }
+            }
+            for m in map.iter_mut() {
+                *m = match *m {
+                    Some(k) if k == j => Some(i),
+                    Some(k) if k > j => Some(k - 1),
+                    other => other,
+                };
+            }
+        }
+        // a line that has come back to where it began is an outline
+        for c in self.chains.iter_mut().filter(|c| !c.closed && c.pts.len() > 3) {
+            if near(c.pts[0], c.pts[c.pts.len() - 1]) {
+                c.pts.pop();
+                c.closed = true;
+            }
+        }
+        map
+    }
+
+    /// How big an outline is and where: its lower left corner and its size.
+    pub fn chain_box(&self, index: usize) -> Option<([f64; 2], [f64; 2])> {
+        bounds_of(self.chains.get(index)?.pts.iter().copied()).map(|(lo, hi)| (lo, [hi[0] - lo[0], hi[1] - lo[1]]))
+    }
+
+    /// Make everything `k` times the size, about the origin: for a file drawn
+    /// in other units than millimetres.
+    pub fn scale(&mut self, k: f64) {
+        for c in &mut self.chains {
+            for p in &mut c.pts {
+                *p = [p[0] * k, p[1] * k];
+            }
+        }
+        for h in &mut self.holes {
+            h.at = [h.at[0] * k, h.at[1] * k];
+            h.diameter *= k;
+        }
+        if let Some(m) = &mut self.model {
+            for t in &mut m.tris {
+                for p in t.iter_mut() {
+                    *p = [(p[0] as f64 * k) as f32, (p[1] as f64 * k) as f32, (p[2] as f64 * k) as f32];
+                }
+            }
+        }
+    }
+
+    pub fn bounds(&self) -> Option<([f64; 2], [f64; 2])> {
+        bounds_of(self.chains.iter().flat_map(|c| c.pts.iter().copied()).chain(self.holes.iter().map(|h| h.at)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpKind {
+    Face,
+    Contour,
+    Pocket,
+    Drill,
+    /// Follow the surface of a 3D model, pass beside pass.
+    Surface,
+    /// Clear the stock away from round a 3D model, layer by layer.
+    Rough,
+    /// Go round a 3D model at one height after another: for steep walls.
+    Waterline,
+    /// Find the flat, level areas of a 3D model and finish each at its own height.
+    Flats,
+    /// 4-axis: the part turns under the tool, which always points at the axis it turns on.
+    Rotary,
+    /// A touch probe finds a face, an edge or a middle, and can set the work offset from it.
+    Probe,
+    /// The table's tool setter measures the tools and sets their offsets, or checks one is not broken.
+    ToolSet,
+}
+
+impl OpKind {
+    pub const ALL: [OpKind; 9] = [OpKind::Face, OpKind::Contour, OpKind::Pocket, OpKind::Drill, OpKind::Rough, OpKind::Surface, OpKind::Waterline, OpKind::Flats, OpKind::Rotary];
+
+    /// Whether this toolpath works from the 3D model rather than the drawing.
+    pub fn is_3d(self) -> bool {
+        matches!(self, OpKind::Rough | OpKind::Surface | OpKind::Waterline | OpKind::Flats | OpKind::Rotary)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            OpKind::Face => "Face",
+            OpKind::Contour => "Contour",
+            OpKind::Pocket => "Pocket",
+            OpKind::Drill => "Drill",
+            OpKind::Surface => "Surface",
+            OpKind::Rough => "Rough",
+            OpKind::Waterline => "Waterline",
+            OpKind::Flats => "Flats",
+            OpKind::Rotary => "Rotary",
+            OpKind::Probe => "Probe",
+            OpKind::ToolSet => "Set tools",
+        }
+    }
+}
+
+/// What is done at each hole of a Drill toolpath.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HoleCycle {
+    /// Drill, pecking if a peck is set; tap if the tool is a tap.
+    #[default]
+    Auto,
+    /// A shallow start for a drill, with a moment's dwell (G82).
+    Spot,
+    /// A flat-bottomed seat for a screw head, with a dwell to clean the bottom (G82).
+    Counterbore,
+    /// Feed in, feed out (G85).
+    Ream,
+    /// Feed in, stop the spindle, rapid out (G86).
+    Bore,
+    /// Open the hole to size with an end mill: down a spiral, then round at depth.
+    CircleMill,
+    /// Cut a thread with a thread mill: round and up the hole, a pitch a turn.
+    ThreadMill,
+}
+
+/// Who allows for the tool's radius on a Contour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CutComp {
+    /// The program: the path is the middle of the tool, already moved off the outline.
+    #[default]
+    Computed,
+    /// The program, with the control's compensation switched on as well (G41) for a
+    /// small correction: the offset in the control holds only the wear.
+    Wear,
+    /// The control: the path is the outline itself, and the control moves the tool
+    /// off it by the radius it has stored (G41 D..).
+    Control,
+}
+
+/// How a Surface toolpath covers the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Pattern {
+    /// Straight passes side by side.
+    #[default]
+    Passes,
+    /// One spiral out from the middle.
+    Spiral,
+    /// Spokes out from the middle.
+    Radial,
+    /// Passes the same distance apart on the surface itself, in from its edge.
+    Scallop,
+    /// Once along each inside corner.
+    Pencil,
+    /// Passes that change gradually from one chosen line to another.
+    Morph,
+    /// The chosen lines of the drawing, dropped onto the model.
+    Project,
+    /// Passes that follow one chosen line over the surface, each a stepover further from it, or that cross it.
+    Flow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Outside,
+    Inside,
+    /// Tool centre on the line.
+    On,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Op {
+    pub kind: OpKind,
+    pub name: String,
+    pub enabled: bool,
+    /// Tool number, and what the tool is.
+    pub tool: u32,
+    pub tool_name: String,
+    pub diameter: f64,
+    pub tool_kind: ToolKind,
+    /// The chains this operation works on. Empty means all that suit it.
+    pub chains: Vec<usize>,
+    pub side: Side,
+    /// How far below the top of the stock, mm (positive).
+    pub depth: f64,
+    pub step_down: f64,
+    /// Sideways step as a fraction of the tool diameter.
+    pub step_over: f64,
+    pub feed: f64,
+    pub plunge: f64,
+    pub rpm: f64,
+    /// Material left on the walls for a later pass, mm.
+    pub leave: f64,
+    /// Peck depth for drilling; 0 drills in one go.
+    pub peck: f64,
+    /// Rest roughing: the diameter of the tool that roughed before this one.
+    /// Only what that tool could not reach is cut. 0 cuts everything.
+    pub rest_tool: f64,
+    /// A slope, in degrees from level. Surface cuts only where the model is
+    /// flatter than this, Waterline only where it is steeper. 0 cuts everywhere.
+    pub slope: f64,
+    /// The radius on the corner of an end mill (a bull-nose); 0 is a sharp corner.
+    pub corner_radius: f64,
+    /// For a tapered tool: how far its sides lean out from the axis, degrees.
+    /// The tool's diameter is then that of its ball tip. 0 is a straight tool.
+    pub taper: f64,
+    /// Go down along the path at a shallow angle instead of plunging straight in.
+    pub ramp: bool,
+    /// The angle of that ramp, degrees.
+    pub ramp_angle: f64,
+    /// Radius of the arcs a contour is entered and left by; 0 for none.
+    pub lead: f64,
+    /// Between the passes of a 3D toolpath, hop just clear of the model
+    /// instead of going up to the retract height. Safe once the stock has
+    /// been roughed down to the model.
+    pub low_links: bool,
+    /// The tool's cutting length; 0 when not known.
+    pub flute_len: f64,
+    /// From the tip to the face of the holder; 0 when not known.
+    pub stickout: f64,
+    /// Diameter of the holder; 0 when not known.
+    pub holder_dia: f64,
+    /// Length of the holder, from its face to the spindle nose; 0 when not known.
+    pub holder_len: f64,
+    /// Minutes of cutting this tool is good for; 0 uses the job's.
+    pub tool_life: f64,
+    /// Probing: what is measured, where (X, Y), how big it is (a diameter or a width),
+    /// which side the material is on in X and Y (towards plus), how far off the probe
+    /// starts, and whether the work offset is set from the result.
+    pub probe: probe::ProbeKind,
+    pub probe_at: [f64; 2],
+    pub probe_size: f64,
+    pub probe_plus: [bool; 2],
+    pub probe_off: f64,
+    pub probe_set: bool,
+    /// Probing: the tolerance on what is measured (plus or minus; 0 for none), on where its
+    /// middle is (0 for none), the tool whose offset is corrected from the error (0 for none)
+    /// and by how much of it (per cent), and whether the result is printed.
+    pub probe_tol: f64,
+    pub probe_pos: f64,
+    pub probe_tool: u32,
+    pub probe_feedback: f64,
+    pub probe_print: bool,
+    /// Setting tools: measure the diameter of milling cutters as well as every tool's length.
+    pub set_dia: bool,
+    /// Surface, Flow: the passes cross the chosen line in place of following it.
+    pub flow_across: bool,
+    /// Contour and Pocket: step into each sharp inside corner until the tool's edge reaches its point (a dog-bone).
+    pub dogbone: bool,
+    /// Thread milling: a left-hand thread; a thread round a boss in place of one in a hole; and half-circle arcs on and off the thread in place of straight moves.
+    pub thread_left: bool,
+    pub thread_out: bool,
+    pub thread_arc: bool,
+    /// Wire EDM: how many passes (a rough cut and skims), how much each skim takes off, and the length of tab left to hold the slug.
+    pub wire_passes: u32,
+    pub wire_skim: f64,
+    pub wire_tab: f64,
+    /// Wire EDM: the wire leans this many degrees for a tapered wall (0 for upright), its top towards the scrap or towards the part.
+    pub wire_taper: f64,
+    pub wire_lean_scrap: bool,
+    /// Wire EDM: 4-axis, with the wire leaning between two outlines: the first picked is the bottom of the part, the second its top.
+    pub wire_four: bool,
+    /// Wire EDM: no-core. The whole inside of a die opening is eroded away in rings this far apart, so nothing drops out.
+    pub wire_nocore: bool,
+    pub wire_step: f64,
+    /// Wire EDM: what is done at sharp corners; how far before and after one the feed is
+    /// brought down (and how big a loop is); what the feed is brought down to, per cent; how
+    /// long the wire waits; and how sharp a turn counts as a corner, degrees.
+    pub wire_corner: wire::Corner,
+    pub wire_corner_len: f64,
+    pub wire_corner_pct: f64,
+    pub wire_corner_dwell: f64,
+    pub wire_corner_angle: f64,
+    /// Wire EDM: a radius put on the part's sharp inside corners and on its outside ones, and the radius of a round relief cut past its inside corners (which takes the place of a radius there). 0 for none.
+    pub wire_round_in: f64,
+    pub wire_round_out: f64,
+    pub wire_relief: f64,
+    /// Rest machining from what is really left: cut only where the toolpaths
+    /// before this one, as simulated, have left material standing.
+    pub rest_stock: bool,
+    /// How many cutting edges the tool has, for working out its feed.
+    pub flutes: u32,
+    /// A carbide tool (it runs about three times as fast as high-speed steel).
+    pub carbide: bool,
+    /// The direction the tool comes from, on a machine with rotary axes:
+    /// leaned over about X by this many degrees (the A axis) ...
+    pub tilt_a: f64,
+    /// ... then swung about Z by this many (the C axis). 5-axis only.
+    pub turn_c: f64,
+    /// 5-axis surface finishing: lean a ball tool towards square to the
+    /// surface, by up to this many degrees. 0 keeps it upright.
+    pub lean: f64,
+    /// A rotary toolpath in lines along the axis, instead of rings round it.
+    pub along_axis: bool,
+    /// Clear by working outwards from where the tool goes in, a stepover at
+    /// a time, so the sideways cut stays the same, instead of in offset or
+    /// straight passes that begin with a full-width slot.
+    pub adaptive: bool,
+    /// For a Contour run along the line: the width of slot to cut. More than
+    /// the tool's diameter, and the slot is cut trochoidally, the tool going
+    /// round in circles that move along the line a stepover at a time, so it
+    /// never cuts its full width. 0 is a slot as wide as the tool.
+    pub slot_width: f64,
+    /// Clear a Pocket or Rough trochoidally: outwards from where the tool gets
+    /// in, as with `adaptive`, but in circles that step along each pass, so
+    /// every cut is a thin crescent.
+    pub trochoidal: bool,
+    /// Drill: what is done at each hole.
+    pub cycle: HoleCycle,
+    /// Spot and counterbore: how long to dwell at the bottom, seconds.
+    pub dwell: f64,
+    /// Circle and thread milling: the diameter to make (a thread's major
+    /// diameter). 0 takes each circle's own from the drawing.
+    pub hole_dia: f64,
+    /// Thread milling: the pitch.
+    pub pitch: f64,
+    /// Contour: break the top edge with a 90 degree chamfer mill, this wide. 0 for a plain contour.
+    pub chamfer: f64,
+    /// Surface: how the model is covered.
+    pub pattern: Pattern,
+    /// Surface, projected lines: how far below the surface to cut (engraving).
+    pub engrave: f64,
+    /// Contour, Pocket and Drill on a machine with a rotary axis: wrap the
+    /// drawing round a cylinder of this diameter, Y going round it. 0 leaves it flat.
+    pub wrap: f64,
+    /// Contour on a 5-axis machine: lean the tool so its side cuts a wall
+    /// this many degrees off upright (swarf cutting). 0 keeps it upright.
+    pub draft: f64,
+    /// Contour: who allows for the tool's radius.
+    pub comp: CutComp,
+    /// Contour: the included angle of the chamfer mill, degrees.
+    pub chamfer_angle: f64,
+    /// Contour: leave this many tabs holding the part, each so wide and so high above the bottom of the cut.
+    pub tabs: u32,
+    pub tab_width: f64,
+    pub tab_height: f64,
+    /// Repeat a 2D toolpath: so many across and up, this far apart...
+    pub rep_x: u32,
+    pub rep_y: u32,
+    pub rep_dx: f64,
+    pub rep_dy: f64,
+    /// ...and so many times round a point.
+    pub rep_round: u32,
+    pub rep_cx: f64,
+    pub rep_cy: f64,
+    /// Cut a 2D toolpath as its mirror image: 0 not, 1 left for right about the line
+    /// X = `mirror_at`, 2 top for bottom about Y = `mirror_at`. With `mirror_keep`
+    /// the toolpath as drawn is cut as well.
+    pub mirror: u8,
+    pub mirror_at: f64,
+    pub mirror_keep: bool,
+    /// Contour on the line, with a tool that cuts under an overhang (T-slot,
+    /// dovetail, keyseat, saw): it cannot go straight down or come straight up
+    /// in the cut, so it comes in from off the stock at depth and leaves the
+    /// way it came. With `undercut_hole`, the line starts in a hole big enough
+    /// for the tool's head to go down.
+    pub undercut: bool,
+    pub undercut_hole: bool,
+}
+
+impl Default for Op {
+    fn default() -> Self {
+        Self {
+            kind: OpKind::Contour,
+            name: String::new(),
+            enabled: true,
+            tool: 1,
+            tool_name: "6 mm end mill".into(),
+            diameter: 6.0,
+            tool_kind: ToolKind::Flat,
+            chains: Vec::new(),
+            side: Side::Outside,
+            depth: 5.0,
+            step_down: 2.5,
+            step_over: 0.5,
+            feed: 400.0,
+            plunge: 120.0,
+            rpm: 6000.0,
+            leave: 0.0,
+            peck: 0.0,
+            rest_tool: 0.0,
+            slope: 0.0,
+            corner_radius: 0.0,
+            taper: 0.0,
+            ramp: false,
+            ramp_angle: 3.0,
+            lead: 0.0,
+            low_links: false,
+            flute_len: 0.0,
+            stickout: 0.0,
+            holder_dia: 0.0,
+            holder_len: 0.0,
+            tool_life: 0.0,
+            probe: probe::ProbeKind::SurfaceZ,
+            probe_at: [0.0, 0.0],
+            probe_size: 20.0,
+            probe_plus: [true, true],
+            probe_off: 10.0,
+            probe_set: true,
+            probe_tol: 0.0,
+            probe_pos: 0.0,
+            probe_tool: 0,
+            probe_feedback: 100.0,
+            probe_print: false,
+            set_dia: false,
+            flow_across: false,
+            dogbone: false,
+            thread_left: false,
+            thread_out: false,
+            thread_arc: false,
+            wire_passes: 1,
+            wire_skim: 0.01,
+            wire_tab: 0.0,
+            wire_taper: 0.0,
+            wire_lean_scrap: true,
+            wire_four: false,
+            wire_nocore: false,
+            wire_step: 0.2,
+            wire_corner: wire::Corner::Plain,
+            wire_corner_len: 1.0,
+            wire_corner_pct: 50.0,
+            wire_corner_dwell: 0.5,
+            wire_corner_angle: 30.0,
+            wire_round_in: 0.0,
+            wire_round_out: 0.0,
+            wire_relief: 0.0,
+            rest_stock: false,
+            flutes: 2,
+            carbide: true,
+            tilt_a: 0.0,
+            turn_c: 0.0,
+            lean: 0.0,
+            along_axis: false,
+            adaptive: false,
+            trochoidal: false,
+            cycle: HoleCycle::Auto,
+            dwell: 0.5,
+            hole_dia: 0.0,
+            pitch: 1.5,
+            chamfer: 0.0,
+            pattern: Pattern::Passes,
+            engrave: 0.0,
+            wrap: 0.0,
+            draft: 0.0,
+            comp: CutComp::Computed,
+            chamfer_angle: 90.0,
+            tabs: 0,
+            tab_width: 6.0,
+            tab_height: 1.5,
+            rep_x: 1,
+            rep_y: 1,
+            rep_dx: 50.0,
+            rep_dy: 50.0,
+            rep_round: 1,
+            rep_cx: 0.0,
+            rep_cy: 0.0,
+            mirror: 0,
+            mirror_at: 0.0,
+            mirror_keep: false,
+            undercut: false,
+            undercut_hole: false,
+            slot_width: 0.0,
+        }
+    }
+}
+
+impl Op {
+    pub fn new(kind: OpKind) -> Self {
+        let mut op = Op { kind, name: kind.name().to_string(), ..Default::default() };
+        match kind {
+            OpKind::Face => {
+                op.depth = 0.5;
+                op.step_down = 0.5;
+                op.step_over = 0.7;
+            }
+            OpKind::Pocket => op.side = Side::Inside,
+            OpKind::Drill => {
+                op.tool_name = "5 mm drill".into();
+                op.diameter = 5.0;
+                op.tool_kind = ToolKind::Drill;
+                op.depth = 10.0;
+                op.feed = 150.0;
+                op.rpm = 2500.0;
+                op.peck = 2.5;
+            }
+            OpKind::Waterline => {
+                op.tool_name = "6 mm ball mill".into();
+                op.tool_kind = ToolKind::Ball;
+                op.step_down = 0.5;
+                op.feed = 600.0;
+                op.rpm = 10000.0;
+                op.depth = 0.0;
+            }
+            OpKind::Flats => {
+                op.step_over = 0.6;
+                op.depth = 0.0;
+            }
+            OpKind::ToolSet => {
+                // every tool the job uses, unless one is named
+                op.tool = 0;
+                op.tool_name = String::new();
+                op.rpm = 0.0;
+            }
+            OpKind::Probe => {
+                op.tool_name = "6 mm probe".into();
+                op.tool_kind = ToolKind::Probe;
+                op.diameter = 6.0;
+                op.depth = 5.0;
+                op.rpm = 0.0;
+                // to position at, and to touch at
+                op.feed = 3000.0;
+                op.plunge = 100.0;
+            }
+            OpKind::Rotary => {
+                op.tool_name = "6 mm ball mill".into();
+                op.tool_kind = ToolKind::Ball;
+                op.step_over = 0.25;
+                op.feed = 600.0;
+                op.rpm = 10000.0;
+                // the smallest radius to cut to: right down to the model
+                op.depth = 0.0;
+            }
+            OpKind::Rough => {
+                op.step_down = 2.0;
+                op.step_over = 0.5;
+                op.leave = 0.5;
+                op.feed = 800.0;
+                // no limit: all the way down the model
+                op.depth = 0.0;
+            }
+            OpKind::Surface => {
+                op.tool_name = "6 mm ball mill".into();
+                op.tool_kind = ToolKind::Ball;
+                op.step_over = 0.1;
+                op.feed = 600.0;
+                op.rpm = 10000.0;
+                // no limit: all the way down the model
+                op.depth = 0.0;
+            }
+            OpKind::Contour => {}
+        }
+        op
+    }
+}
+
+// ---- setting the job up: stock, where the part sits, what holds it ----------------------
+
+/// Which side of the part faces up at the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Up {
+    Top,
+    Bottom,
+    Front,
+    Back,
+    Left,
+    Right,
+}
+
+impl Up {
+    pub const ALL: [Up; 6] = [Up::Top, Up::Bottom, Up::Front, Up::Back, Up::Left, Up::Right];
+    pub fn name(self) -> &'static str {
+        match self {
+            Up::Top => "Top (as drawn)",
+            Up::Bottom => "Bottom (turned over)",
+            Up::Front => "Front (-Y side up)",
+            Up::Back => "Back (+Y side up)",
+            Up::Left => "Left (-X side up)",
+            Up::Right => "Right (+X side up)",
+        }
+    }
+    /// The rotation that brings this side up: rows are the new X, Y, Z in terms of the old.
+    fn rotation(self) -> [[f64; 3]; 3] {
+        match self {
+            Up::Top => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            // turned over about the Y axis: left and right change places
+            Up::Bottom => [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]],
+            Up::Right => [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
+            Up::Left => [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]],
+            Up::Back => [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+            Up::Front => [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+        }
+    }
+}
+
+/// Where X0 Y0 is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OriginXY {
+    AsDrawn,
+    PartCorner,
+    PartCentre,
+    StockCorner,
+    StockCentre,
+    /// A point picked on the part: `Placement::picked_xy`.
+    Picked,
+}
+
+impl OriginXY {
+    pub const ALL: [OriginXY; 5] = [OriginXY::AsDrawn, OriginXY::PartCorner, OriginXY::PartCentre, OriginXY::StockCorner, OriginXY::StockCentre];
+    pub fn name(self) -> &'static str {
+        match self {
+            OriginXY::AsDrawn => "As drawn",
+            OriginXY::PartCorner => "Part corner (front left)",
+            OriginXY::PartCentre => "Part centre",
+            OriginXY::StockCorner => "Stock corner (front left)",
+            OriginXY::StockCentre => "Stock centre",
+            OriginXY::Picked => "A picked point",
+        }
+    }
+}
+
+/// Where Z0 is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ZeroZ {
+    AsDrawn,
+    StockTop,
+    PartTop,
+    PartBottom,
+    /// Half way up the part: for work turned on a rotary axis.
+    PartCentre,
+    /// The height of a point picked on the part: `Placement::picked_z`.
+    Picked,
+}
+
+impl ZeroZ {
+    pub const ALL: [ZeroZ; 5] = [ZeroZ::AsDrawn, ZeroZ::StockTop, ZeroZ::PartTop, ZeroZ::PartBottom, ZeroZ::PartCentre];
+    pub fn name(self) -> &'static str {
+        match self {
+            ZeroZ::AsDrawn => "As drawn",
+            ZeroZ::StockTop => "Top of the stock",
+            ZeroZ::PartTop => "Top of the part",
+            ZeroZ::PartBottom => "Bottom of the part",
+            ZeroZ::PartCentre => "Middle of the part (rotary axis)",
+            ZeroZ::Picked => "A picked height",
+        }
+    }
+}
+
+/// How the part sits on the machine for one setup.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Placement {
+    pub up: Up,
+    /// Turned about the vertical by this many degrees, counter-clockwise seen from above.
+    pub turn: f64,
+    pub origin: OriginXY,
+    pub zero: ZeroZ,
+    /// The points picked on the part for `OriginXY::Picked` and `ZeroZ::Picked`, where they
+    /// are on the part as it was drawn: they stay on the part however the setup turns it.
+    pub picked_xy: [f64; 3],
+    pub picked_z: [f64; 3],
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self { up: Up::Top, turn: 0.0, origin: OriginXY::AsDrawn, zero: ZeroZ::AsDrawn, picked_xy: [0.0; 3], picked_z: [0.0; 3] }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StockShape {
+    Block,
+    /// A round bar standing upright (along the part's own Z).
+    Round,
+}
+
+/// The material the part is cut from: the part's own size, plus allowances.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StockDef {
+    pub shape: StockShape,
+    /// Extra all round the sides, mm.
+    pub side: f64,
+    /// Extra on top, mm.
+    pub top: f64,
+    /// Extra underneath, mm.
+    pub bottom: f64,
+    /// How thick the part is, for a flat drawing (a model has its own height).
+    pub thickness: f64,
+}
+
+impl Default for StockDef {
+    fn default() -> Self {
+        Self { shape: StockShape::Block, side: 0.0, top: 0.0, bottom: 0.0, thickness: 10.0 }
+    }
+}
+
+/// Something holding the part that the tool must keep away from: a box
+/// standing on the top of the stock.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Clamp {
+    pub name: String,
+    /// Front left corner, as placed.
+    pub at: [f64; 2],
+    pub size: [f64; 2],
+    /// How far it stands above the top of the stock. Less than nothing for a vise jaw whose top is below it.
+    pub height: f64,
+    /// How far it reaches down below the top of the stock: nothing for a strap that sits on the stock,
+    /// the depth of the jaw for a vise or a clamp that holds the stock by its side.
+    pub drop: f64,
+    /// Which vise it is a jaw of: nothing (0) for a clamp on its own. The two jaws of a vise are kept the
+    /// same size and closed on the stock, whichever of them is changed.
+    pub vise: u32,
+    /// For a jaw: the one on the far side of the stock (the moving jaw), and whether the jaws stand to the
+    /// left and right of the stock rather than in front of it and behind.
+    pub far: bool,
+    pub left_right: bool,
+    /// For a jaw: what kind, and how far its step reaches in under the stock.
+    pub jaw: Jaw,
+    pub ledge: f64,
+    /// A fixture: something the stock is mounted on or against, such as a plate under it. The tool may
+    /// come down to its surface, which the stock sits on, but not into it.
+    pub fixture: bool,
+}
+
+/// A clamp, a vise or a fixture kept by name, to put on any job: its sizes without its place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HoldItem {
+    pub name: String,
+    /// The heading it is listed under in the library: "Strap clamps", "Machine vises, step jaws"...
+    pub group: String,
+    /// 0 a clamp, 1 a vise, 2 a fixture.
+    pub kind: u8,
+    /// A clamp or fixture: its width and depth. A vise: how long its jaws are and how thick.
+    pub size: [f64; 2],
+    /// A clamp: how far it stands above the stock. A fixture: how thick it is.
+    pub height: f64,
+    pub drop: f64,
+    pub jaw: Jaw,
+    /// A vise: how much of the model is in the jaws, and how wide the ledge it sits on.
+    pub grip: f64,
+    pub ledge: f64,
+}
+
+impl Default for HoldItem {
+    fn default() -> Self {
+        Self { name: String::new(), group: String::new(), kind: 0, size: [20.0, 15.0], height: 20.0, drop: 0.0, jaw: Jaw::Plain, grip: 12.0, ledge: 0.0 }
+    }
+}
+
+impl HoldItem {
+    /// The heading of things the user has kept themselves.
+    pub const OWN: &'static str = "Your own";
+
+    /// What a library starts with: the common kinds and sizes, as typical figures and no one maker's,
+    /// to be changed to what is on the shelf.
+    pub fn starters() -> Vec<HoldItem> {
+        let mut all = Vec::new();
+        // ---- vises: by the width of their jaws ----
+        // (jaw width, jaw thickness, how much plain jaws usually hold)
+        let machine = [(75.0, 16.0, 10.0), (100.0, 20.0, 12.0), (125.0, 22.0, 12.0), (150.0, 25.0, 15.0), (200.0, 30.0, 18.0)];
+        for (jaw, group, grip, ledge) in [(Jaw::Plain, "Machine vises, plain jaws", 0.0, 0.0), (Jaw::Step, "Machine vises, step jaws", 3.0, 3.0), (Jaw::Grip, "Machine vises, grip jaws", 1.5, 2.5)] {
+            for (wide, thick, plain) in machine {
+                // (step and grip jaws are made for the middle sizes)
+                if jaw != Jaw::Plain && !(100.0..=150.0).contains(&wide) {
+                    continue;
+                }
+                all.push(HoldItem { name: format!("{:.0} mm vise, {} jaws", wide, jaw.name().to_lowercase()), group: group.into(), kind: 1, size: [wide, thick], jaw, grip: if jaw == Jaw::Plain { plain } else { grip }, ledge, ..Default::default() });
+            }
+        }
+        for (wide, thick) in [(75.0, 14.0), (125.0, 16.0)] {
+            all.push(HoldItem { name: format!("Self-centring vise {:.0} mm", wide), group: "Self-centring vises".into(), kind: 1, size: [wide, thick], jaw: Jaw::Grip, grip: 3.0, ledge: 3.0, ..Default::default() });
+        }
+        for (wide, thick, grip) in [(50.0, 10.0, 6.0), (63.0, 12.0, 8.0)] {
+            all.push(HoldItem { name: format!("Toolmaker's vise {:.0} mm", wide), group: "Small vises".into(), kind: 1, size: [wide, thick], jaw: Jaw::Plain, grip, ..Default::default() });
+        }
+        // ---- clamps: by the size of the stud that holds them down ----
+        let clamp = |name: String, group: &str, w: f64, d: f64, h: f64, drop: f64| HoldItem { name, group: group.into(), kind: 0, size: [w, d], height: h, drop, ..Default::default() };
+        // (a strap lies across the edge of the stock, with its stud and nut standing above it)
+        for (stud, w, long, h) in [(8, 20.0, 60.0, 25.0), (10, 25.0, 80.0, 30.0), (12, 30.0, 100.0, 38.0), (16, 40.0, 125.0, 48.0)] {
+            all.push(clamp(format!("Strap clamp M{}, {:.0} x {:.0}", stud, w, long), "Strap clamps", w, long, h, 0.0));
+        }
+        // (a step clamp rests its tail on a step block: bulkier, and taller)
+        for (stud, w, long, h) in [(10, 30.0, 70.0, 35.0), (12, 35.0, 100.0, 45.0), (16, 45.0, 150.0, 60.0)] {
+            all.push(clamp(format!("Step clamp M{}, {:.0} x {:.0}", stud, w, long), "Step clamps", w, long, h, 0.0));
+        }
+        // (an edge clamp pushes on the side of the stock and stays below its top)
+        for (stud, w, d, down) in [(8, 25.0, 30.0, 8.0), (10, 32.0, 38.0, 10.0), (12, 40.0, 45.0, 12.0)] {
+            all.push(clamp(format!("Edge clamp M{}, low profile", stud), "Edge clamps", w, d, 0.0, down));
+        }
+        for (size, w, long, h) in [("small", 30.0, 80.0, 50.0), ("medium", 40.0, 110.0, 70.0), ("large", 55.0, 150.0, 95.0)] {
+            all.push(clamp(format!("Toggle clamp, {}", size), "Toggle clamps", w, long, h, 0.0));
+        }
+        // ---- fixtures ----
+        for (w, d, t) in [(150.0, 100.0, 15.0), (200.0, 150.0, 20.0), (300.0, 200.0, 20.0), (400.0, 300.0, 25.0), (500.0, 300.0, 25.0)] {
+            all.push(HoldItem { name: format!("Fixture plate {:.0} x {:.0} x {:.0}", w, d, t), group: "Fixture plates".into(), kind: 2, size: [w, d], height: t, ..Default::default() });
+        }
+        all.push(HoldItem { name: "Vacuum plate 300 x 200 x 30".into(), group: "Vacuum and sacrificial".into(), kind: 2, size: [300.0, 200.0], height: 30.0, ..Default::default() });
+        all.push(HoldItem { name: "Sacrificial board 300 x 200 x 18".into(), group: "Vacuum and sacrificial".into(), kind: 2, size: [300.0, 200.0], height: 18.0, ..Default::default() });
+        all.push(HoldItem { name: "Sacrificial board 600 x 400 x 18".into(), group: "Vacuum and sacrificial".into(), kind: 2, size: [600.0, 400.0], height: 18.0, ..Default::default() });
+        all
+    }
+
+    /// Bring a library up to date with the standard set: every standard item it does not have by name
+    /// is added, and items with no heading (from before there were headings) are given one. Says how
+    /// many were added.
+    pub fn restore(library: &mut Vec<HoldItem>) -> usize {
+        // (the nine it used to start with, whose names have since changed, give way to the new set)
+        const OLD: [&str; 5] = ["Strap clamp 20 x 60", "Strap clamp 25 x 100", "Low toe clamp", "Side clamp", "Fixture plate 200 x 150 x 20"];
+        library.retain(|h| !(h.group.is_empty() && OLD.contains(&h.name.as_str())));
+        let standard = HoldItem::starters();
+        let mut added = 0;
+        for item in &standard {
+            match library.iter_mut().find(|h| h.name == item.name) {
+                Some(have) if have.group.is_empty() => have.group = item.group.clone(),
+                Some(_) => {}
+                None => {
+                    library.push(item.clone());
+                    added += 1;
+                }
+            }
+        }
+        for h in library.iter_mut().filter(|h| h.group.is_empty()) {
+            h.group = HoldItem::OWN.into();
+        }
+        added
+    }
+
+    /// Its sizes, said in a line.
+    pub fn says(&self) -> String {
+        let n = |v: f64| num(v).trim_end_matches('.').to_string();
+        match self.kind {
+            1 => format!("jaws {} x {} mm", n(self.size[0]), n(self.size[1])),
+            2 => format!("{} x {} x {} mm", n(self.size[0]), n(self.size[1]), n(self.height)),
+            _ => format!("{} x {} mm", n(self.size[0]), n(self.size[1])),
+        }
+    }
+
+    /// And what else there is to say of it: how a vise holds, how a clamp stands.
+    pub fn more(&self) -> String {
+        let n = |v: f64| num(v).trim_end_matches('.').to_string();
+        match self.kind {
+            1 if self.jaw == Jaw::Plain => format!("plain, {} mm in the jaws", n(self.grip)),
+            1 => format!("{} {} mm, ledge {} mm", self.jaw.name().to_lowercase(), n(self.grip), n(self.ledge)),
+            2 => "under the stock".to_string(),
+            _ if self.drop > 0.0 => format!("beside the stock, {} mm down", n(self.drop)),
+            _ => format!("on the stock, {} mm high", n(self.height)),
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        ["Clamp", "Vise", "Fixture"][self.kind.min(2) as usize]
+    }
+}
+
+/// The kinds of vise jaw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Jaw {
+    /// Flat faces that hold the stock by a good part of its height, on parallels.
+    #[default]
+    Plain,
+    /// A step cut along the top of each jaw: the stock sits on the steps and is held by the few millimetres above them.
+    Step,
+    /// Hardened teeth that bite into the bottom millimetre or two of the stock, which sits on a narrow step.
+    Grip,
+}
+
+impl Jaw {
+    pub const ALL: [Jaw; 3] = [Jaw::Plain, Jaw::Step, Jaw::Grip];
+    pub fn name(self) -> &'static str {
+        match self {
+            Jaw::Plain => "Plain",
+            Jaw::Step => "Step",
+            Jaw::Grip => "Grip",
+        }
+    }
+    /// What such jaws usually hold stock this tall by, and how far their step reaches in under it.
+    pub fn usual(self, tall: f64) -> (f64, f64) {
+        let (grip, ledge): (f64, f64) = match self {
+            Jaw::Plain => (12.0, 0.0),
+            Jaw::Step => (3.0, 3.0),
+            Jaw::Grip => (1.5, 2.5),
+        };
+        (grip.min(tall * 0.5).max(0.5), ledge)
+    }
+}
+
+impl Default for Clamp {
+    fn default() -> Self {
+        Self { name: "Clamp".into(), at: [0.0, 0.0], size: [20.0, 15.0], height: 20.0, drop: 0.0, vise: 0, far: false, left_right: false, jaw: Jaw::Plain, ledge: 0.0, fixture: false }
+    }
+}
+
+impl Clamp {
+    /// The box it fills, with the top of the stock at `top`: its least and greatest corner.
+    pub fn span(&self, top: f64) -> ([f64; 3], [f64; 3]) {
+        ([self.at[0], self.at[1], top - self.drop.max(0.0)], [self.at[0] + self.size[0], self.at[1] + self.size[1], (top + self.height).max(top - self.drop.max(0.0) + 0.5)])
+    }
+}
+
+/// The machine the job runs on, as far as it limits the job: how far its
+/// axes travel, and where on its table the stock is.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Machine {
+    /// Check the toolpaths against the travel, and draw the table.
+    pub on: bool,
+    /// How far each axis moves, mm.
+    pub travel: [f64; 3],
+    /// The stock's front left corner, from the front left of the travel.
+    pub stock_at: [f64; 2],
+    /// How far the underside of the stock is above the table (a vice, parallels).
+    pub raise: f64,
+    /// Model the spindle head: move it with the tool and check it against
+    /// the clamps, the stock and the Z travel with each tool's length.
+    pub head_on: bool,
+    /// Diameter of the spindle nose, and how far it stands below the head casting.
+    pub nose_dia: f64,
+    pub nose_len: f64,
+    /// The head casting: how wide it is, and how far back it goes from just in front of the nose.
+    pub head: [f64; 2],
+    /// The spindle nose's height above the table at the bottom of the Z travel.
+    pub nose_min: f64,
+    /// From tip to spindle nose, for a tool whose length is not given.
+    pub tool_len: f64,
+    /// How the axes speed up and slow down, for timing the program.
+    pub motion: crate::gcode::timing::Motion,
+    /// The stock is held in a vice: its jaws' width along X, their height and their thickness,
+    /// and how far up the sides of the stock they stand.
+    pub vice: bool,
+    pub jaw: [f64; 3],
+    pub grip: f64,
+    /// The table's own size, where it is bigger than the travel; 0 for the same.
+    pub table: [f64; 2],
+    /// How far a tool's tip must be above everything when Z is at the top for a tool change.
+    pub change_gap: f64,
+}
+
+impl Default for Machine {
+    fn default() -> Self {
+        Self { on: false, travel: [760.0, 400.0, 500.0], stock_at: [300.0, 150.0], raise: 50.0, head_on: false, nose_dia: 90.0, nose_len: 60.0, head: [260.0, 320.0], nose_min: 100.0, tool_len: 120.0, motion: Default::default(), vice: false, jaw: [150.0, 45.0, 25.0], grip: 10.0, table: [0.0, 0.0], change_gap: 25.0 }
+    }
+}
+
+/// The lines that send a tool to the table's tool setter: each differs from one
+/// machine to the next, so they are the user's to write. `{t}` is the tool's
+/// number, `{d}` its diameter and `{h}` the tolerance it is checked to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolSetter {
+    /// Measures a tool's length and sets its offset.
+    pub length: String,
+    /// Measures a milling cutter's diameter and sets its offset.
+    pub diameter: String,
+    /// Checks a tool against its offset and stops if it is broken.
+    pub broken: String,
+}
+
+impl Default for ToolSetter {
+    fn default() -> Self {
+        Self { length: "G65 P9851 T{t}".into(), diameter: "G65 P9852 T{t} D{d}".into(), broken: "G65 P9853 T{t} H{h}".into() }
+    }
+}
+
+/// The rotary axes the machine has, which decide how a tilted toolpath is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RotaryAxes {
+    None,
+    /// An A axis: the part turns about X, through Y0 Z0, and the program's
+    /// coordinates turn with it.
+    Four,
+    /// A and C with tool centre point control (G43.4): coordinates stay on
+    /// the part and the control works out the rest.
+    Five,
+}
+
+/// One setup put away while another is being worked on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetupData {
+    pub name: String,
+    pub placement: Placement,
+    pub wcs: u32,
+    pub program: u32,
+    pub ops: Vec<Op>,
+    pub clamps: Vec<Clamp>,
+}
+
+impl Default for SetupData {
+    fn default() -> Self {
+        Self { name: "Setup 1".into(), placement: Placement::default(), wcs: 54, program: 1000, ops: Vec::new(), clamps: Vec::new() }
+    }
+}
+
+/// A mark of what a file holds: different whenever its contents are.
+pub fn mark_of(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish() | 1
+}
+
+/// Read a drawing or a 3D model from the contents of a file, by its ending.
+/// Also gives the height of the top of a model.
+pub fn read_file(ext: &str, bytes: &[u8]) -> Result<(Geometry, f64), String> {
+    if matches!(ext, "stl" | "obj" | "step" | "stp") {
+        // a 3D model: its outline from above becomes the drawing
+        let (mesh, circles, notes) = if matches!(ext, "step" | "stp") {
+            // a solid from a CAD program: its faces are turned into triangles
+            step::load(&String::from_utf8_lossy(bytes)).map(|m| (m.mesh, m.circles, m.notes))?
+        } else {
+            let mut mesh = mesh::load(ext, bytes)?;
+            let mut notes = mesh.repair().notes();
+            // these files carry no units: a part a couple of millimetres across was probably not drawn in millimetres
+            if let Some((lo, hi)) = mesh.bounds() {
+                let size = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
+                if size < 3.0 {
+                    notes.push(format!("The model is only {:.2} mm across. If it was drawn in inches or metres, set File units under Properties", size));
+                }
+            }
+            (mesh, Vec::new(), notes)
+        };
+        let top = mesh.bounds().map_or(0.0, |(_, hi)| hi[2]);
+        let mut geometry = mesh::geometry(mesh);
+        mesh::snap_holes(&mut geometry, &circles);
+        geometry.notes.extend(notes);
+        Ok((geometry, top))
+    } else {
+        Ok((import::load(ext, &String::from_utf8_lossy(bytes))?, 0.0))
+    }
+}
+
+/// What reloading a job's drawing did to its toolpaths.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Reloaded {
+    /// How many outlines given to toolpaths were found again in the new drawing.
+    pub found: usize,
+    /// The toolpaths that lost an outline they were given: it is not in the new drawing.
+    pub lost: Vec<String>,
+    /// Outlines and holes in the drawing before and now.
+    pub outlines: (usize, usize),
+}
+
+/// The steps a job has been through, for undoing and redoing changes to
+/// it: toolpaths, settings, the drawing, setups, the post. The 3D model is
+/// not kept in each step: it cannot be changed here, only placed.
+#[derive(Default)]
+pub struct History {
+    past: Vec<Job>,
+    future: Vec<Job>,
+    /// The job as it last was when looked at.
+    seen: Option<Job>,
+}
+
+impl History {
+    /// How many steps back are kept.
+    const DEPTH: usize = 100;
+
+    /// The job without its 3D models, which are big and never change.
+    fn bare(job: &mut Job) -> Job {
+        let placed = job.geometry.model.take();
+        let drawn = job.source.as_mut().and_then(|s| s.model.take());
+        let copy = job.clone();
+        job.geometry.model = placed;
+        if let Some(s) = job.source.as_mut() {
+            s.model = drawn;
+        }
+        copy
+    }
+
+    /// Put a kept step back, with the models the job has now, and place the part again.
+    fn restore(job: &mut Job, step: Job) {
+        let placed = job.geometry.model.take();
+        let drawn = job.source.as_mut().and_then(|s| s.model.take());
+        *job = step;
+        match job.source.as_mut() {
+            Some(s) => {
+                s.model = drawn;
+                job.geometry.model = placed;
+                job.place();
+            }
+            None => job.geometry.model = placed.or(drawn),
+        }
+    }
+
+    /// Look at the job: if it has changed since it was last looked at, how it
+    /// was is kept as a step to go back to. Says whether it had changed.
+    pub fn note(&mut self, job: &mut Job) -> bool {
+        let now = Self::bare(job);
+        match self.seen.take() {
+            Some(was) if was != now => {
+                self.past.push(was);
+                if self.past.len() > Self::DEPTH {
+                    self.past.remove(0);
+                }
+                self.future.clear();
+                self.seen = Some(now);
+                true
+            }
+            _ => {
+                self.seen = Some(now);
+                false
+            }
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+
+    /// Back one step. Says whether there was one.
+    pub fn undo(&mut self, job: &mut Job) -> bool {
+        // (a change not yet looked at is a step too)
+        self.note(job);
+        let Some(step) = self.past.pop() else { return false };
+        self.future.push(Self::bare(job));
+        Self::restore(job, step);
+        self.seen = Some(Self::bare(job));
+        true
+    }
+
+    /// Forward again to what was undone.
+    pub fn redo(&mut self, job: &mut Job) -> bool {
+        let Some(step) = self.future.pop() else { return false };
+        self.past.push(Self::bare(job));
+        Self::restore(job, step);
+        self.seen = Some(Self::bare(job));
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Job {
+    pub name: String,
+    pub program: u32,
+    pub geometry: Geometry,
+    pub ops: Vec<Op>,
+    /// Z of the top of the stock.
+    pub top: f64,
+    /// Height the tool travels at between cuts, above the top.
+    pub clearance: f64,
+    /// Height feeds start from, above the top.
+    pub retract: f64,
+    /// Work offset, 54 to 59.
+    pub wcs: u32,
+    pub coolant: bool,
+    /// How much the file's own numbers were multiplied by to give millimetres
+    /// (25.4 for a file drawn in inches).
+    pub scale: f64,
+    /// The drawing or model as it came in (after scaling), before it was
+    /// placed. `geometry` is this, turned and moved for the setup in hand.
+    pub source: Option<Geometry>,
+    pub stock: StockDef,
+    /// The stock as placed: opposite corners. `top` is its upper face.
+    pub stock_box: Option<([f64; 3], [f64; 3])>,
+    /// The setup in hand: its name, how the part sits, and what holds it.
+    /// Its toolpaths, work offset and program number are the fields above.
+    pub setup_name: String,
+    pub placement: Placement,
+    pub clamps: Vec<Clamp>,
+    /// Every setup of the job as last put away, the one in hand among them
+    /// at `active` (its own entry is refreshed whenever setups are switched).
+    pub setups: Vec<SetupData>,
+    pub active: usize,
+    /// The way up and turn the outlines were last traced for.
+    pub traced: Option<(Up, i64)>,
+    /// Write curves as arcs (G2 / G3) where the path is one, instead of many short lines.
+    pub arcs: bool,
+    pub machine: Machine,
+    /// How the program is written for the control it runs on.
+    pub post: output::PostConfig,
+    /// The parts of the post the user has written themselves.
+    #[serde(default)]
+    pub post_edit: output::PostEdit,
+    /// The file the drawing or model came from, a mark of what was in it when
+    /// it was read, and how many outlines and holes came from it (any more
+    /// were drawn here since). For noticing when the file changes.
+    #[serde(default)]
+    pub source_file: String,
+    #[serde(default)]
+    pub source_mark: u64,
+    #[serde(default)]
+    pub source_chains: usize,
+    #[serde(default)]
+    pub source_holes: usize,
+    /// How many minutes of cutting a tool is good for, for the setup sheet. 0 for not counted.
+    #[serde(default)]
+    pub tool_life: f64,
+    /// Set the feeds from what each move cuts: see [`feeds`].
+    #[serde(default)]
+    pub feed_opt: feeds::FeedOpt,
+    /// How the drawing was turned and moved when it was placed: a point as drawn
+    /// goes to this matrix times it, plus this shift. Worked out by `place`.
+    #[serde(skip)]
+    pub placed_from: Option<([[f64; 2]; 2], [f64; 2])>,
+    /// The same in three dimensions, for the model: the matrix and the shift.
+    #[serde(skip)]
+    pub placed_full: Option<([[f64; 3]; 3], [f64; 3])>,
+    /// What the part is made of: an index into [`output::MATERIALS`].
+    pub material: usize,
+    /// As fast as the machine's spindle turns, rpm.
+    pub max_rpm: f64,
+    pub rotary: RotaryAxes,
+    /// Set when the job is lathe work: the profile and the turning toolpaths.
+    /// The milling toolpaths are kept but not posted while it is.
+    pub turn: Option<turn::TurnJob>,
+    /// Set when the job is for a wire EDM machine: outlines cut through by a wire.
+    pub wire: Option<wire::WireJob>,
+    /// Set when the job is for a plasma, laser or waterjet table.
+    pub torch: Option<torch::TorchJob>,
+    /// How this machine's tool setter is called.
+    pub setter: ToolSetter,
+    /// The tools' offsets as read back from the machine.
+    pub measured: Vec<offsets::Measured>,
+    /// How far the tool keeps from whatever holds the stock, mm: clamps, vises and fixtures.
+    pub hold_clear: f64,
+    /// Collision detection: whether it is on, and whether collisions hold the program back.
+    pub collide: collide::Collide,
+}
+
+impl Default for Job {
+    fn default() -> Self {
+        Self { name: "PART".into(), program: 1000, geometry: Geometry::default(), ops: Vec::new(), top: 0.0, clearance: 10.0, retract: 2.0, wcs: 54, coolant: true, scale: 1.0, source: None, stock: StockDef::default(), stock_box: None, setup_name: "Setup 1".into(), placement: Placement::default(), clamps: Vec::new(), setups: Vec::new(), active: 0, traced: None, arcs: true, machine: Machine::default(), post: output::PostConfig::default(), post_edit: output::PostEdit::default(), tool_life: 0.0, source_file: String::new(), source_mark: 0, source_chains: 0, source_holes: 0, feed_opt: feeds::FeedOpt::default(), placed_from: None, placed_full: None, material: 0, max_rpm: 10000.0, rotary: RotaryAxes::None, turn: None, wire: None, torch: None, setter: ToolSetter::default(), measured: Vec::new(), hold_clear: 0.0, collide: collide::Collide::default() }
+    }
+}
+
+impl Job {
+    /// The setup in hand, as it would be put away.
+    fn in_hand(&self) -> SetupData {
+        SetupData { name: self.setup_name.clone(), placement: self.placement, wcs: self.wcs, program: self.program, ops: self.ops.clone(), clamps: self.clamps.clone() }
+    }
+
+    /// Bring the list of setups up to date with the one in hand. A job from
+    /// before there were setups gets its one setup here.
+    pub fn store_setup(&mut self) {
+        let now = self.in_hand();
+        if self.setups.is_empty() {
+            self.setups.push(now);
+            self.active = 0;
+        } else {
+            self.active = self.active.min(self.setups.len() - 1);
+            self.setups[self.active] = now;
+        }
+    }
+
+    /// Put the setup in hand away and take up another.
+    pub fn activate(&mut self, index: usize) {
+        self.store_setup();
+        let Some(next) = self.setups.get(index).cloned() else { return };
+        self.active = index;
+        self.setup_name = next.name;
+        self.placement = next.placement;
+        self.wcs = next.wcs;
+        self.program = next.program;
+        self.ops = next.ops;
+        self.clamps = next.clamps;
+        self.place();
+    }
+
+    /// A new setup after the others, for the other side of the part: turned
+    /// over, on the next work offset, with the next program number.
+    pub fn add_setup(&mut self) {
+        self.store_setup();
+        let n = self.setups.len();
+        let flipped = Placement { up: if self.placement.up == Up::Bottom { Up::Top } else { Up::Bottom }, ..self.placement };
+        self.setups.push(SetupData {
+            name: format!("Setup {}", n + 1),
+            placement: flipped,
+            wcs: (self.setups.iter().map(|s| s.wcs).max().unwrap_or(53) + 1).min(59),
+            program: self.setups.iter().map(|s| s.program).max().unwrap_or(999) + 1,
+            ops: Vec::new(),
+            clamps: Vec::new(),
+        });
+        self.activate(n);
+    }
+
+    /// Whether a clamp, standing where it does, is inside the stock anywhere. Touching it is not: a strap
+    /// rests on its top and a vise jaw bears on its side.
+    pub fn clamp_in_stock(&self, c: &Clamp) -> bool {
+        let Some((slo, shi)) = self.stock_box else { return false };
+        let (lo, hi) = c.span(self.top);
+        (0..3).all(|k| lo[k] < shi[k] - 1e-6 && hi[k] > slo[k] + 1e-6)
+    }
+
+    /// Move a clamp that is inside the stock out of it, the shortest way: sideways until it bears on the
+    /// nearest side, or up until it rests on the top. Says whether it had to be moved.
+    pub fn settle_clamp(&mut self, index: usize) -> bool {
+        let Some(c) = self.clamps.get(index).cloned() else { return false };
+        if !self.clamp_in_stock(&c) {
+            return false;
+        }
+        let Some((slo, shi)) = self.stock_box else { return false };
+        let (lo, hi) = c.span(self.top);
+        // how far each way out is: left, right, front, back, and up
+        let ways = [hi[0] - slo[0], shi[0] - lo[0], hi[1] - slo[1], shi[1] - lo[1], shi[2] - lo[2]];
+        let best = (0..5).min_by(|a, b| ways[*a].total_cmp(&ways[*b])).unwrap_or(4);
+        let c = &mut self.clamps[index];
+        match best {
+            0 => c.at[0] -= ways[0],
+            1 => c.at[0] += ways[1],
+            2 => c.at[1] -= ways[2],
+            3 => c.at[1] += ways[3],
+            _ => {
+                c.drop = 0.0;
+                c.height = c.height.max(1.0);
+            }
+        }
+        true
+    }
+
+    /// A vise holding the stock: two jaws of the kind given that bear on its sides, front and back (or left
+    /// and right), reaching from below the stock up to what such jaws usually hold it by, so that the rest
+    /// of the stock stands clear above them. The two are kept alike and closed on the stock from then on.
+    pub fn add_vise(&mut self, left_right: bool, kind: Jaw) -> u32 {
+        let (slo, shi) = self.stock_box.unwrap_or(([0.0; 3], [50.0, 50.0, 0.0]));
+        let tall = (shi[2] - slo[2]).max(1.0);
+        let (grip, ledge) = kind.usual(tall);
+        let (a, b) = if left_right { (0, 1) } else { (1, 0) };
+        let id = self.clamps.iter().map(|c| c.vise).max().unwrap_or(0) + 1;
+        for (far, name) in [(false, "fixed jaw"), (true, "moving jaw")] {
+            let mut c = Clamp { name: format!("Vise {} {}", id, name), height: -(tall - grip), drop: tall + 10.0, vise: id, far, left_right, jaw: kind, ledge, ..Default::default() };
+            // (wider than the stock, as a vise's jaws are)
+            c.size[a] = 25.0;
+            c.size[b] = (shi[b] - slo[b]) + 20.0;
+            c.at[b] = slo[b] - 10.0;
+            self.clamps.push(c);
+        }
+        self.close_vises();
+        id
+    }
+
+    /// A fixture plate under the stock: as wide and deep as given, or 20 mm bigger than the stock all round
+    /// if nothing is given, and `thick` thick, its top face where the stock's underside is.
+    pub fn add_fixture_plate(&mut self, size: Option<[f64; 2]>, thick: f64) {
+        let (slo, shi) = self.stock_box.unwrap_or(([0.0; 3], [50.0, 50.0, 0.0]));
+        let tall = (shi[2] - slo[2]).max(0.0);
+        let size = size.unwrap_or([shi[0] - slo[0] + 40.0, shi[1] - slo[1] + 40.0]);
+        let n = self.clamps.iter().filter(|c| c.fixture).count() + 1;
+        self.clamps.push(Clamp {
+            name: format!("Fixture plate {}", n),
+            // (centred under the stock)
+            at: [(slo[0] + shi[0] - size[0]) / 2.0, (slo[1] + shi[1] - size[1]) / 2.0],
+            size,
+            height: -tall,
+            drop: tall + thick.max(1.0),
+            fixture: true,
+            ..Default::default()
+        });
+    }
+
+    /// A fixture block beside the stock, to locate it against: a stop or a rail, standing on the same
+    /// level as the stock and half as tall.
+    pub fn add_fixture_block(&mut self) {
+        let (slo, shi) = self.stock_box.unwrap_or(([0.0; 3], [50.0, 50.0, 0.0]));
+        let tall = (shi[2] - slo[2]).max(1.0);
+        let n = self.clamps.iter().filter(|c| c.fixture).count() + 1;
+        self.clamps.push(Clamp { name: format!("Fixture block {}", n), at: [slo[0] - 20.0, slo[1]], size: [20.0, shi[1] - slo[1]], height: -tall / 2.0, drop: tall, fixture: true, ..Default::default() });
+    }
+
+    /// Put a clamp, a vise or a fixture kept in the library on this job, where such a thing usually goes.
+    pub fn add_held(&mut self, item: &HoldItem) {
+        let (slo, shi) = self.stock_box.unwrap_or(([0.0; 3], [50.0, 50.0, 0.0]));
+        match item.kind {
+            1 => {
+                let id = self.add_vise(false, item.jaw);
+                // (its jaws as long and thick as the vise's own, centred on the stock)
+                for c in self.clamps.iter_mut().filter(|c| c.vise == id) {
+                    c.size = [item.size[0].max(1.0), item.size[1].max(1.0)];
+                    c.at[0] = (slo[0] + shi[0] - c.size[0]) / 2.0;
+                }
+                self.set_vise_grip(id, item.grip, item.ledge);
+                self.close_vises();
+            }
+            2 => {
+                self.add_fixture_plate(Some(item.size), item.height);
+                if let Some(c) = self.clamps.last_mut() {
+                    c.name = item.name.clone();
+                }
+            }
+            _ => {
+                // on the right-hand edge of the stock, half on; or beside it, if it reaches down
+                let mut c = Clamp { name: item.name.clone(), size: item.size, height: item.height, drop: item.drop.max(0.0), ..Default::default() };
+                c.at = [if c.drop > 0.0 { shi[0] } else { shi[0] - c.size[0] / 2.0 }, (slo[1] + shi[1] - c.size[1]) / 2.0];
+                self.clamps.push(c);
+                let k = self.clamps.len() - 1;
+                self.settle_clamp(k);
+            }
+        }
+    }
+
+    /// The holding device at `index` as something to keep in the library, under the name given.
+    pub fn held_item(&self, index: usize, name: &str) -> Option<HoldItem> {
+        let c = self.clamps.get(index)?;
+        Some(if c.vise != 0 {
+            let (along, thick) = if c.left_right { (1, 0) } else { (0, 1) };
+            HoldItem { name: name.into(), group: HoldItem::OWN.into(), kind: 1, size: [c.size[along], c.size[thick]], jaw: c.jaw, grip: self.vise_grip(c.vise), ledge: c.ledge, ..Default::default() }
+        } else if c.fixture {
+            let (lo, hi) = c.span(self.top);
+            HoldItem { name: name.into(), group: HoldItem::OWN.into(), kind: 2, size: c.size, height: hi[2] - lo[2], ..Default::default() }
+        } else {
+            HoldItem { name: name.into(), group: HoldItem::OWN.into(), kind: 0, size: c.size, height: c.height, drop: c.drop, ..Default::default() }
+        })
+    }
+
+    /// Bring every vise jaw up against its side of the stock, where the stock now is. Says whether any moved.
+    pub fn close_vises(&mut self) -> bool {
+        let Some((slo, shi)) = self.stock_box else { return false };
+        let mut moved = false;
+        for c in self.clamps.iter_mut().filter(|c| c.vise != 0) {
+            let a = if c.left_right { 0 } else { 1 };
+            let at = if c.far { shi[a] } else { slo[a] - c.size[a] };
+            if (c.at[a] - at).abs() > 1e-9 {
+                c.at[a] = at;
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// One jaw of a vise was changed: the other is made the same size and set opposite it, and both are
+    /// closed on the stock.
+    pub fn sync_vise(&mut self, index: usize) {
+        let Some(from) = self.clamps.get(index).cloned().filter(|c| c.vise != 0) else { return };
+        let b = if from.left_right { 1 } else { 0 };
+        for (k, c) in self.clamps.iter_mut().enumerate() {
+            if k != index && c.vise == from.vise {
+                (c.size, c.height, c.drop, c.jaw, c.ledge, c.left_right) = (from.size, from.height, from.drop, from.jaw, from.ledge, from.left_right);
+                c.at[b] = from.at[b];
+            }
+        }
+        self.close_vises();
+    }
+
+    /// How much of the stock's height a vise holds it by: from its underside up to the tops of the jaws.
+    pub fn vise_grip(&self, id: u32) -> f64 {
+        let low = self.stock_box.map_or(self.top, |b| b.0[2]);
+        self.clamps.iter().find(|c| c.vise == id).map_or(0.0, |c| c.span(self.top).1[2] - low)
+    }
+
+    /// Set that, and how far the jaws' step reaches in under the stock, on both jaws.
+    pub fn set_vise_grip(&mut self, id: u32, grip: f64, ledge: f64) {
+        let tall = self.stock_box.map_or(1.0, |b| (b.1[2] - b.0[2]).max(1.0));
+        let grip = grip.clamp(0.5, tall);
+        for c in self.clamps.iter_mut().filter(|c| c.vise == id) {
+            c.height = -(tall - grip);
+            c.drop = c.drop.max(tall + 1.0);
+            c.ledge = ledge.max(0.0);
+        }
+    }
+
+    /// Change a vise to another kind of jaw, with what that kind usually holds the stock by.
+    pub fn set_jaws(&mut self, id: u32, kind: Jaw) {
+        let tall = self.stock_box.map_or(1.0, |b| (b.1[2] - b.0[2]).max(1.0));
+        let (grip, ledge) = kind.usual(tall);
+        for c in self.clamps.iter_mut().filter(|c| c.vise == id) {
+            c.jaw = kind;
+        }
+        self.set_vise_grip(id, grip, ledge);
+    }
+
+    /// Take a clamp away; a vise jaw takes the other jaw of its vise with it.
+    pub fn remove_clamp(&mut self, index: usize) {
+        match self.clamps.get(index).map(|c| c.vise) {
+            Some(0) => {
+                self.clamps.remove(index);
+            }
+            Some(id) => self.clamps.retain(|c| c.vise != id),
+            None => {}
+        }
+    }
+
+    /// What the view draws besides the clamps' own boxes: the steps that reach in under the stock, as
+    /// boxes, and the toothed edges of grip jaws, as lines.
+    pub fn jaw_marks(&self) -> (Vec<([f64; 3], [f64; 3])>, Vec<([f64; 3], [f64; 3])>) {
+        let (mut steps, mut teeth) = (Vec::new(), Vec::new());
+        let low = self.stock_box.map_or(self.top, |b| b.0[2]);
+        for c in self.clamps.iter().filter(|c| c.vise != 0) {
+            let (lo, hi) = c.span(self.top);
+            let a = if c.left_right { 0 } else { 1 };
+            // the face that bears on the stock
+            let face = if c.far { lo[a] } else { hi[a] };
+            if c.ledge > 1e-9 && c.jaw != Jaw::Plain {
+                let (mut slo, mut shi) = (lo, hi);
+                (slo[a], shi[a]) = if c.far { (face - c.ledge, face) } else { (face, face + c.ledge) };
+                shi[2] = low;
+                steps.push((slo, shi));
+            }
+            if c.jaw == Jaw::Grip {
+                let (mut p, mut q) = ([lo[0], lo[1], hi[2]], [hi[0], hi[1], hi[2]]);
+                (p[a], q[a]) = (face, face);
+                teeth.push((p, q));
+            }
+        }
+        (steps, teeth)
+    }
+
+    /// The first work offset (G54 to G59) no setup uses yet, if there is one left.
+    pub fn free_offset(&self) -> Option<u32> {
+        (54..=59).find(|w| !self.setups.iter().enumerate().any(|(k, s)| if k == self.active { self.wcs == *w } else { s.wcs == *w }))
+    }
+
+    /// A new setup, as `add_setup` makes it, on the work offset given.
+    pub fn add_setup_on(&mut self, wcs: u32) {
+        self.add_setup();
+        self.wcs = wcs.clamp(54, 59);
+        self.store_setup();
+    }
+
+    /// Take a setup out of the job. The last one stays.
+    pub fn remove_setup(&mut self, index: usize) {
+        self.store_setup();
+        if self.setups.len() < 2 || index >= self.setups.len() {
+            return;
+        }
+        self.setups.remove(index);
+        let next = if index < self.active || self.active >= self.setups.len() { self.active.saturating_sub(1) } else { self.active };
+        // (what is in hand may be the one just removed: load afresh without storing it back)
+        let take = self.setups[next].clone();
+        self.active = next;
+        self.setup_name = take.name;
+        self.placement = take.placement;
+        self.wcs = take.wcs;
+        self.program = take.program;
+        self.ops = take.ops;
+        self.clamps = take.clamps;
+        self.place();
+    }
+
+    /// Work out `geometry`, the stock and its top from the drawing as it came
+    /// in, the stock allowances and how this setup places the part.
+    /// Where a point of the drawing as drawn is once the part is placed.
+    pub fn to_placed(&self, p: [f64; 2]) -> [f64; 2] {
+        match self.placed_from {
+            Some((m, t)) => [m[0][0] * p[0] + m[0][1] * p[1] + t[0], m[1][0] * p[0] + m[1][1] * p[1] + t[1]],
+            None => p,
+        }
+    }
+
+    /// Where on the part as it was drawn a point of the placed part is, in three dimensions.
+    pub fn to_drawn3(&self, q: [f64; 3]) -> [f64; 3] {
+        match self.placed_full {
+            // (the matrix only turns and flips, so the way back is the matrix laid on its side)
+            Some((r, t)) => {
+                let d = [q[0] - t[0], q[1] - t[1], q[2] - t[2]];
+                [0, 1, 2].map(|k| r[0][k] * d[0] + r[1][k] * d[1] + r[2][k] * d[2])
+            }
+            None => q,
+        }
+    }
+
+    /// Put the zero at a point of the part as it now stands: X0 Y0 there, Z0 at its height,
+    /// or both. The point is kept on the part, so it stays the zero if the setup is turned
+    /// afterwards. `place` then moves the part to suit.
+    pub fn zero_at(&mut self, at: [f64; 3], xy: bool, z: bool) {
+        let drawn = self.to_drawn3(at);
+        if xy {
+            self.placement.origin = OriginXY::Picked;
+            self.placement.picked_xy = drawn;
+        }
+        if z {
+            self.placement.zero = ZeroZ::Picked;
+            self.placement.picked_z = drawn;
+        }
+    }
+
+    /// Turn the work axes a quarter turn (or several, `quarters`) about one of themselves: 0 X, 1 Y, 2 Z,
+    /// counter-clockwise seen looking down that axis towards the zero. The part stays as it is and the
+    /// axes turn, which is the same as the part turning the other way under them: about Z that changes
+    /// Turned, about X or Y it brings another side of the part up. `place` then moves the part to suit.
+    pub fn rotate_axes(&mut self, axis: usize, quarters: i32) -> Result<(), String> {
+        let q = quarters.rem_euclid(4);
+        if q == 0 {
+            return Ok(());
+        }
+        if axis == 2 {
+            self.placement.turn = (self.placement.turn - 90.0 * q as f64).rem_euclid(360.0);
+            return Ok(());
+        }
+        let has_model = self.source.as_ref().unwrap_or(&self.geometry).model.is_some();
+        if !has_model && q != 2 {
+            return Err("A flat drawing has only a top and a bottom: about X or Y it can only be turned right over, by 180".into());
+        }
+        // how the part stands now: turned about the vertical, after its side was brought up
+        let (sin, cos) = self.placement.turn.to_radians().sin_cos();
+        let mul = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| -> [[f64; 3]; 3] { [0, 1, 2].map(|i| [0, 1, 2].map(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum())) };
+        let mut r = mul([[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]], self.placement.up.rotation());
+        // the axes a quarter turn one way is the part a quarter turn the other
+        let back = if axis == 0 { [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]] } else { [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]] };
+        for _ in 0..q {
+            r = mul(back, r);
+        }
+        // which side of the part that leaves facing up, and how it is then turned about the vertical
+        for up in Up::ALL {
+            let side = up.rotation();
+            if (0..3).all(|k| (side[2][k] - r[2][k]).abs() < 1e-6) {
+                // (what is left once the side is up is a turn about Z: the matrix times the side's own, laid on its side)
+                let t = [0, 1].map(|i| (0..3).map(|k| r[i][k] * side[0][k]).sum::<f64>());
+                self.placement.up = up;
+                self.placement.turn = t[1].atan2(t[0]).to_degrees().rem_euclid(360.0);
+                if (self.placement.turn - 360.0).abs() < 1e-9 {
+                    self.placement.turn = 0.0;
+                }
+                return Ok(());
+            }
+        }
+        Err("The part is turned by an odd angle: set Turned to 0, 90, 180 or 270 first, then turn the axes about X or Y".into())
+    }
+
+    /// Turn the part about the vertical so that a straight edge of it, from `a` to `b` as it now stands,
+    /// runs along X (or along Y). Of the two ways round, the smaller turn is taken.
+    pub fn align_axis(&mut self, a: [f64; 3], b: [f64; 3], along_y: bool) -> Result<f64, String> {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        if dx.hypot(dy) < 1e-6 {
+            return Err("That edge stands straight up: it cannot point X or Y. Pick an edge that lies across the part".into());
+        }
+        let mut by = -dy.atan2(dx).to_degrees() + if along_y { 90.0 } else { 0.0 };
+        // (an edge has no direction of its own: turned by a half turn more it lies along the axis as well)
+        by = (by + 90.0).rem_euclid(180.0) - 90.0;
+        self.placement.turn = (self.placement.turn + by).rem_euclid(360.0);
+        Ok(by)
+    }
+
+    /// The other way: where on the drawing as drawn a point of the placed part is.
+    pub fn to_drawn(&self, q: [f64; 2]) -> [f64; 2] {
+        match self.placed_from {
+            Some((m, t)) => {
+                let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+                if det.abs() < 1e-12 {
+                    return q;
+                }
+                let (x, y) = (q[0] - t[0], q[1] - t[1]);
+                [(m[1][1] * x - m[0][1] * y) / det, (m[0][0] * y - m[1][0] * x) / det]
+            }
+            None => q,
+        }
+    }
+
+    /// Remember which file the drawing came from and what it held.
+    pub fn came_from(&mut self, path: &str, bytes: &[u8]) {
+        self.source_file = path.to_string();
+        self.source_mark = mark_of(bytes);
+        let src = self.source.as_ref().unwrap_or(&self.geometry);
+        self.source_chains = src.chains.len();
+        self.source_holes = src.holes.len();
+    }
+
+    /// The drawing has changed: take a fresh one in place of what came from
+    /// the file, keeping the toolpaths, every setting, and whatever was drawn
+    /// here since. Each toolpath stays on its outlines where they can be
+    /// found again, by where they are and how big, even if they have moved or
+    /// changed a little.
+    pub fn reload(&mut self, mut fresh: Geometry, top: f64) -> Reloaded {
+        if (self.scale - 1.0).abs() > 1e-12 {
+            fresh.scale(self.scale);
+        }
+        let old = self.source.clone().unwrap_or_else(|| self.geometry.clone());
+        let from_file = if self.source_file.is_empty() && self.source_chains == 0 { old.chains.len() } else { self.source_chains.min(old.chains.len()) };
+        let holes_from_file = if self.source_file.is_empty() && self.source_holes == 0 { old.holes.len() } else { self.source_holes.min(old.holes.len()) };
+        // ---- each outline of the old file, and the one of the new most like it ---------------
+        let shape = |c: &Chain| bounds_of(c.pts.iter().copied()).map(|(lo, hi)| ([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], [hi[0] - lo[0], hi[1] - lo[1]]));
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for (i, a) in old.chains.iter().take(from_file).enumerate() {
+            let Some((ca, sa)) = shape(a) else { continue };
+            for (j, b) in fresh.chains.iter().enumerate() {
+                let Some((cb, sb)) = shape(b) else { continue };
+                if a.closed != b.closed {
+                    continue;
+                }
+                let apart = (ca[0] - cb[0]).hypot(ca[1] - cb[1]) + (sa[0] - sb[0]).abs() + (sa[1] - sb[1]).abs();
+                // moved or resized by less than half its own size: the same feature, changed
+                if apart <= 0.5 * sa[0].hypot(sa[1]) + 1.0 {
+                    pairs.push((apart, i, j));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut map: Vec<Option<usize>> = vec![None; old.chains.len()];
+        let mut taken = vec![false; fresh.chains.len()];
+        for (_, i, j) in pairs {
+            if map[i].is_none() && !taken[j] {
+                map[i] = Some(j);
+                taken[j] = true;
+            }
+        }
+        // ---- what was drawn here since goes on after the new file's outlines -------------------
+        let (new_chains, new_holes) = (fresh.chains.len(), fresh.holes.len());
+        for (k, c) in old.chains.iter().enumerate().skip(from_file) {
+            map[k] = Some(fresh.chains.len());
+            fresh.chains.push(c.clone());
+        }
+        for (k, h) in old.holes.iter().enumerate() {
+            match h.chain {
+                Some(c) if c >= from_file => fresh.holes.push(Hole { chain: map[c], ..h.clone() }),
+                None if k >= holes_from_file => fresh.holes.push(h.clone()),
+                _ => {}
+            }
+        }
+        let mut report = Reloaded { outlines: (old.chains.len(), fresh.chains.len()), ..Default::default() };
+        let fix = |ops: &mut Vec<Op>, report: &mut Reloaded| {
+            for op in ops {
+                let had = op.chains.len();
+                op.chains = op.chains.iter().filter_map(|c| map.get(*c).copied().flatten()).collect();
+                report.found += op.chains.len();
+                if op.chains.len() < had {
+                    report.lost.push(op.name.clone());
+                }
+            }
+        };
+        fix(&mut self.ops, &mut report);
+        for s in &mut self.setups {
+            fix(&mut s.ops, &mut report);
+        }
+        if fresh.model.is_some() {
+            self.top = top;
+        }
+        self.source = Some(fresh);
+        self.source_chains = new_chains;
+        self.source_holes = new_holes;
+        self.traced = None;
+        self.place();
+        // a lathe job is made from the drawing's profile: taken afresh
+        if let Some(t) = self.turn.as_mut() {
+            t.rebuild(self.source.as_ref().unwrap_or(&self.geometry));
+        }
+        report
+    }
+
+    /// Change the drawing the job is made from, as it was drawn, and place the part again.
+    pub fn draw(&mut self, change: impl FnOnce(&mut Geometry)) {
+        if self.source.is_none() {
+            self.source = Some(self.geometry.clone());
+        }
+        if let Some(src) = self.source.as_mut() {
+            change(src);
+        }
+        self.place();
+    }
+
+    /// The face of the model that triangle `tri` is part of, put into the drawing as outlines:
+    /// its edge as seen from above, with any holes in it. Returns the new outlines, the
+    /// height of the face if it is level, and its edge as points in space, for showing. A
+    /// face that stands upright is only a line from above, and is refused.
+    pub fn outline_face(&mut self, tri: usize) -> Result<(Vec<usize>, Option<f64>, Vec<Vec<[f64; 3]>>), String> {
+        let model = self.geometry.model.as_ref().ok_or("There is no 3D model to pick a face of")?;
+        let tris = model.face_tris(tri);
+        if tris.is_empty() {
+            return Err("No face there".into());
+        }
+        let level = model.level_of(&tris);
+        let loops = model.outline_of(&tris);
+        let edge: Vec<Vec<[f64; 3]>> = loops.iter().map(|l| l.iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect()).collect();
+        // seen from above, on the drawing as drawn
+        let flat: Vec<Vec<[f64; 2]>> = edge.iter().map(|l| simplify(&l.iter().map(|p| self.to_drawn([p[0], p[1]])).collect::<Vec<_>>(), true, 0.002)).filter(|l| l.len() >= 3).collect();
+        let area: f64 = flat.iter().map(|l| Chain { pts: l.clone(), closed: true }.area().abs()).fold(0.0, f64::max);
+        if area < 0.01 {
+            return Err("That face stands upright: from above it is only a line, with nothing inside it to machine. Pick it from a setup that looks at it, or use Waterline for walls".into());
+        }
+        let before = self.geometry.chains.len();
+        self.draw(|g| {
+            for l in flat {
+                g.add_line(l, true);
+            }
+        });
+        Ok(((before..self.geometry.chains.len()).collect(), level, edge))
+    }
+
+    /// Close the holes in the face of the model that triangle `tri` is part of, so that 3D
+    /// toolpaths pass over them instead of going down into them. Returns how many were closed.
+    pub fn fill_face_holes(&mut self, tri: usize) -> Result<usize, String> {
+        let model = self.geometry.model.as_ref().ok_or("There is no 3D model")?;
+        let tris = model.face_tris(tri);
+        if tris.is_empty() {
+            return Err("No face there".into());
+        }
+        if model.outline_of(&tris).len() < 2 {
+            return Err("That face has no holes in it to close".into());
+        }
+        let mut closed = 0;
+        // (the model as it came in and the model as placed have their triangles in the same order)
+        self.draw(|g| {
+            if let Some(m) = g.model.as_mut() {
+                closed = m.fill_holes(&tris);
+            }
+        });
+        Ok(closed)
+    }
+
+    /// Take the face of the model that triangle `tri` is part of out of the model. Returns how many triangles went.
+    pub fn delete_face(&mut self, tri: usize) -> Result<usize, String> {
+        let model = self.geometry.model.as_ref().ok_or("There is no 3D model")?;
+        let tris = model.face_tris(tri);
+        if tris.is_empty() {
+            return Err("No face there".into());
+        }
+        if tris.len() >= model.tris.len() {
+            return Err("That is the whole model: nothing would be left".into());
+        }
+        self.draw(|g| {
+            if let Some(m) = g.model.as_mut() {
+                m.remove(&tris);
+            }
+        });
+        Ok(tris.len())
+    }
+
+    /// Join the drawing's open lines where their ends meet, keeping every toolpath on the outlines it was given.
+    pub fn join_lines(&mut self, tol: f64) -> usize {
+        let mut map = Vec::new();
+        let before = self.geometry.chains.len();
+        self.draw(|g| map = g.join_lines(tol));
+        let fix = |ops: &mut Vec<Op>| {
+            for op in ops {
+                op.chains = op.chains.iter().filter_map(|c| map.get(*c).copied().flatten()).collect();
+                op.chains.dedup();
+            }
+        };
+        fix(&mut self.ops);
+        for s in &mut self.setups {
+            fix(&mut s.ops);
+        }
+        before - self.geometry.chains.len()
+    }
+
+    /// Take an outline out of the drawing, and out of every toolpath that was given it.
+    pub fn erase_chain(&mut self, index: usize) {
+        let mut map = Vec::new();
+        self.draw(|g| map = g.remove_chain(index));
+        let fix = |ops: &mut Vec<Op>| {
+            for op in ops {
+                op.chains = op.chains.iter().filter_map(|c| map.get(*c).copied().flatten()).collect();
+            }
+        };
+        fix(&mut self.ops);
+        for s in &mut self.setups {
+            fix(&mut s.ops);
+        }
+    }
+
+    pub fn place(&mut self) {
+        if self.source.is_none() {
+            self.source = Some(self.geometry.clone());
+        }
+        let Some(src) = self.source.as_ref() else { return };
+        let has_model = src.model.is_some();
+        // a flat drawing has only two sides to choose from
+        let up = if has_model || self.placement.up == Up::Bottom { self.placement.up } else { Up::Top };
+        let (sin, cos) = self.placement.turn.to_radians().sin_cos();
+        let side = up.rotation();
+        let turn = [[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]];
+        let mut r = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                r[i][j] = (0..3).map(|k| turn[i][k] * side[k][j]).sum();
+            }
+        }
+        let rot = |p: [f64; 3]| [0, 1, 2].map(|k| r[k][0] * p[0] + r[k][1] * p[1] + r[k][2] * p[2]);
+        // ---- the part and its stock, where they were drawn ----------------------------
+        let (plo, phi) = match src.model.as_ref().and_then(|m| m.bounds()) {
+            Some(b) => b,
+            None => match src.bounds() {
+                Some((lo, hi)) => ([lo[0], lo[1], -self.stock.thickness.max(0.01)], [hi[0], hi[1], 0.0]),
+                None => return,
+            },
+        };
+        let st = self.stock;
+        let (mut slo, mut shi) = ([plo[0] - st.side.max(0.0), plo[1] - st.side.max(0.0), plo[2] - st.bottom.max(0.0)], [phi[0] + st.side.max(0.0), phi[1] + st.side.max(0.0), phi[2] + st.top.max(0.0)]);
+        if st.shape == StockShape::Round {
+            // a bar big enough to hold the part's corners
+            let (cx, cy) = ((plo[0] + phi[0]) / 2.0, (plo[1] + phi[1]) / 2.0);
+            let rad = ((phi[0] - plo[0]).hypot(phi[1] - plo[1])) / 2.0 + st.side.max(0.0);
+            (slo[0], slo[1], shi[0], shi[1]) = (cx - rad, cy - rad, cx + rad, cy + rad);
+        }
+        // ---- turned for this setup ------------------------------------------------------
+        let turned = |lo: [f64; 3], hi: [f64; 3]| {
+            let (mut a, mut b) = ([f64::MAX; 3], [f64::MIN; 3]);
+            for c in 0..8 {
+                let p = rot([if c & 1 == 0 { lo[0] } else { hi[0] }, if c & 2 == 0 { lo[1] } else { hi[1] }, if c & 4 == 0 { lo[2] } else { hi[2] }]);
+                for k in 0..3 {
+                    a[k] = a[k].min(p[k]);
+                    b[k] = b[k].max(p[k]);
+                }
+            }
+            (a, b)
+        };
+        let ((plo, phi), (slo, shi)) = (turned(plo, phi), turned(slo, shi));
+        // ---- and moved so the origin is where it was asked for ----------------------------
+        let t = [
+            match self.placement.origin {
+                OriginXY::AsDrawn => [0.0, 0.0],
+                OriginXY::PartCorner => [-plo[0], -plo[1]],
+                OriginXY::PartCentre => [-(plo[0] + phi[0]) / 2.0, -(plo[1] + phi[1]) / 2.0],
+                OriginXY::StockCorner => [-slo[0], -slo[1]],
+                OriginXY::StockCentre => [-(slo[0] + shi[0]) / 2.0, -(slo[1] + shi[1]) / 2.0],
+                OriginXY::Picked => {
+                    let q = rot(self.placement.picked_xy);
+                    [-q[0], -q[1]]
+                }
+            },
+            [match self.placement.zero {
+                ZeroZ::AsDrawn => 0.0,
+                ZeroZ::StockTop => -shi[2],
+                ZeroZ::PartTop => -phi[2],
+                ZeroZ::PartBottom => -plo[2],
+                ZeroZ::PartCentre => -(plo[2] + phi[2]) / 2.0,
+                ZeroZ::Picked => -rot(self.placement.picked_z)[2],
+            }, 0.0],
+        ];
+        let t = [t[0][0], t[0][1], t[1][0]];
+        self.placed_from = Some(([[r[0][0], r[0][1]], [r[1][0], r[1][1]]], [t[0], t[1]]));
+        self.placed_full = Some((r, t));
+        let at2 = |p: [f64; 2]| {
+            let q = rot([p[0], p[1], 0.0]);
+            [q[0] + t[0], q[1] + t[1]]
+        };
+        let upright = up == Up::Top && self.placement.turn.rem_euclid(360.0).abs() < 1e-9;
+        let mut g = match &src.model {
+            // a model seen from another side has other outlines: trace them afresh
+            Some(m) if !upright => {
+                let mut g = mesh::geometry(m.transformed(r, t));
+                g.notes = src.notes.clone();
+                g
+            }
+            _ => {
+                let mut g = Geometry { chains: src.chains.clone(), holes: src.holes.clone(), notes: src.notes.clone(), model: None, stock_xy: None, stock_z: None };
+                for c in &mut g.chains {
+                    for p in &mut c.pts {
+                        *p = at2(*p);
+                    }
+                }
+                for h in &mut g.holes {
+                    h.at = at2(h.at);
+                }
+                g.model = src.model.as_ref().map(|m| m.transformed(r, t));
+                g
+            }
+        };
+        let (slo, shi) = ([slo[0] + t[0], slo[1] + t[1], slo[2] + t[2]], [shi[0] + t[0], shi[1] + t[1], shi[2] + t[2]]);
+        g.stock_xy = Some(([slo[0], slo[1]], [shi[0], shi[1]]));
+        g.stock_z = Some((slo[2], shi[2]));
+        self.geometry = g;
+        self.stock_box = Some((slo, shi));
+        self.top = shi[2];
+        // outlines traced from another side are different outlines: picks made before no longer point at them
+        let key = (up, (self.placement.turn * 1000.0).round() as i64);
+        if has_model && self.traced.is_some_and(|k| k != key) {
+            for op in &mut self.ops {
+                op.chains.clear();
+            }
+        }
+        self.traced = Some(key);
+    }
+
+    /// The space the tool's tip can reach, in the program's own coordinates:
+    /// from the table up, over the whole travel. `None` until a machine is
+    /// switched on and the stock placed.
+    pub fn envelope(&self) -> Option<([f64; 3], [f64; 3])> {
+        let (lo, _) = self.stock_box.filter(|_| self.machine.on)?;
+        let m = self.machine;
+        let low = [lo[0] - m.stock_at[0], lo[1] - m.stock_at[1], lo[2] - m.raise.max(0.0)];
+        Some((low, [low[0] + m.travel[0], low[1] + m.travel[1], low[2] + m.travel[2]]))
+    }
+
+    /// How this job's machine speeds up and slows down: the lathe's for a turning job, the mill's otherwise.
+    pub fn motion(&self) -> crate::gcode::timing::Motion {
+        self.turn.as_ref().map_or(self.machine.motion, |t| t.machine.motion)
+    }
+
+    /// How many minutes of cutting the tool with this number is good for:
+    /// its own figure, from the first toolpath that gives one, or else the
+    /// job's. 0 when neither is given.
+    pub fn life_of(&self, tool: u32) -> f64 {
+        let own = match &self.turn {
+            Some(t) => t.ops.iter().filter(|o| o.enabled && o.tool == tool && !o.kind.is_support()).map(|o| o.tool_life).find(|l| *l > 0.0),
+            None => self.ops.iter().filter(|o| o.enabled && o.tool == tool).map(|o| o.tool_life).find(|l| *l > 0.0),
+        };
+        own.unwrap_or(self.tool_life).max(0.0)
+    }
+
+    /// The round bar the stock is, when it is one and stands upright in this
+    /// setup: centre and radius.
+    pub fn round_stock(&self) -> Option<([f64; 2], f64)> {
+        let (lo, hi) = self.stock_box?;
+        (self.stock.shape == StockShape::Round && matches!(self.placement.up, Up::Top | Up::Bottom)).then(|| ([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], (hi[0] - lo[0]).min(hi[1] - lo[1]) / 2.0))
+    }
+}
+
+/// Whether the straight move from `a` to `b` passes over the box `lo..hi`.
+fn crosses_box(a: [f64; 2], b: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> bool {
+    // clip the move against the box, side by side
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for k in 0..2 {
+        let d = b[k] - a[k];
+        if d.abs() < 1e-12 {
+            if a[k] < lo[k] || a[k] > hi[k] {
+                return false;
+            }
+        } else {
+            let (mut u, mut v) = ((lo[k] - a[k]) / d, (hi[k] - a[k]) / d);
+            if u > v {
+                std::mem::swap(&mut u, &mut v);
+            }
+            t0 = t0.max(u);
+            t1 = t1.min(v);
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ---- the distance map ---------------------------------------------------------------
+
+/// Signed distance to the edges of a set of closed outlines, on a grid of
+/// points. Negative inside (even-odd, so an outline inside another is an island).
+pub struct Field {
+    pub origin: [f64; 2],
+    pub cell: f64,
+    pub nx: usize,
+    pub ny: usize,
+    pub d: Vec<f32>,
+}
+
+impl Field {
+    /// `margin` is how far outside the outlines paths will be wanted.
+    pub fn new(outlines: &[&Chain], margin: f64, resolution: usize) -> Option<Field> {
+        let (lo, hi) = bounds_of(outlines.iter().flat_map(|c| c.pts.iter().copied()))?;
+        let span = (hi[0] - lo[0]).max(hi[1] - lo[1]) + 2.0 * margin;
+        let cell = (span / resolution.clamp(40, 1200) as f64).max(1e-4);
+        let pad = margin + 3.0 * cell;
+        let origin = [lo[0] - pad, lo[1] - pad];
+        let nx = ((hi[0] - lo[0] + 2.0 * pad) / cell).ceil() as usize + 1;
+        let ny = ((hi[1] - lo[1] + 2.0 * pad) / cell).ceil() as usize + 1;
+        // edges, thinned to what the grid can resolve
+        let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+        for c in outlines {
+            let pts = simplify(&c.pts, c.closed, cell * 0.02);
+            let n = pts.len();
+            let last = if c.closed { n } else { n.saturating_sub(1) };
+            for i in 0..last {
+                segs.push((pts[i], pts[(i + 1) % n]));
+            }
+        }
+        if segs.is_empty() {
+            return None;
+        }
+        let mut d = vec![0.0f32; nx * ny];
+        let mut crossings: Vec<f64> = Vec::new();
+        for j in 0..ny {
+            let y = origin[1] + j as f64 * cell;
+            // where this row crosses the outlines, for inside / outside
+            crossings.clear();
+            for c in outlines.iter().filter(|c| c.closed) {
+                let n = c.pts.len();
+                for i in 0..n {
+                    let (a, b) = (c.pts[i], c.pts[(i + 1) % n]);
+                    if (a[1] > y) != (b[1] > y) {
+                        crossings.push(a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]));
+                    }
+                }
+            }
+            crossings.sort_by(|a, b| a.total_cmp(b));
+            let mut k = 0;
+            for i in 0..nx {
+                let x = origin[0] + i as f64 * cell;
+                while k < crossings.len() && crossings[k] < x {
+                    k += 1;
+                }
+                let mut best = f64::MAX;
+                for (a, b) in &segs {
+                    let v = seg_dist2([x, y], *a, *b);
+                    if v < best {
+                        best = v;
+                    }
+                }
+                let dist = best.sqrt();
+                d[j * nx + i] = if k % 2 == 1 { -dist } else { dist } as f32;
+            }
+        }
+        Some(Field { origin, cell, nx, ny, d })
+    }
+
+    pub fn min(&self) -> f64 {
+        self.d.iter().copied().fold(f32::MAX, f32::min) as f64
+    }
+
+    /// The distance at the grid point nearest `p`; far outside the map, a long way off.
+    pub fn at(&self, p: [f64; 2]) -> f64 {
+        let (i, j) = (((p[0] - self.origin[0]) / self.cell).round(), ((p[1] - self.origin[1]) / self.cell).round());
+        if i < 0.0 || j < 0.0 || i as usize >= self.nx || j as usize >= self.ny {
+            return 1e9;
+        }
+        self.d[j as usize * self.nx + i as usize] as f64
+    }
+
+    /// The closed lines on which the distance equals `level`.
+    pub fn contours(&self, level: f64) -> Vec<Chain> {
+        let (nx, ny) = (self.nx, self.ny);
+        let g = |i: usize, j: usize| self.d[j * nx + i] as f64 - level;
+        // a crossing sits on a grid edge; edges are numbered so both squares sharing one agree
+        let h_edge = |i: usize, j: usize| 2 * (j * nx + i);
+        let v_edge = |i: usize, j: usize| 2 * (j * nx + i) + 1;
+        let mut pos: HashMap<usize, [f64; 2]> = HashMap::new();
+        let mut links: HashMap<usize, Vec<usize>> = HashMap::new();
+        let cross = |a: f64, b: f64| if (a - b).abs() < 1e-12 { 0.5 } else { (a / (a - b)).clamp(0.0, 1.0) };
+        for j in 0..ny.saturating_sub(1) {
+            for i in 0..nx.saturating_sub(1) {
+                let (a, b, c, dd) = (g(i, j), g(i + 1, j), g(i + 1, j + 1), g(i, j + 1));
+                let idx = usize::from(a < 0.0) | usize::from(b < 0.0) << 1 | usize::from(c < 0.0) << 2 | usize::from(dd < 0.0) << 3;
+                if idx == 0 || idx == 15 {
+                    continue;
+                }
+                let (x0, y0) = (self.origin[0] + i as f64 * self.cell, self.origin[1] + j as f64 * self.cell);
+                let bottom = (h_edge(i, j), [x0 + cross(a, b) * self.cell, y0]);
+                let top = (h_edge(i, j + 1), [x0 + cross(dd, c) * self.cell, y0 + self.cell]);
+                let left = (v_edge(i, j), [x0, y0 + cross(a, dd) * self.cell]);
+                let right = (v_edge(i + 1, j), [x0 + self.cell, y0 + cross(b, c) * self.cell]);
+                let centre_in = (a + b + c + dd) / 4.0 < 0.0;
+                let pairs: &[((usize, [f64; 2]), (usize, [f64; 2]))] = match idx {
+                    1 | 14 => &[(left, bottom)],
+                    2 | 13 => &[(bottom, right)],
+                    3 | 12 => &[(left, right)],
+                    4 | 11 => &[(right, top)],
+                    6 | 9 => &[(bottom, top)],
+                    7 | 8 => &[(left, top)],
+                    5 if centre_in => &[(bottom, right), (top, left)],
+                    5 => &[(left, bottom), (right, top)],
+                    10 if centre_in => &[(left, bottom), (right, top)],
+                    _ => &[(bottom, right), (top, left)],
+                };
+                for (p, q) in pairs {
+                    pos.insert(p.0, p.1);
+                    pos.insert(q.0, q.1);
+                    links.entry(p.0).or_default().push(q.0);
+                    links.entry(q.0).or_default().push(p.0);
+                }
+            }
+        }
+        // walk the crossings into loops, in a steady order so the output does not shuffle
+        let mut keys: Vec<usize> = links.keys().copied().collect();
+        keys.sort_unstable();
+        let mut used: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for start in keys {
+            if used.contains(&start) {
+                continue;
+            }
+            let mut pts = vec![pos[&start]];
+            used.insert(start);
+            let (mut prev, mut cur) = (start, start);
+            let mut closed = false;
+            loop {
+                let next = links[&cur].iter().copied().find(|n| *n != prev && (!used.contains(n) || *n == start));
+                match next {
+                    Some(n) if n == start => {
+                        closed = pts.len() > 2;
+                        break;
+                    }
+                    Some(n) => {
+                        used.insert(n);
+                        pts.push(pos[&n]);
+                        prev = cur;
+                        cur = n;
+                    }
+                    None => break,
+                }
+            }
+            if pts.len() >= 3 {
+                out.push(Chain { pts: simplify(&pts, closed, 0.004), closed });
+            }
+        }
+        out
+    }
+}
+
+/// Drop points that lie within `tol` of the line through their neighbours.
+pub fn simplify(pts: &[[f64; 2]], closed: bool, tol: f64) -> Vec<[f64; 2]> {
+    if pts.len() < 4 {
+        return pts.to_vec();
+    }
+    fn dp(pts: &[[f64; 2]], tol2: f64, keep: &mut Vec<[f64; 2]>) {
+        let (a, b) = (pts[0], pts[pts.len() - 1]);
+        let (mut worst, mut at) = (0.0, 0);
+        for (i, p) in pts.iter().enumerate().skip(1).take(pts.len().saturating_sub(2)) {
+            let d = seg_dist2(*p, a, b);
+            if d > worst {
+                worst = d;
+                at = i;
+            }
+        }
+        if worst > tol2 && at > 0 {
+            dp(&pts[..=at], tol2, keep);
+            dp(&pts[at..], tol2, keep);
+        } else {
+            keep.push(b);
+        }
+    }
+    let mut out = vec![pts[0]];
+    if closed {
+        // split at the point farthest from the start so both halves have real ends
+        let far = (1..pts.len())
+            .max_by(|a, b| {
+                let d = |i: usize| (pts[i][0] - pts[0][0]).powi(2) + (pts[i][1] - pts[0][1]).powi(2);
+                d(*a).total_cmp(&d(*b))
+            })
+            .unwrap_or(pts.len() / 2);
+        dp(&pts[..=far], tol * tol, &mut out);
+        let mut rest: Vec<[f64; 2]> = pts[far..].to_vec();
+        rest.push(pts[0]);
+        dp(&rest, tol * tol, &mut out);
+        out.pop(); // the start again
+    } else {
+        dp(pts, tol * tol, &mut out);
+    }
+    out
+}
+
+// ---- toolpaths ---------------------------------------------------------------------
+
+/// A horizontal path the tool follows at each depth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Path2 {
+    pub pts: Vec<[f64; 2]>,
+    pub closed: bool,
+}
+
+/// What one operation will do, before it is written as G-code.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Plan {
+    /// Paths cut at every depth, in order.
+    pub paths: Vec<Path2>,
+    /// Paths that rise and fall, each cut once (3D toolpaths).
+    pub paths3: Vec<Vec<[f64; 3]>>,
+    /// Holes to drill, in order.
+    pub holes: Vec<[f64; 2]>,
+    pub depths: Vec<f64>,
+    /// Why nothing could be planned, or something the user should know.
+    pub note: Option<String>,
+    /// For each 3D path: the height to travel at to the next one, when that
+    /// can be lower than the retract height.
+    pub hops: Vec<Option<f64>>,
+    /// For each flat path: the arcs it is entered and left by.
+    pub leads: Vec<Option<Lead>>,
+    /// Things the user should know that did not stop the toolpath.
+    pub warnings: Vec<String>,
+    /// For each flat path cut with the control's cutter compensation: where the
+    /// straight move onto it begins, and where the one off it ends.
+    pub comp_leads: Vec<Option<([f64; 2], [f64; 2])>>,
+    /// Paths with the tool's direction at every point: x, y, z, then the A
+    /// and C angles in degrees. Unless `on_part`, positions are in the tool's
+    /// own frame, where it stands upright.
+    pub paths5: Vec<Vec<[f64; 5]>>,
+    /// The positions of `paths5` are on the part as it was drawn.
+    pub on_part: bool,
+    /// In the tool's frame: the height feeding starts from, and the height to travel at.
+    pub retract5: f64,
+    pub clear5: f64,
+}
+
+/// The way into and out of a closed contour: a quarter circle either side of
+/// its start, on the side away from the part.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lead {
+    /// Where the tool comes down.
+    pub from: [f64; 2],
+    pub centre: [f64; 2],
+    /// Where it lifts off.
+    pub to: [f64; 2],
+}
+
+/// One move of a path once curves have been found in it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Move {
+    Line([f64; 2]),
+    Arc { to: [f64; 2], centre: [f64; 2], ccw: bool },
+}
+
+/// Find the arcs in a run of points. `pts[0]` is where the tool already is;
+/// the moves returned visit the rest. A stretch of at least four points that
+/// lie on one circle to within `tol` becomes a single arc.
+pub fn fit_arcs(pts: &[[f64; 2]], tol: f64) -> Vec<Move> {
+    let mut out = Vec::new();
+    let n = pts.len();
+    let mut i = 0;
+    while i + 1 < n {
+        let mut best: Option<(usize, [f64; 2], bool)> = None;
+        let mut j = i + 3;
+        while j < n && j - i <= 240 {
+            let (a, m, b) = (pts[i], pts[(i + j) / 2], pts[j]);
+            // the circle through the two ends and the middle
+            let d = 2.0 * (a[0] * (m[1] - b[1]) + m[0] * (b[1] - a[1]) + b[0] * (a[1] - m[1]));
+            if d.abs() < 1e-9 {
+                break;
+            }
+            let (sa, sm, sb) = (a[0] * a[0] + a[1] * a[1], m[0] * m[0] + m[1] * m[1], b[0] * b[0] + b[1] * b[1]);
+            let c = [(sa * (m[1] - b[1]) + sm * (b[1] - a[1]) + sb * (a[1] - m[1])) / d, (sa * (b[0] - m[0]) + sm * (a[0] - b[0]) + sb * (m[0] - a[0])) / d];
+            let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+            if !(0.2..=2000.0).contains(&r) {
+                break;
+            }
+            let ccw = (a[0] - c[0]) * (m[1] - c[1]) - (a[1] - c[1]) * (m[0] - c[0]) > 0.0;
+            // every point, and the middle of every step between them, on the circle; always turning the same way
+            let mut ok = true;
+            let mut swept = 0.0;
+            for k in i..j {
+                let (p, q) = (pts[k], pts[k + 1]);
+                let mid = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+                let turn = ((p[0] - c[0]) * (q[1] - c[1]) - (p[1] - c[1]) * (q[0] - c[0])).atan2((p[0] - c[0]) * (q[0] - c[0]) + (p[1] - c[1]) * (q[1] - c[1]));
+                swept += turn;
+                if ((q[0] - c[0]).hypot(q[1] - c[1]) - r).abs() > tol || ((mid[0] - c[0]).hypot(mid[1] - c[1]) - r).abs() > tol || (turn > 0.0) != ccw || turn.abs() > 1.0 {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || swept.abs() > 5.2 {
+                break;
+            }
+            if swept.abs() > 0.12 {
+                best = Some((j, c, ccw));
+            }
+            j += 1;
+        }
+        match best {
+            Some((j, centre, ccw)) => {
+                out.push(Move::Arc { to: pts[j], centre, ccw });
+                i = j;
+            }
+            None => {
+                out.push(Move::Line(pts[i + 1]));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+const RESOLUTION: usize = 420;
+
+fn oriented(mut c: Chain, ccw: bool) -> Path2 {
+    if (c.area() > 0.0) != ccw {
+        c.pts.reverse();
+    }
+    Path2 { pts: c.pts, closed: c.closed }
+}
+
+/// The chains an operation works on when none have been picked for it: a
+/// contour takes the largest outline, a pocket every other closed outline (or
+/// the only one), facing all of them. Circles are left for drilling.
+pub fn auto_chains(op: &Op, g: &Geometry) -> Vec<usize> {
+    let is_hole = |i: usize| g.holes.iter().any(|h| h.chain == Some(i));
+    let closed: Vec<usize> = (0..g.chains.len()).filter(|i| g.chains[*i].closed && !is_hole(*i)).collect();
+    let largest = closed.iter().copied().max_by(|a, b| g.chains[*a].area().abs().total_cmp(&g.chains[*b].area().abs()));
+    match op.kind {
+        OpKind::Drill => g.holes.iter().filter_map(|h| h.chain).collect(),
+        OpKind::Surface | OpKind::Rough | OpKind::Waterline | OpKind::Flats | OpKind::Rotary | OpKind::Probe | OpKind::ToolSet => Vec::new(),
+        OpKind::Face => (0..g.chains.len()).collect(),
+        OpKind::Contour if op.side == Side::On => (0..g.chains.len()).filter(|i| !is_hole(*i)).collect(),
+        OpKind::Contour => largest.into_iter().collect(),
+        OpKind::Pocket if closed.len() > 1 => closed.into_iter().filter(|i| Some(*i) != largest).collect(),
+        OpKind::Pocket => closed,
+    }
+}
+
+/// The chains an operation works on: its own choice, or the automatic one.
+fn chosen<'a>(op: &Op, g: &'a Geometry, want_closed: bool) -> Vec<&'a Chain> {
+    let picked = if op.chains.is_empty() { auto_chains(op, g) } else { op.chains.clone() };
+    picked.iter().filter_map(|i| g.chains.get(*i)).filter(|c| c.closed || !want_closed).collect()
+}
+
+/// Drop the points of a 3D path that lie within `tol` of the line through their neighbours.
+fn simplify3(pts: &[[f64; 3]], tol: f64) -> Vec<[f64; 3]> {
+    fn dp(pts: &[[f64; 3]], tol2: f64, keep: &mut Vec<[f64; 3]>) {
+        let (a, b) = (pts[0], pts[pts.len() - 1]);
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        let (mut worst, mut at) = (0.0, 0);
+        for (i, p) in pts.iter().enumerate().skip(1).take(pts.len().saturating_sub(2)) {
+            let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+            let t = if len2 < 1e-18 { 0.0 } else { ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / len2).clamp(0.0, 1.0) };
+            let e = [ap[0] - t * ab[0], ap[1] - t * ab[1], ap[2] - t * ab[2]];
+            let d = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+            if d > worst {
+                worst = d;
+                at = i;
+            }
+        }
+        if worst > tol2 && at > 0 {
+            dp(&pts[..=at], tol2, keep);
+            dp(&pts[at..], tol2, keep);
+        } else {
+            keep.push(b);
+        }
+    }
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let mut out = vec![pts[0]];
+    dp(pts, tol * tol, &mut out);
+    out
+}
+
+impl Op {
+    /// The shape of this toolpath's tool, for following a model.
+    pub fn cutter(&self) -> mesh::Cutter {
+        let r = (self.diameter / 2.0).max(0.05);
+        if self.taper > 1e-6 {
+            // a tapered ball: the diameter is the tip's; the sides lean out for a flute length of 25 mm
+            let a = self.taper.clamp(0.5, 45.0).to_radians();
+            mesh::Cutter { radius: r * a.cos() + (25.0 - r * (1.0 - a.sin())).max(0.0) * a.tan(), corner: r, taper: a }
+        } else if self.tool_kind.like() == ToolKind::Ball {
+            mesh::Cutter { radius: r, corner: r, taper: 0.0 }
+        } else {
+            mesh::Cutter { radius: r, corner: self.corner_radius.clamp(0.0, r), taper: 0.0 }
+        }
+    }
+}
+
+/// Whether a point is inside the outlines picked to bound a 3D toolpath
+/// (even-odd, so an outline inside another is a hole). With none picked,
+/// everywhere is inside.
+fn bounded<'a>(op: &'a Op, g: &'a Geometry) -> impl Fn(f64, f64) -> bool + 'a {
+    let chains: Vec<&Chain> = op.chains.iter().filter_map(|i| g.chains.get(*i)).filter(|c| c.closed).collect();
+    move |x: f64, y: f64| {
+        if chains.is_empty() {
+            return true;
+        }
+        let mut inside = false;
+        for c in &chains {
+            let n = c.pts.len();
+            for k in 0..n {
+                let (a, b) = (c.pts[k], c.pts[(k + 1) % n]);
+                if (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+}
+
+/// How steep a surface given as heights on a grid is at each cell, in
+/// degrees from level. A drop between neighbours counts as a wall.
+fn slopes(z: &[f32], nx: usize, ny: usize, cell: f64) -> Vec<f32> {
+    let mut out = vec![0.0f32; nx * ny];
+    for j in 0..ny {
+        for i in 0..nx {
+            let at = |a: usize, b: usize| z[b * nx + a] as f64;
+            let (il, ir, jl, jr) = (i.saturating_sub(1), (i + 1).min(nx - 1), j.saturating_sub(1), (j + 1).min(ny - 1));
+            // the steeper of the two sides, so the foot and the top of a wall both count as wall
+            let here = at(i, j);
+            let gx = (at(ir, j) - here).abs().max((here - at(il, j)).abs()) / cell;
+            let gy = (at(i, jr) - here).abs().max((here - at(i, jl)).abs()) / cell;
+            out[j * nx + i] = gx.hypot(gy).atan().to_degrees() as f32;
+        }
+    }
+    out
+}
+
+/// Passes side by side over a rectangle: along each one, the stretches where
+/// `height` gives a height are cut at it, and stretches on neighbouring passes
+/// that end close together are joined into one path.
+/// The other ways a Surface toolpath can cover a model: see [`Pattern`].
+/// `height` is where the tool's tip may be over a point, or `None` where it
+/// is not wanted.
+fn surface_pattern(op: &Op, g: &Geometry, f: &Finish, over: f64, height: &dyn Fn(f64, f64) -> Option<f64>) -> Result<Vec<Vec<[f64; 3]>>, String> {
+    use std::f64::consts::TAU;
+    let r = f.tool.radius;
+    let (nx, ny, cell) = (f.hm.nx, f.hm.ny, f.hm.cell);
+    let (lo, hi) = ([f.lo[0] - r, f.lo[1] - r], [f.hi[0] + r, f.hi[1] + r]);
+    let fine = 2.0 * cell;
+    let mut out: Vec<Vec<[f64; 3]>> = Vec::new();
+    // a line of places in plan becomes paths on the surface, broken wherever the tool is not wanted
+    let run = |pts: &mut dyn Iterator<Item = [f64; 2]>, sink: f64, out: &mut Vec<Vec<[f64; 3]>>| {
+        let mut piece: Vec<[f64; 3]> = Vec::new();
+        for q in pts {
+            let inside = q[0] >= lo[0] - 1e-9 && q[0] <= hi[0] + 1e-9 && q[1] >= lo[1] - 1e-9 && q[1] <= hi[1] + 1e-9;
+            match inside.then(|| height(q[0], q[1])).flatten() {
+                Some(z) => piece.push([q[0], q[1], z - sink]),
+                None => {
+                    if piece.len() > 1 {
+                        out.push(simplify3(&std::mem::take(&mut piece), 0.01));
+                    }
+                    piece.clear();
+                }
+            }
+        }
+        if piece.len() > 1 {
+            out.push(simplify3(&piece, 0.01));
+        }
+    };
+    // a line with points no further apart than the surface is known
+    let dense = |line: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        let mut v = Vec::new();
+        for w in line.windows(2) {
+            let n = (((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / fine).ceil() as usize).max(1);
+            v.extend((0..n).map(|k| [w[0][0] + (w[1][0] - w[0][0]) * k as f64 / n as f64, w[0][1] + (w[1][1] - w[0][1]) * k as f64 / n as f64]));
+        }
+        v.extend(line.last());
+        v
+    };
+    let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let far = (hi[0] - lo[0]).hypot(hi[1] - lo[1]) / 2.0;
+    let grid = [f.hm.origin[0] + 0.5 * cell, f.hm.origin[1] + 0.5 * cell];
+    match op.pattern {
+        Pattern::Passes => {}
+        Pattern::Spiral => {
+            // out from the middle, a stepover further each turn
+            let mut pts = Vec::new();
+            let mut a = 0.0f64;
+            loop {
+                let round = over * a / TAU;
+                if round > far {
+                    break;
+                }
+                pts.push([mid[0] + round * a.cos(), mid[1] + round * a.sin()]);
+                a += fine / round.max(fine);
+            }
+            run(&mut pts.into_iter(), 0.0, &mut out);
+        }
+        Pattern::Radial => {
+            // spokes a stepover apart at the rim, out along one and back along the next
+            let spokes = ((TAU * far / over).ceil() as usize).clamp(8, 7200);
+            let steps = ((far / fine).ceil() as usize).max(1);
+            let mut pts = Vec::with_capacity(spokes * (steps + 1));
+            for k in 0..spokes {
+                let a = TAU * k as f64 / spokes as f64;
+                for n in 0..=steps {
+                    let n = if k % 2 == 0 { n } else { steps - n };
+                    let round = over.min(far) + (far - over.min(far)) * n as f64 / steps as f64;
+                    pts.push([mid[0] + round * a.cos(), mid[1] + round * a.sin()]);
+                }
+            }
+            run(&mut pts.into_iter(), 0.0, &mut out);
+        }
+        Pattern::Scallop => {
+            // how far each place is from the edge of what is to be cut, measured over the
+            // surface, so the passes are the same distance apart on a slope as on the level
+            use std::cmp::Reverse;
+            let at = |k: usize| [grid[0] + (k % nx) as f64 * cell, grid[1] + (k / nx) as f64 * cell];
+            let wanted: Vec<bool> = (0..nx * ny).map(|k| { let q = at(k); q[0] >= lo[0] && q[0] <= hi[0] && q[1] >= lo[1] && q[1] <= hi[1] && height(q[0], q[1]).is_some() }).collect();
+            let mut far_away = vec![u64::MAX; nx * ny];
+            let mut queue = std::collections::BinaryHeap::new();
+            for k in 0..nx * ny {
+                let (i, j) = (k % nx, k / nx);
+                let edge = i == 0 || j == 0 || i + 1 == nx || j + 1 == ny || !wanted[k - 1] || !wanted[k + 1] || !wanted[k - nx] || !wanted[k + nx];
+                if wanted[k] && edge {
+                    far_away[k] = 0;
+                    queue.push(Reverse((0u64, k)));
+                }
+            }
+            while let Some(Reverse((d, k))) = queue.pop() {
+                if d > far_away[k] {
+                    continue;
+                }
+                let (i, j) = ((k % nx) as i64, (k / nx) as i64);
+                for (a, b) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                    let (x, y) = (i + a, j + b);
+                    if x < 0 || y < 0 || x >= nx as i64 || y >= ny as i64 {
+                        continue;
+                    }
+                    let n = y as usize * nx + x as usize;
+                    if !wanted[n] {
+                        continue;
+                    }
+                    // (in microns, so the queue can order whole numbers)
+                    let flat = cell * ((a * a + b * b) as f64).sqrt();
+                    let step = (flat.hypot((f.surface[n] - f.surface[k]) as f64) * 1000.0) as u64;
+                    if d + step < far_away[n] {
+                        far_away[n] = d + step;
+                        queue.push(Reverse((d + step, n)));
+                    }
+                }
+            }
+            let deepest = far_away.iter().filter(|d| **d != u64::MAX).max().copied().unwrap_or(0) as f64 / 1000.0;
+            let levels = ((deepest / over).ceil() as usize).min(4000);
+            for n in 0..levels {
+                let level = (n as f64 + 0.5) * over;
+                let field = Field { origin: grid, cell, nx, ny, d: far_away.iter().map(|d| if *d == u64::MAX { -1.0 } else { (*d as f64 / 1000.0 - level) as f32 }).collect() };
+                for c in field.contours(0.0) {
+                    let mut line = c.pts.clone();
+                    if c.closed {
+                        line.push(line[0]);
+                    }
+                    run(&mut line.into_iter(), 0.0, &mut out);
+                }
+            }
+        }
+        Pattern::Flow => {
+            // how far each place is from the chosen line, measured over the surface: passes
+            // along the lines of equal distance follow the line's own shape across the part,
+            // and passes up the slope of that distance cross it
+            use std::cmp::Reverse;
+            let picked: Vec<&Chain> = op.chains.iter().filter_map(|i| g.chains.get(*i)).filter(|c| c.pts.len() >= 2).collect();
+            if picked.is_empty() {
+                return Err("Flow needs a line chosen under Geometry: the passes follow it across the surface".into());
+            }
+            let whole = |c: &Chain| { let mut v = c.pts.clone(); if c.closed { v.push(v[0]); } v };
+            let lines: Vec<Vec<[f64; 2]>> = picked.iter().map(|c| dense(&whole(c))).collect();
+            let at = |k: usize| [grid[0] + (k % nx) as f64 * cell, grid[1] + (k / nx) as f64 * cell];
+            let wanted: Vec<bool> = (0..nx * ny).map(|k| { let q = at(k); q[0] >= lo[0] && q[0] <= hi[0] && q[1] >= lo[1] && q[1] <= hi[1] && height(q[0], q[1]).is_some() }).collect();
+            let mut far_away = vec![u64::MAX; nx * ny];
+            let mut queue = std::collections::BinaryHeap::new();
+            // the line's own places start it off, each by how far the middle of its cell is from the line
+            for q in lines.iter().flatten() {
+                let (i, j) = (((q[0] - grid[0]) / cell).round() as i64, ((q[1] - grid[1]) / cell).round() as i64);
+                for (a, b) in [(0i64, 0i64), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let (x, y) = (i + a, j + b);
+                    if x < 0 || y < 0 || x >= nx as i64 || y >= ny as i64 {
+                        continue;
+                    }
+                    let k = y as usize * nx + x as usize;
+                    let d = ((at(k)[0] - q[0]).hypot(at(k)[1] - q[1]) * 1000.0) as u64;
+                    if wanted[k] && d < far_away[k] {
+                        far_away[k] = d;
+                        queue.push(Reverse((d, k)));
+                    }
+                }
+            }
+            if queue.is_empty() {
+                return Err("The line chosen for Flow does not lie over the part of the model being cut".into());
+            }
+            while let Some(Reverse((d, k))) = queue.pop() {
+                if d > far_away[k] {
+                    continue;
+                }
+                let (i, j) = ((k % nx) as i64, (k / nx) as i64);
+                for (a, b) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                    let (x, y) = (i + a, j + b);
+                    if x < 0 || y < 0 || x >= nx as i64 || y >= ny as i64 {
+                        continue;
+                    }
+                    let n = y as usize * nx + x as usize;
+                    if !wanted[n] {
+                        continue;
+                    }
+                    let flat = cell * ((a * a + b * b) as f64).sqrt();
+                    let step = (flat.hypot((f.surface[n] - f.surface[k]) as f64) * 1000.0) as u64;
+                    if d + step < far_away[n] {
+                        far_away[n] = d + step;
+                        queue.push(Reverse((d + step, n)));
+                    }
+                }
+            }
+            let deepest = far_away.iter().filter(|d| **d != u64::MAX).max().copied().unwrap_or(0) as f64 / 1000.0;
+            if !op.flow_across {
+                // along: the line itself, then a pass at each stepover out from it
+                for line in &lines {
+                    run(&mut line.clone().into_iter(), 0.0, &mut out);
+                }
+                let levels = ((deepest / over).floor() as usize).min(4000);
+                for n in 1..=levels {
+                    let level = n as f64 * over;
+                    let field = Field { origin: grid, cell, nx, ny, d: far_away.iter().map(|d| if *d == u64::MAX { 1.0e6 } else { (*d as f64 / 1000.0 - level) as f32 }).collect() };
+                    for c in field.contours(0.0) {
+                        let mut line = c.pts.clone();
+                        if c.closed {
+                            line.push(line[0]);
+                        }
+                        run(&mut line.into_iter(), 0.0, &mut out);
+                    }
+                }
+            } else {
+                // across: from places a stepover apart along the line, out both ways up the slope of the distance
+                let dist = |q: [f64; 2]| -> Option<f64> {
+                    let (i, j) = (((q[0] - grid[0]) / cell).round() as i64, ((q[1] - grid[1]) / cell).round() as i64);
+                    if i < 0 || j < 0 || i >= nx as i64 || j >= ny as i64 {
+                        return None;
+                    }
+                    let d = far_away[j as usize * nx + i as usize];
+                    (d != u64::MAX).then_some(d as f64 / 1000.0)
+                };
+                // which way the distance grows fastest, from the places two cells either side
+                let uphill = |q: [f64; 2]| -> Option<[f64; 2]> {
+                    let h = 2.0 * cell;
+                    let here = dist(q)?;
+                    let gx = dist([q[0] + h, q[1]]).unwrap_or(here) - dist([q[0] - h, q[1]]).unwrap_or(here);
+                    let gy = dist([q[0], q[1] + h]).unwrap_or(here) - dist([q[0], q[1] - h]).unwrap_or(here);
+                    let l = gx.hypot(gy);
+                    (l > 1e-9).then(|| [gx / l, gy / l])
+                };
+                let climb = |from: [f64; 2]| -> Vec<[f64; 2]> {
+                    let mut pts = vec![from];
+                    let mut q = from;
+                    let mut best = dist(q).unwrap_or(0.0);
+                    for _ in 0..((2.0 * deepest / fine) as usize + 64).min(200_000) {
+                        let Some(d) = uphill(q) else { break };
+                        q = [q[0] + d[0] * fine, q[1] + d[1] * fine];
+                        match dist(q) {
+                            // (once it stops gaining, it has reached a ridge of the distance or the edge)
+                            Some(v) if v > best - 0.25 * fine => best = best.max(v),
+                            _ => break,
+                        }
+                        pts.push(q);
+                    }
+                    pts
+                };
+                let mut flip = false;
+                for line in &lines {
+                    let mut gone = over;
+                    for w in line.windows(2) {
+                        let seg = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                        gone += seg;
+                        if gone < over || seg < 1e-12 {
+                            continue;
+                        }
+                        gone = 0.0;
+                        let n = [-(w[1][1] - w[0][1]) / seg, (w[1][0] - w[0][0]) / seg];
+                        let off = 2.5 * cell;
+                        let mut pass = climb([w[0][0] + n[0] * off, w[0][1] + n[1] * off]);
+                        pass.reverse();
+                        pass.push(w[0]);
+                        pass.extend(climb([w[0][0] - n[0] * off, w[0][1] - n[1] * off]));
+                        // back and forth, so the next begins near where this one ended
+                        if flip {
+                            pass.reverse();
+                        }
+                        flip = !flip;
+                        run(&mut pass.into_iter(), 0.0, &mut out);
+                    }
+                }
+            }
+        }
+        Pattern::Pencil => {
+            // inside corners: where the surface the tool rides on is creased, lower than the
+            // places either side of it by more than a smooth curve would be
+            let k = ((0.5 * r / cell).round() as i64).max(1);
+            let s = |i: i64, j: i64| f.surface[(j.clamp(0, ny as i64 - 1) as usize) * nx + i.clamp(0, nx as i64 - 1) as usize] as f64;
+            let dip = |i: i64, j: i64, d: (i64, i64)| (s(i - k * d.0, j - k * d.1) + s(i + k * d.0, j + k * d.1)) / 2.0 - s(i, j);
+            let sharp = 0.25 * k as f64 * cell;
+            let mut crease = vec![false; nx * ny];
+            for j in 0..ny as i64 {
+                for i in 0..nx as i64 {
+                    let Some((d, v)) = [(1i64, 0i64), (0, 1), (1, 1), (1, -1)].into_iter().map(|d| (d, dip(i, j, d))).max_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
+                    // the very bottom of the crease only: a line, not a band
+                    // (and on the model: where the tool is down on nothing, beside the part or through a hole, is no corner of it)
+                    if v > sharp && v >= dip(i - d.0, j - d.1, d) && v > dip(i + d.0, j + d.1, d) && s(i, j) > f.hm.floor as f64 + op.leave.max(0.0) + 0.05 {
+                        let q = [grid[0] + i as f64 * cell, grid[1] + j as f64 * cell];
+                        crease[j as usize * nx + i as usize] = height(q[0], q[1]).is_some();
+                    }
+                }
+            }
+            if !crease.iter().any(|c| *c) {
+                return Err("The model has no inside corners for a pencil pass to follow".into());
+            }
+            // there and back along each: a loop drawn close round the line
+            let from = distances(&crease, nx, ny);
+            let field = Field { origin: grid, cell, nx, ny, d: from.iter().map(|d| d - 0.75).collect() };
+            for c in field.contours(0.0) {
+                let mut line = c.pts.clone();
+                if c.closed {
+                    line.push(line[0]);
+                }
+                let long: f64 = line.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+                if long > 4.0 * r {
+                    run(&mut line.into_iter(), 0.0, &mut out);
+                }
+            }
+        }
+        Pattern::Morph => {
+            let picked: Vec<&Chain> = op.chains.iter().filter_map(|i| g.chains.get(*i)).collect();
+            if picked.len() != 2 {
+                return Err("Morph needs two lines chosen under Geometry: the passes change from one into the other".into());
+            }
+            let whole = |c: &Chain| { let mut v = c.pts.clone(); if c.closed && !v.is_empty() { v.push(v[0]); } v };
+            let (a, mut b) = (whole(picked[0]), whole(picked[1]));
+            if a.len() < 2 || b.len() < 2 {
+                return Err("Morph needs two lines, not points".into());
+            }
+            // the same way along both
+            let gap = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+            if gap(a[0], b[b.len() - 1]) + gap(a[a.len() - 1], b[0]) < gap(a[0], b[0]) + gap(a[a.len() - 1], b[b.len() - 1]) {
+                b.reverse();
+            }
+            let along = |line: &[[f64; 2]], n: usize| -> Vec<[f64; 2]> {
+                let lens: Vec<f64> = line.windows(2).map(|w| gap(w[0], w[1])).collect();
+                let total: f64 = lens.iter().sum();
+                let (mut seg, mut before) = (0usize, 0.0);
+                (0..=n).map(|k| {
+                    let s = total * k as f64 / n as f64;
+                    while seg + 1 < lens.len() && s > before + lens[seg] {
+                        before += lens[seg];
+                        seg += 1;
+                    }
+                    let t = if lens[seg] > 1e-12 { ((s - before) / lens[seg]).clamp(0.0, 1.0) } else { 0.0 };
+                    [line[seg][0] + (line[seg + 1][0] - line[seg][0]) * t, line[seg][1] + (line[seg + 1][1] - line[seg][1]) * t]
+                }).collect()
+            };
+            let len = |line: &[[f64; 2]]| line.windows(2).map(|w| gap(w[0], w[1])).sum::<f64>();
+            let n = ((len(&a).max(len(&b)) / fine).ceil() as usize).max(2);
+            let (pa, pb) = (along(&a, n), along(&b, n));
+            let apart = pa.iter().zip(&pb).map(|(p, q)| gap(*p, *q)).fold(0.0, f64::max);
+            let passes = ((apart / over).ceil() as usize).max(1);
+            let mut pts = Vec::with_capacity((passes + 1) * (n + 1));
+            for k in 0..=passes {
+                let t = k as f64 / passes as f64;
+                let line = pa.iter().zip(&pb).map(|(p, q)| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]);
+                if k % 2 == 0 { pts.extend(line) } else { pts.extend(line.rev()) }
+            }
+            run(&mut pts.into_iter(), 0.0, &mut out);
+        }
+        Pattern::Project => {
+            let picked: Vec<&Chain> = if op.chains.is_empty() { g.chains.iter().collect() } else { op.chains.iter().filter_map(|i| g.chains.get(*i)).collect() };
+            if picked.is_empty() {
+                return Err("Nothing to project: choose lines of the drawing under Geometry".into());
+            }
+            for c in picked {
+                let mut line = c.pts.clone();
+                if c.closed && !line.is_empty() {
+                    line.push(line[0]);
+                }
+                if line.len() > 1 {
+                    run(&mut dense(&line).into_iter(), op.engrave.max(0.0), &mut out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// As [`raster`], but each pass is circles of radius `round` stepping `on`
+/// along it, the passes a circle's width apart: the tool only ever takes a
+/// thin crescent, where a straight first pass is a slot. `fine` is how
+/// closely the surface is to be followed round each circle.
+fn raster_circles(lo: [f64; 2], hi: [f64; 2], round: f64, on: f64, fine: f64, height: impl Fn(f64, f64) -> Option<f64>) -> Vec<Vec<[f64; 3]>> {
+    use std::f64::consts::{PI, TAU};
+    let lanes = (((hi[1] - lo[1]) / (2.0 * round)).ceil() as usize).max(1);
+    let count = (((hi[0] - lo[0]) / on.max(0.02)).ceil() as usize).max(1);
+    let sides = ((TAU * round / fine.max(0.05)).ceil() as usize).clamp(16, 48);
+    let mut out: Vec<Vec<[f64; 3]>> = Vec::new();
+    let mut current: Vec<[f64; 3]> = Vec::new();
+    for j in 0..lanes {
+        let y = lo[1] + (hi[1] - lo[1]) * (j as f64 + 0.5) / lanes as f64;
+        // to and fro; each circle begun at its back, where the one before has cut
+        let heading = if j % 2 == 0 { 0.0 } else { PI };
+        let mut pieces: Vec<Vec<[f64; 3]>> = Vec::new();
+        let mut piece: Vec<[f64; 3]> = Vec::new();
+        for i in 0..=count {
+            let i = if j % 2 == 0 { i } else { count - i };
+            let x = lo[0] + (hi[0] - lo[0]) * i as f64 / count as f64;
+            for n in 0..=sides {
+                let a = heading + PI + TAU * n as f64 / sides as f64;
+                let q = [(x + round * a.cos()).clamp(lo[0], hi[0]), (y + round * a.sin()).clamp(lo[1], hi[1])];
+                match height(q[0], q[1]) {
+                    Some(z) => piece.push([q[0], q[1], z]),
+                    None => {
+                        if piece.len() > 1 {
+                            pieces.push(std::mem::take(&mut piece));
+                        }
+                        piece.clear();
+                    }
+                }
+            }
+        }
+        if piece.len() > 1 {
+            pieces.push(piece);
+        }
+        for p in pieces {
+            let near = current.last().is_some_and(|q| (q[0] - p[0][0]).hypot(q[1] - p[0][1]) <= 2.0 * round * 1.6 + fine);
+            if near {
+                // stepping across to the next piece, stay as high as either end
+                let last = *current.last().unwrap();
+                let z = last[2].max(p[0][2]);
+                current.push([last[0], last[1], z]);
+                current.push([p[0][0], p[0][1], z]);
+            } else if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            current.extend(p);
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn raster(lo: [f64; 2], hi: [f64; 2], over: f64, along: f64, height: impl Fn(f64, f64) -> Option<f64>) -> Vec<Vec<[f64; 3]>> {
+    let rows = (((hi[1] - lo[1]) / over).ceil() as usize).max(1);
+    let cols = (((hi[0] - lo[0]) / along).ceil() as usize).max(1);
+    let mut out: Vec<Vec<[f64; 3]>> = Vec::new();
+    let mut current: Vec<[f64; 3]> = Vec::new();
+    for j in 0..=rows {
+        let y = (lo[1] + j as f64 * over).min(hi[1]);
+        let mut pieces: Vec<Vec<[f64; 3]>> = Vec::new();
+        let mut piece: Vec<[f64; 3]> = Vec::new();
+        for i in 0..=cols {
+            let x = lo[0] + (hi[0] - lo[0]) * i as f64 / cols as f64;
+            match height(x, y) {
+                Some(z) => piece.push([x, y, z]),
+                None => {
+                    if piece.len() > 1 {
+                        pieces.push(std::mem::take(&mut piece));
+                    }
+                    piece.clear();
+                }
+            }
+        }
+        if piece.len() > 1 {
+            pieces.push(piece);
+        }
+        if j % 2 == 1 {
+            pieces.reverse();
+            for p in &mut pieces {
+                p.reverse();
+            }
+        }
+        for p in pieces {
+            let p = simplify3(&p, 0.01);
+            let near = current.last().is_some_and(|q| (q[0] - p[0][0]).hypot(q[1] - p[0][1]) <= over * 1.6 + along);
+            if near {
+                // stepping across to the next pass, stay as high as either end
+                let last = *current.last().unwrap();
+                let z = last[2].max(p[0][2]);
+                current.push([last[0], last[1], z]);
+                current.push([p[0][0], p[0][1], z]);
+            } else if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            current.extend(p);
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// The lowest the tool's tip may be over each cell before its holder touches
+/// the model: the highest point of the model anywhere under the holder, less
+/// how far the tool sticks out, with half a millimetre to spare. `None` when
+/// the toolpath's tool has no holder described.
+fn holder_floor(op: &Op, hm: &mesh::HeightMap) -> Option<Vec<f32>> {
+    if op.stickout <= 0.0 || op.holder_dia <= op.diameter + 0.1 {
+        return None;
+    }
+    let (nx, ny) = (hm.nx, hm.ny);
+    // the holder taken as a square, which errs on the side of keeping clear
+    let k = ((op.holder_dia / 2.0) / hm.cell).ceil() as usize;
+    let heights: Vec<f32> = (0..nx * ny).map(|c| hm.height(c % nx, c / nx)).collect();
+    let mut along = vec![0.0f32; nx * ny];
+    for j in 0..ny {
+        for i in 0..nx {
+            let (a, b) = (i.saturating_sub(k), (i + k).min(nx - 1));
+            along[j * nx + i] = heights[j * nx + a..=j * nx + b].iter().copied().fold(f32::MIN, f32::max);
+        }
+    }
+    let mut out = vec![0.0f32; nx * ny];
+    for j in 0..ny {
+        let (a, b) = (j.saturating_sub(k), (j + k).min(ny - 1));
+        for i in 0..nx {
+            let top = (a..=b).map(|q| along[q * nx + i]).fold(f32::MIN, f32::max);
+            out[j * nx + i] = top + 0.5 - op.stickout as f32;
+        }
+    }
+    Some(out)
+}
+
+/// What a 3D finishing toolpath works from: the model as heights, how low
+/// the tool can sit over every cell, and how steep that is.
+struct Finish<'a> {
+    hm: mesh::HeightMap,
+    tool: mesh::Cutter,
+    /// Lowest tip height over each cell, with the material to be left added.
+    surface: Vec<f32>,
+    steep: Vec<f32>,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    /// How low the tool may go.
+    lowest: f64,
+    inside: Box<dyn Fn(f64, f64) -> bool + 'a>,
+    /// How low the tip may be over each cell before the holder touches the model.
+    holder: Option<Vec<f32>>,
+}
+
+impl<'a> Finish<'a> {
+    fn new(op: &'a Op, g: &'a Geometry, what: &str) -> Result<Finish<'a>, String> {
+        let model = g.model.as_ref().ok_or_else(|| format!("{} needs a 3D model: import a STEP, STL or OBJ file", what))?;
+        let (mlo, mhi) = model.bounds().ok_or("The model is empty")?;
+        let tool = op.cutter();
+        let (mut lo, mut hi) = (mlo, mhi);
+        // the passes cover the stock, which may be bigger than the part
+        if let Some((slo, shi)) = g.stock_xy {
+            for a in 0..2 {
+                lo[a] = slo[a];
+                hi[a] = shi[a];
+            }
+        }
+        let margin = (lo[0] - mlo[0]).abs().max((hi[0] - mhi[0]).abs()).max((lo[1] - mlo[1]).abs()).max((hi[1] - mhi[1]).abs()) + tool.radius + 1.0;
+        let hm = mesh::HeightMap::new(model, 360, margin).ok_or("The model is empty")?;
+        let leave = op.leave.max(0.0) as f32;
+        let surface: Vec<f32> = hm.tool_surface(&tool).into_iter().map(|z| z + leave).collect();
+        let steep = slopes(&surface, hm.nx, hm.ny, hm.cell);
+        let lowest = if op.depth > 1e-6 { (mhi[2] - op.depth).max(mlo[2]) } else { mlo[2] };
+        let holder = holder_floor(op, &hm);
+        Ok(Finish { hm, tool, surface, steep, lo, hi, lowest, inside: Box::new(bounded(op, g)), holder })
+    }
+    /// The heights to travel at between each path and the next, just clear of
+    /// the model: 3 mm above anywhere the tool can be along the way. This
+    /// trusts that roughing has left no more than that standing.
+    fn hops(&self, paths: &[Vec<[f64; 3]>]) -> Vec<Option<f64>> {
+        (0..paths.len())
+            .map(|k| {
+                let (a, b) = (*paths[k].last()?, *paths.get(k + 1)?.first()?);
+                let steps = (((b[0] - a[0]).hypot(b[1] - a[1]) / self.hm.cell).ceil() as usize).max(1);
+                let mut high = a[2].max(b[2]);
+                for s in 0..=steps {
+                    let t = s as f64 / steps as f64;
+                    let c = self.cell(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)?;
+                    high = high.max(self.surface[c] as f64);
+                }
+                Some(high + 3.0)
+            })
+            .collect()
+    }
+
+    fn cell(&self, x: f64, y: f64) -> Option<usize> {
+        let (i, j) = (((x - self.hm.origin[0]) / self.hm.cell).floor(), ((y - self.hm.origin[1]) / self.hm.cell).floor());
+        (i >= 0.0 && j >= 0.0 && (i as usize) < self.hm.nx && (j as usize) < self.hm.ny).then(|| j as usize * self.hm.nx + i as usize)
+    }
+}
+
+/// Parallel passes over a 3D model: the tool is lowered onto the model at
+/// every point of each pass, so it follows the surface without cutting in.
+/// The passes can be kept to the flatter parts of the model, to the corners
+/// a bigger tool could not get into, and to inside picked outlines.
+fn plan_surface(op: &Op, g: &Geometry, stock_left: Option<&crate::stock::Stock>) -> Plan {
+    let mut p = Plan::default();
+    // (lines to morph between or to project are not boundaries)
+    let curves = matches!(op.pattern, Pattern::Morph | Pattern::Project | Pattern::Flow);
+    let unbounded = Op { chains: Vec::new(), ..op.clone() };
+    let f = match Finish::new(if curves { &unbounded } else { op }, g, "Surface") {
+        Ok(f) => f,
+        Err(e) => {
+            p.note = Some(e);
+            return p;
+        }
+    };
+    let r = f.tool.radius;
+    let over = (op.diameter * op.step_over.clamp(0.01, 1.0)).max(0.05);
+    let leave = op.leave.max(0.0);
+    let (nx, ny, cell) = (f.hm.nx, f.hm.ny, f.hm.cell);
+    // ---- corners only: where a bigger ball could not reach down to the model ---------
+    let corners: Option<Vec<f32>> = (op.rest_tool > op.diameter + 1e-6).then(|| {
+        let big = mesh::Cutter { radius: op.rest_tool / 2.0, corner: op.rest_tool / 2.0, taper: 0.0 };
+        let centres = f.hm.tool_surface(&big);
+        let reach = (big.radius / cell).ceil() as isize;
+        // the surface that ball leaves: the underside of every place it can be
+        let mut left = vec![false; nx * ny];
+        for j in 0..ny as isize {
+            for i in 0..nx as isize {
+                // where the big ball rests on this very spot it leaves nothing here: no need to look round
+                let here = j as usize * nx + i as usize;
+                if centres[here] - f.hm.height(i as usize, j as usize) < 0.04 {
+                    continue;
+                }
+                let mut low = f64::MAX;
+                for b in (j - reach).max(0)..=(j + reach).min(ny as isize - 1) {
+                    for a in (i - reach).max(0)..=(i + reach).min(nx as isize - 1) {
+                        let d = (((a - i) * (a - i) + (b - j) * (b - j)) as f64).sqrt() * cell;
+                        if d <= big.radius {
+                            low = low.min(centres[b as usize * nx + a as usize] as f64 + big.lift(d));
+                        }
+                    }
+                }
+                let k = j as usize * nx + i as usize;
+                left[k] = low - f.hm.height(i as usize, j as usize) as f64 > 0.05 + cell * 0.3;
+            }
+        }
+        distances(&left, nx, ny)
+    });
+    // ---- or only where the toolpaths before have left more on the model than is wanted ------
+    let standing: Option<Vec<f32>> = stock_left.map(|st| {
+        // a spot is worth visiting if the stock there stands above where this tool's tip
+        // would be: then the tool takes something off. (Against the tip height a cell to
+        // any side as well, since the two grids do not line up at a wall.)
+        let left: Vec<bool> = (0..nx * ny)
+            .map(|k| {
+                let (i, j) = (k % nx, k / nx);
+                let (x, y) = (f.hm.origin[0] + (i as f64 + 0.5) * cell, f.hm.origin[1] + (j as f64 + 0.5) * cell);
+                let stock = stock_at(st, x, y);
+                (0..9).all(|o| {
+                    let (a, b) = ((i + o % 3).saturating_sub(1).min(nx - 1), (j + o / 3).saturating_sub(1).min(ny - 1));
+                    stock - f.surface[b * nx + a] as f64 > 0.1
+                })
+            })
+            .collect();
+        distances(&left, nx, ny)
+    });
+    let touch = (r / cell) as f32 + 1.0;
+    let ball_or_flat = &f.tool;
+    let flat_limit = op.slope;
+    let lifted = std::cell::Cell::new(0.0f64);
+    let height = |x, y| {
+        let k = f.cell(x, y)?;
+        if !(f.inside)(x, y) || (flat_limit > 0.0 && f.steep[k] as f64 > flat_limit) || corners.as_ref().is_some_and(|d| d[k] > touch) || standing.as_ref().is_some_and(|d| d[k] > 1.5) {
+            return None;
+        }
+        let z = (f.hm.drop_cutter(x, y, ball_or_flat) + leave).max(f.lowest);
+        // where the holder would touch the model, the tool is held up clear of it
+        match f.holder.as_ref().map(|h| h[k] as f64) {
+            Some(floor) if floor > z => {
+                lifted.set(lifted.get().max(floor - z));
+                Some(floor)
+            }
+            _ => Some(z),
+        }
+    };
+    let paths = if op.pattern != Pattern::Passes {
+        match surface_pattern(op, g, &f, over, &height) {
+            Ok(paths) => paths,
+            Err(e) => {
+                p.note = Some(e);
+                return p;
+            }
+        }
+    } else if op.trochoidal {
+        // circles 0.8 of the tool across, each moved on by the stepover
+        raster_circles([f.lo[0] - r, f.lo[1] - r], [f.hi[0] + r, f.hi[1] + r], 0.4 * op.diameter.max(0.1), over, 2.0 * cell, height)
+    } else {
+        raster([f.lo[0] - r, f.lo[1] - r], [f.hi[0] + r, f.hi[1] + r], over, cell, height)
+    };
+    if lifted.get() > 0.01 {
+        p.warnings.push(format!("The holder would touch the model: the tool is held up by as much as {:.1} mm there, leaving material. A tool that sticks out further would reach", lifted.get()));
+    }
+    p.depths = vec![0.0];
+    if op.low_links {
+        p.hops = f.hops(&paths);
+    }
+    p.paths3 = paths;
+    if p.paths3.is_empty() {
+        p.note = Some(if standing.is_some() { "The toolpaths before left nothing for this one".into() } else if corners.is_some() { "The bigger tool left nothing in the corners for this one".into() } else { "Nothing of the model is inside these limits".into() });
+    }
+    p
+}
+
+/// Round the model at one height after another, from the top down: at each
+/// height the tool follows the line on which it just touches the model.
+/// This is the pass for steep walls, where passes side by side leave steps.
+fn plan_waterline(op: &Op, g: &Geometry) -> Plan {
+    let mut p = Plan::default();
+    let f = match Finish::new(op, g, "Waterline") {
+        Ok(f) => f,
+        Err(e) => {
+            p.note = Some(e);
+            return p;
+        }
+    };
+    let (nx, ny, cell) = (f.hm.nx, f.hm.ny, f.hm.cell);
+    let r = f.tool.radius;
+    let step = if op.step_down > 1e-6 { op.step_down } else { 0.5 };
+    let top = f.hi[2] + op.leave.max(0.0);
+    let levels = (((top - f.lowest) / step - 1e-9).ceil() as usize).max(1);
+    let floor = f.hm.floor as f64 + op.leave.max(0.0);
+    let held = std::cell::Cell::new(false);
+    for n in 1..=levels {
+        let z = (top - (top - f.lowest) * n as f64 / levels as f64).max(f.lowest);
+        // (a hair above the level: exactly on a flat the line has nowhere definite to go)
+        let field = Field { origin: [f.hm.origin[0] + 0.5 * cell, f.hm.origin[1] + 0.5 * cell], cell, nx, ny, d: f.surface.iter().map(|s| z as f32 + 0.004 - *s).collect() };
+        for c in field.contours(0.0) {
+            let mut piece: Vec<[f64; 3]> = Vec::new();
+            let done = |piece: &mut Vec<[f64; 3]>, out: &mut Vec<Vec<[f64; 3]>>| {
+                let long: f64 = piece.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+                if piece.len() > 1 && long > r {
+                    out.push(std::mem::take(piece));
+                }
+                piece.clear();
+            };
+            for q in c.pts.iter().chain(c.closed.then_some(&c.pts[0])) {
+                // within the stock, inside the boundary, and on a wall steep enough to be worth it
+                let in_reach = q[0] >= f.lo[0] - r - cell && q[0] <= f.hi[0] + r + cell && q[1] >= f.lo[1] - r - cell && q[1] <= f.hi[1] + r + cell;
+                let wanted = in_reach && (f.inside)(q[0], q[1]) && f.cell(q[0], q[1]).is_some_and(|k| {
+                    // steepness of the wall this line runs along: the steepest of the cells round the point
+                    let (i, j) = (k % nx, k / nx);
+                    let steepest = (0..9).filter_map(|o| {
+                        let (a, b) = ((i + o % 3).checked_sub(1)?, (j + o / 3).checked_sub(1)?);
+                        (a < nx && b < ny).then(|| f.steep[b * nx + a])
+                    }).fold(0.0f32, f32::max);
+                    let clear = f.holder.as_ref().is_none_or(|h| h[k] as f64 <= z + 1e-6);
+                    if !clear {
+                        held.set(true);
+                    }
+                    clear && (op.slope <= 0.0 || steepest as f64 >= op.slope)
+                });
+                if wanted {
+                    // the line was read off a grid: move the point out from the model until
+                    // the tool, at this height, really is clear of it
+                    let mut at = *q;
+                    if let Some(k) = f.cell(q[0], q[1]) {
+                        let (i, j) = (k % nx, k / nx);
+                        let s = |a: usize, b: usize| f.surface[b.min(ny - 1) * nx + a.min(nx - 1)] as f64;
+                        let (gx, gy) = (s(i + 1, j) - s(i.saturating_sub(1), j), s(i, j + 1) - s(i, j.saturating_sub(1)));
+                        let len = gx.hypot(gy);
+                        if len > 1e-9 {
+                            // downhill on the tool's surface is away from the model
+                            let (dx, dy) = (-gx / len * cell / 8.0, -gy / len * cell / 8.0);
+                            for _ in 0..24 {
+                                if f.hm.drop_cutter(at[0], at[1], &f.tool) + op.leave.max(0.0) <= z + 0.01 {
+                                    break;
+                                }
+                                at = [at[0] + dx, at[1] + dy];
+                            }
+                        }
+                    }
+                    piece.push([at[0], at[1], z.max(floor)]);
+                } else {
+                    done(&mut piece, &mut p.paths3);
+                }
+            }
+            done(&mut piece, &mut p.paths3);
+        }
+    }
+    p.depths = vec![0.0];
+    if held.get() {
+        p.warnings.push("The holder would touch the model low down: those passes are left out. A tool that sticks out further would reach".into());
+    }
+    if op.low_links {
+        p.hops = f.hops(&p.paths3);
+    }
+    if p.paths3.is_empty() {
+        p.note = Some("Nothing of the model is steep enough, or inside these limits, for a waterline pass".into());
+    }
+    p
+}
+
+/// The flat, level areas of a model, each finished at its own height with
+/// passes side by side. The tool stays where it can sit down at that height,
+/// so it runs up to the walls round a flat without touching them.
+fn plan_flats(op: &Op, g: &Geometry) -> Plan {
+    let mut p = Plan::default();
+    let f = match Finish::new(op, g, "Flats") {
+        Ok(f) => f,
+        Err(e) => {
+            p.note = Some(e);
+            return p;
+        }
+    };
+    let (nx, ny, cell) = (f.hm.nx, f.hm.ny, f.hm.cell);
+    let r = f.tool.radius;
+    let over = (op.diameter * op.step_over.clamp(0.05, 0.95)).max(cell);
+    let leave = op.leave.max(0.0);
+    // ---- cells of the model that are level with all their neighbours ------------------
+    let level = |i: usize, j: usize| -> Option<f32> {
+        if !f.hm.covered(i, j) || i == 0 || j == 0 || i + 1 >= nx || j + 1 >= ny {
+            return None;
+        }
+        let h = f.hm.z[j * nx + i];
+        [(i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)].iter().all(|(a, b)| f.hm.covered(*a, *b) && (f.hm.z[b * nx + a] - h).abs() < 0.004).then_some(h)
+    };
+    // ---- the heights there are flats at, biggest area first is not needed: top down ------
+    let mut heights: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            if let Some(h) = level(i, j) {
+                *heights.entry((h as f64 * 50.0).round() as i64).or_default() += 1;
+            }
+        }
+    }
+    // a flat worth a pass is at least as big as the end of the tool
+    let enough = ((std::f64::consts::PI * r * r * 0.5) / (cell * cell)).max(12.0) as usize;
+    let touch = (r / cell) as f32;
+    let held = std::cell::Cell::new(false);
+    for (key, count) in heights.iter().rev() {
+        if *count < enough {
+            continue;
+        }
+        let z = *key as f64 / 50.0;
+        if z < f.lowest - 1e-6 {
+            continue;
+        }
+        let flat: Vec<bool> = (0..nx * ny).map(|k| level(k % nx, k / nx).is_some_and(|h| (h as f64 - z).abs() < 0.011)).collect();
+        let near = distances(&flat, nx, ny);
+        let paths = raster([f.lo[0] - r, f.lo[1] - r], [f.hi[0] + r, f.hi[1] + r], over, cell, |x, y| {
+            let k = f.cell(x, y)?;
+            // over the flat or just off its edge, where the tool can come down to it
+            let clear = f.holder.as_ref().is_none_or(|h| h[k] as f64 <= z + leave + 1e-6);
+            if !clear && near[k] <= touch {
+                held.set(true);
+            }
+            (clear && (f.inside)(x, y) && near[k] <= touch && f.surface[k] as f64 - leave <= z + 0.012).then_some(z + leave)
+        });
+        p.paths3.extend(paths);
+    }
+    p.depths = vec![0.0];
+    if held.get() {
+        p.warnings.push("The holder would touch the model over part of a flat: that part is left. A tool that sticks out further would reach".into());
+    }
+    if op.low_links {
+        p.hops = f.hops(&p.paths3);
+    }
+    if p.paths3.is_empty() {
+        p.note = Some("The model has no flat, level areas big enough for this tool".into());
+    }
+    p
+}
+
+/// For every cell of a grid, how far (in cells) to the nearest cell that is
+/// marked. The exact distance, by the two-pass method of Felzenszwalb and
+/// Huttenlocher.
+fn distances(marked: &[bool], nx: usize, ny: usize) -> Vec<f32> {
+    const FAR: f32 = 1e12;
+    // one line at a time: the lower envelope of parabolas standing on each cell
+    fn line(f: &[f32], out: &mut [f32], v: &mut Vec<usize>, z: &mut Vec<f32>) {
+        let n = f.len();
+        v.clear();
+        z.clear();
+        v.push(0);
+        z.push(f32::NEG_INFINITY);
+        z.push(f32::INFINITY);
+        for q in 1..n {
+            loop {
+                let p = *v.last().unwrap();
+                let s = ((f[q] + (q * q) as f32) - (f[p] + (p * p) as f32)) / (2.0 * q as f32 - 2.0 * p as f32);
+                if s <= z[v.len() - 1] && v.len() > 1 {
+                    v.pop();
+                    z.pop();
+                } else {
+                    let k = v.len();
+                    z[k] = s;
+                    v.push(q);
+                    z.push(f32::INFINITY);
+                    break;
+                }
+            }
+        }
+        let mut k = 0;
+        for (q, o) in out.iter_mut().enumerate() {
+            while z[k + 1] < q as f32 {
+                k += 1;
+            }
+            let p = v[k];
+            *o = (q as f32 - p as f32).powi(2) + f[p];
+        }
+    }
+    let mut d: Vec<f32> = marked.iter().map(|m| if *m { 0.0 } else { FAR }).collect();
+    let (mut v, mut z) = (Vec::new(), Vec::new());
+    let mut col = vec![0.0f32; ny];
+    let mut out = vec![0.0f32; ny.max(nx)];
+    for i in 0..nx {
+        for j in 0..ny {
+            col[j] = d[j * nx + i];
+        }
+        line(&col, &mut out[..ny], &mut v, &mut z);
+        for j in 0..ny {
+            d[j * nx + i] = out[j];
+        }
+    }
+    let mut row = vec![0.0f32; nx];
+    for j in 0..ny {
+        row.copy_from_slice(&d[j * nx..(j + 1) * nx]);
+        line(&row, &mut out[..nx], &mut v, &mut z);
+        d[j * nx..(j + 1) * nx].copy_from_slice(&out[..nx]);
+    }
+    for v in &mut d {
+        *v = v.sqrt();
+    }
+    d
+}
+
+// ---- adaptive clearing ------------------------------------------------------------------
+
+/// One area cleared from one way in.
+struct Cleared {
+    /// Where the tool spirals down, when it cannot come in from the open: centre and radius.
+    helix: Option<([f64; 2], f64)>,
+    /// How far each grid point is from the way in, going round whatever is in the way; mm.
+    reached: Vec<f32>,
+    /// The passes, nearest the way in first: which step out each is (from 1), and its points.
+    passes: Vec<(usize, Vec<[f64; 2]>)>,
+}
+
+/// How far every allowed point of a grid is from the nearest source, going
+/// only through allowed points (so round an island, not through it).
+fn travel(allowed: &[bool], sources: &[usize], nx: usize, ny: usize, cell: f64) -> Vec<f32> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut d = vec![f32::INFINITY; nx * ny];
+    // in thousandths of a cell, so the queue can order whole numbers
+    let mut far = vec![u32::MAX; nx * ny];
+    let mut queue: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
+    for k in sources {
+        if allowed[*k] {
+            far[*k] = 0;
+            queue.push(Reverse((0, *k)));
+        }
+    }
+    // straight, diagonal and knight's-move neighbours: near enough to true distance in every direction
+    const STEPS: [(i32, i32, u32); 16] = [
+        (1, 0, 1000), (-1, 0, 1000), (0, 1, 1000), (0, -1, 1000),
+        (1, 1, 1414), (1, -1, 1414), (-1, 1, 1414), (-1, -1, 1414),
+        (2, 1, 2236), (2, -1, 2236), (-2, 1, 2236), (-2, -1, 2236),
+        (1, 2, 2236), (1, -2, 2236), (-1, 2, 2236), (-1, -2, 2236),
+    ];
+    while let Some(Reverse((dist, k))) = queue.pop() {
+        if dist > far[k] {
+            continue;
+        }
+        let (i, j) = ((k % nx) as i32, (k / nx) as i32);
+        for (di, dj, cost) in STEPS {
+            let (a, b) = (i + di, j + dj);
+            if a < 0 || b < 0 || a >= nx as i32 || b >= ny as i32 {
+                continue;
+            }
+            let n = b as usize * nx + a as usize;
+            if !allowed[n] {
+                continue;
+            }
+            // a knight's move must not jump a corner of something in the way
+            if cost == 2236 && !(allowed[(j + dj.signum() * (dj.abs() / 2).max(0)) as usize * nx + (i + di.signum() * (di.abs() / 2).max(0)) as usize] && allowed[(j + dj - dj.signum() * (dj.abs() / 2)) as usize * nx + (i + di - di.signum() * (di.abs() / 2)) as usize]) {
+                continue;
+            }
+            if dist + cost < far[n] {
+                far[n] = dist + cost;
+                queue.push(Reverse((far[n], n)));
+            }
+        }
+    }
+    for k in 0..nx * ny {
+        if far[k] != u32::MAX {
+            d[k] = (far[k] as f64 / 1000.0 * cell) as f32;
+        }
+    }
+    d
+}
+
+/// Clear everything the tool's centre is allowed to reach, working outwards
+/// from where it can get in: from `open` ground (where it is clear of the
+/// stock) if there is any, and by spiralling down in the roomiest spot of
+/// whatever cannot be reached from there. Each pass is `step` further out
+/// than the last, so the tool never takes more than that sideways, except
+/// where the way is too narrow for it to take less. `origin` is where grid
+/// point (0, 0) is; `r` is the tool's radius.
+#[allow(clippy::too_many_arguments)]
+fn clear_outwards(allowed: &[bool], open: &[bool], nx: usize, ny: usize, cell: f64, origin: [f64; 2], r: f64, step: f64) -> Vec<Cleared> {
+    let mut out = Vec::new();
+    let mut todo: Vec<bool> = allowed.to_vec();
+    // how much room there is round each point
+    let room = distances(&allowed.iter().map(|a| !*a).collect::<Vec<_>>(), nx, ny);
+    let at = |k: usize| [origin[0] + (k % nx) as f64 * cell, origin[1] + (k / nx) as f64 * cell];
+    let mut first = true;
+    for _ in 0..48 {
+        let (sources, helix): (Vec<usize>, Option<([f64; 2], f64)>) = if std::mem::take(&mut first) && open.iter().zip(allowed).any(|(o, a)| *o && *a) {
+            ((0..nx * ny).filter(|k| open[*k] && allowed[*k]).collect(), None)
+        } else {
+            // the roomiest place left: spiral down there, as wide as fits
+            let Some(seed) = (0..nx * ny).filter(|k| todo[*k]).max_by(|a, b| room[*a].total_cmp(&room[*b])) else { break };
+            let turn = (0.8 * r).min((room[seed] as f64 - 1.0) * cell * 0.9).max(0.0);
+            let turn = if turn < 0.15 * r { 0.0 } else { turn };
+            let c = at(seed);
+            let near = (turn / cell).ceil() as i32 + 1;
+            let (si, sj) = ((seed % nx) as i32, (seed / nx) as i32);
+            let mut src = vec![seed];
+            for b in (sj - near).max(0)..=(sj + near).min(ny as i32 - 1) {
+                for a in (si - near).max(0)..=(si + near).min(nx as i32 - 1) {
+                    let k = b as usize * nx + a as usize;
+                    if allowed[k] && (((a - si) * (a - si) + (b - sj) * (b - sj)) as f64).sqrt() * cell <= turn {
+                        src.push(k);
+                    }
+                }
+            }
+            (src, Some((c, turn)))
+        };
+        if sources.is_empty() || !todo.iter().any(|t| *t) {
+            break;
+        }
+        let reached = travel(allowed, &sources, nx, ny, cell);
+        let furthest = (0..nx * ny).filter(|k| reached[*k].is_finite()).map(|k| reached[k]).fold(0.0f32, f32::max) as f64;
+        let mut passes = Vec::new();
+        let steps = (furthest / step).ceil() as usize;
+        for n in 1..=steps {
+            let level = n as f64 * step;
+            // the line this far from the way in; whatever is not allowed counts as further still
+            let field = Field { origin, cell, nx, ny, d: (0..nx * ny).map(|k| if reached[k].is_finite() { reached[k] - level as f32 } else { 1e6 }).collect() };
+            for c in field.contours(0.0) {
+                // only where it runs through open ground: along a wall it is the wall's line, not a pass
+                let inside = |q: &[f64; 2]| {
+                    let (i, j) = (((q[0] - origin[0]) / cell).round() as i32, ((q[1] - origin[1]) / cell).round() as i32);
+                    (-1..=1).all(|b| (-1..=1).all(|a| i + a >= 0 && j + b >= 0 && i + a < nx as i32 && j + b < ny as i32 && allowed[(j + b) as usize * nx + (i + a) as usize]))
+                };
+                // checked all the way along, not just at the corners: a long straight run
+                // has few points, and what lies between them matters as much
+                let mut ring: Vec<[f64; 2]> = c.pts.clone();
+                if c.closed && !ring.is_empty() {
+                    ring.push(ring[0]);
+                }
+                let mut piece: Vec<[f64; 2]> = Vec::new();
+                let mut pieces: Vec<Vec<[f64; 2]>> = Vec::new();
+                if ring.first().is_some_and(&inside) {
+                    piece.push(ring[0]);
+                }
+                for w in ring.windows(2) {
+                    let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                    let m = ((len / (cell * 0.5)).ceil() as usize).max(1);
+                    for s in 1..=m {
+                        let t = s as f64 / m as f64;
+                        let q = [w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t];
+                        if inside(&q) {
+                            // a corner, or the first or last point of a stretch
+                            if s == m || piece.is_empty() {
+                                piece.push(q);
+                            } else if s + 1 <= m {
+                                let t2 = (s + 1) as f64 / m as f64;
+                                let next = [w[0][0] + (w[1][0] - w[0][0]) * t2, w[0][1] + (w[1][1] - w[0][1]) * t2];
+                                if !inside(&next) {
+                                    piece.push(q);
+                                }
+                            }
+                        } else if !piece.is_empty() {
+                            pieces.push(std::mem::take(&mut piece));
+                        }
+                    }
+                }
+                if !piece.is_empty() {
+                    pieces.push(piece);
+                }
+                // a ring broken somewhere else than at its start is one piece, not two
+                if c.closed && pieces.len() > 1 && ring.first().is_some_and(&inside) {
+                    let head = pieces.remove(0);
+                    let tail = pieces.last_mut().unwrap();
+                    tail.extend(head.into_iter().skip(1));
+                }
+                for piece in pieces {
+                    if piece.len() > 1 {
+                        passes.push((n, piece));
+                    }
+                }
+            }
+        }
+        // short scraps are not worth a move to
+        passes.retain(|(_, pts)| pts.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>() > (r * 0.3).max(2.0 * cell));
+        let mut got = 0;
+        for k in 0..nx * ny {
+            if reached[k].is_finite() && std::mem::take(&mut todo[k]) {
+                got += 1;
+            }
+        }
+        if got == 0 {
+            break;
+        }
+        out.push(Cleared { helix, reached, passes });
+    }
+    out
+}
+
+/// The passes of one cleared area as paths at a depth: down a spiral where
+/// there is one, then pass after pass, staying down across ground already
+/// cleared and lifting only where something is in the way. `ramp` is the
+/// tangent of the spiral's slope; `wall` is a last pass along the walls.
+#[allow(clippy::too_many_arguments)]
+fn clearing_paths(area: &Cleared, allowed: &[bool], nx: usize, ny: usize, cell: f64, origin: [f64; 2], step: f64, above: f64, z: f64, ramp: f64, wall: &[Vec<[f64; 2]>], loops: Option<(f64, f64)>) -> Vec<Vec<[f64; 3]>> {
+    let mut out: Vec<Vec<[f64; 3]>> = Vec::new();
+    let mut cur: Vec<[f64; 3]> = Vec::new();
+    if let Some((c, turn)) = area.helix {
+        if turn > 0.0 {
+            // round and down, then once round at depth to leave a flat floor
+            let drop = (std::f64::consts::TAU * turn * ramp).max(0.05);
+            let turns = ((above - z) / drop).max(0.0);
+            let n = ((turns + 1.0) * 24.0).ceil() as usize;
+            for k in 0..=n {
+                let t = k as f64 / 24.0;
+                let a = t * std::f64::consts::TAU;
+                cur.push([c[0] + turn * a.cos(), c[1] + turn * a.sin(), (above - t * drop).max(z)]);
+            }
+        } else {
+            cur.push([c[0], c[1], above]);
+            cur.push([c[0], c[1], z]);
+        }
+    }
+    // whether the tool can go straight from one place to another at depth. Over ground that
+    // passes up to `done` have cleared it cuts nothing; it may also cut its way a short
+    // distance into the next band, which is how it gets from one pass out to the next
+    let clear_to = |from: [f64; 2], to: [f64; 2], done: usize| -> bool {
+        let len = (to[0] - from[0]).hypot(to[1] - from[1]);
+        let n = ((len / (cell * 0.5)).ceil() as usize).max(1);
+        let mut cutting = 0.0;
+        for s in 0..=n {
+            let t = s as f64 / n as f64;
+            let (i, j) = ((((from[0] + (to[0] - from[0]) * t) - origin[0]) / cell).round() as i32, (((from[1] + (to[1] - from[1]) * t) - origin[1]) / cell).round() as i32);
+            if i < 0 || j < 0 || i >= nx as i32 || j >= ny as i32 {
+                return false;
+            }
+            let k = j as usize * nx + i as usize;
+            if !allowed[k] || area.reached[k] as f64 > (done + 1) as f64 * step + cell {
+                return false;
+            }
+            if area.reached[k] as f64 > done as f64 * step + cell {
+                cutting += len / n as f64;
+            }
+        }
+        cutting <= 5.0 * step
+    };
+    // trochoidal: the odd passes are the lines the circles are centred on, each circle
+    // reaching from the pass before to the pass after, so the even ones are not cut as such
+    let mut waiting: Vec<(usize, Vec<[f64; 2]>)> = area.passes.iter().filter(|p| loops.is_none() || p.0 % 2 == 1).cloned().collect();
+    let last = waiting.iter().map(|p| p.0).max().unwrap_or(0);
+    let safe = |q: [f64; 2]| {
+        let (i, j) = (((q[0] - origin[0]) / cell).round() as i32, ((q[1] - origin[1]) / cell).round() as i32);
+        (-1..=1).all(|b| (-1..=1).all(|a| i + a >= 0 && j + b >= 0 && i + a < nx as i32 && j + b < ny as i32 && allowed[(j + b) as usize * nx + (i + a) as usize]))
+    };
+    let how_far = |q: [f64; 2]| {
+        let (i, j) = (((q[0] - origin[0]) / cell).round() as i32, ((q[1] - origin[1]) / cell).round() as i32);
+        if i < 0 || j < 0 || i >= nx as i32 || j >= ny as i32 {
+            return f32::INFINITY;
+        }
+        let k = j as usize * nx + i as usize;
+        // allowed ground that is no part of this area was clear before it began
+        if area.reached[k].is_finite() { area.reached[k] } else if allowed[k] { 0.0 } else { f32::INFINITY }
+    };
+    // a pass as circles stepping along it: each begins on the side already cleared, goes round
+    // counter-clockwise (climb milling), and is pulled in wherever it would leave the allowed ground
+    let circles = |line: &[[f64; 2]], round: f64, forward: f64| -> Vec<[f64; 2]> {
+        use std::f64::consts::TAU;
+        let lens: Vec<f64> = line.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).collect();
+        let total: f64 = lens.iter().sum();
+        let count = (total / forward).ceil() as usize;
+        let mut out = Vec::with_capacity((count + 1) * 25);
+        let (mut seg, mut before) = (0usize, 0.0);
+        for k in 0..=count {
+            let s = if count == 0 { 0.0 } else { total * k as f64 / count as f64 };
+            while seg + 1 < lens.len() && s > before + lens[seg] {
+                before += lens[seg];
+                seg += 1;
+            }
+            let (a, b) = (line[seg], line[seg + 1]);
+            let t = if lens[seg] > 1e-12 { ((s - before) / lens[seg]).clamp(0.0, 1.0) } else { 0.0 };
+            let mid = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            let heading = (b[1] - a[1]).atan2(b[0] - a[0]);
+            // which side is the cleared one: the nearer the way in
+            let side = |turn: f64| how_far([mid[0] + round * (heading + turn).cos(), mid[1] + round * (heading + turn).sin()]);
+            let begin = heading + if side(TAU / 4.0) <= side(-TAU / 4.0) { TAU / 4.0 } else { -TAU / 4.0 };
+            for n in 0..=24 {
+                let ang = begin + TAU * n as f64 / 24.0;
+                let mut reach = round;
+                let mut q = [mid[0] + reach * ang.cos(), mid[1] + reach * ang.sin()];
+                while reach > 0.0 && !safe(q) {
+                    reach = (reach - cell * 0.5).max(0.0);
+                    q = [mid[0] + reach * ang.cos(), mid[1] + reach * ang.sin()];
+                }
+                out.push(q);
+            }
+        }
+        out
+    };
+    waiting.extend(wall.iter().map(|w| (last + 1, w.clone())));
+    for level in 1..=last + 1 {
+        loop {
+            // of this step's passes, the one that starts nearest
+            let pos = cur.last().map(|q| [q[0], q[1]]);
+            let near = |q: &[f64; 2]| pos.map_or(0.0, |p| (q[0] - p[0]).hypot(q[1] - p[1]));
+            let Some(pick) = (0..waiting.len()).filter(|k| waiting[*k].0 == level).min_by(|a, b| {
+                let ends = |k: usize| near(&waiting[k].1[0]).min(near(waiting[k].1.last().unwrap()));
+                ends(*a).total_cmp(&ends(*b))
+            }) else {
+                break;
+            };
+            let (_, mut pts) = waiting.swap_remove(pick);
+            let closed = pts.len() > 2 && (pts[0][0] - pts[pts.len() - 1][0]).abs() < 1e-9 && (pts[0][1] - pts[pts.len() - 1][1]).abs() < 1e-9;
+            if closed {
+                // a loop can be joined anywhere. Not at its nearest point, though, which would
+                // mean pushing straight out into the uncut band: a little way further round, so
+                // the tool slides out to the new pass at a shallow angle
+                pts.pop();
+                let mut k = (0..pts.len()).min_by(|a, b| near(&pts[*a]).total_cmp(&near(&pts[*b]))).unwrap_or(0);
+                if pos.is_some() {
+                    let mut gone = 0.0;
+                    while gone < 3.0 * step {
+                        let next = (k + 1) % pts.len();
+                        gone += (pts[next][0] - pts[k][0]).hypot(pts[next][1] - pts[k][1]);
+                        k = next;
+                        if gone == 0.0 {
+                            break;
+                        }
+                    }
+                }
+                pts.rotate_left(k);
+                pts.push(pts[0]);
+            } else if near(pts.last().unwrap()) < near(&pts[0]) {
+                pts.reverse();
+            }
+            if let (Some((round, forward)), true) = (loops, level <= last) {
+                pts = circles(&pts, round, forward);
+            }
+            // the wall pass is over ground everything before it cleared
+            let done = if level > last { last } else { level - 1 };
+            let stay = pos.is_some_and(|p| clear_to(p, pts[0], done));
+            if !stay && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.extend(pts.iter().map(|q| [q[0], q[1], z]));
+        }
+    }
+    if cur.len() > 1 {
+        out.push(cur);
+    }
+    out
+}
+
+/// A slot wider than the tool, cut trochoidally along the chosen lines: the
+/// tool goes round in circles, each a stepover further along than the last,
+/// so it only ever cuts a thin crescent. Down a spiral at the start, and once
+/// round the walls at the end to take off the cusps the circles leave.
+fn plan_trochoid(op: &Op, g: &Geometry, depths: Vec<f64>) -> Plan {
+    use std::f64::consts::TAU;
+    let mut p = Plan { depths, ..Default::default() };
+    let r = (op.diameter / 2.0).max(0.01);
+    let mut width = op.slot_width;
+    if width > 1.9 * op.diameter {
+        // any wider and the circles would leave a strip standing down the middle
+        width = 1.9 * op.diameter;
+        p.warnings.push(format!("A trochoidal slot can be at most 1.9 times the tool's diameter: cut {:.2} mm wide. For a wider one use a bigger tool, or a Pocket", width));
+    }
+    let round = (width / 2.0 - r).max(0.0);
+    if round < 0.02 {
+        p.note = Some("Nothing left for the tool to go round in: make the slot wider".into());
+        return p;
+    }
+    let step = (op.diameter * op.step_over.clamp(0.02, 0.95)).max(0.02);
+    let top = g.stock_z.map_or(0.0, |z| z.1);
+    let ramp = op.ramp_angle.clamp(0.5, 30.0).to_radians().tan();
+    let chains = chosen(op, g, false);
+    if chains.is_empty() {
+        p.note = Some("No line to cut the slot along".into());
+        return p;
+    }
+    const ROUND: usize = 48;
+    for c in &chains {
+        let mut line = c.pts.clone();
+        if c.closed && !line.is_empty() {
+            line.push(line[0]);
+        }
+        line.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9);
+        // a single point is a round hole opened out; otherwise where the line is, and which way it heads, at a distance along
+        let lens: Vec<f64> = line.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).collect();
+        let total: f64 = lens.iter().sum();
+        if line.is_empty() {
+            continue;
+        }
+        let along = |s: f64| -> ([f64; 2], f64) {
+            let mut left = s;
+            for (k, l) in lens.iter().enumerate() {
+                if left <= *l || k + 1 == lens.len() {
+                    let t = (left / l).clamp(0.0, 1.0);
+                    let (a, b) = (line[k], line[k + 1]);
+                    return ([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], (b[1] - a[1]).atan2(b[0] - a[0]));
+                }
+                left -= l;
+            }
+            (line[0], 0.0)
+        };
+        let loops = (total / step).ceil() as usize;
+        // the circles, each begun at its back, where the last one has already cut
+        let mut flat: Vec<[f64; 2]> = Vec::new();
+        for k in 0..=loops {
+            let (mid, heading) = along(if loops == 0 { 0.0 } else { total * k as f64 / loops as f64 });
+            let back = heading + TAU / 2.0;
+            // counter-clockwise, which climb mills with a right-hand spindle
+            for n in 0..=ROUND {
+                let a = back + TAU * n as f64 / ROUND as f64;
+                flat.push([mid[0] + round * a.cos(), mid[1] + round * a.sin()]);
+            }
+        }
+        // then round the walls
+        let wall: Vec<Vec<[f64; 2]>> = if total > 1e-6 {
+            let outline = Chain { pts: c.pts.clone(), closed: c.closed };
+            Field::new(&[&outline], round + r, RESOLUTION).map_or(Vec::new(), |f| {
+                let mut w: Vec<Vec<[f64; 2]>> = f.contours(round).into_iter().map(|q| oriented(q, true).pts).collect();
+                if c.closed {
+                    w.extend(f.contours(-round).into_iter().map(|q| oriented(q, false).pts));
+                }
+                w
+            })
+        } else {
+            Vec::new()
+        };
+        for mut w in wall {
+            if w.len() < 3 {
+                continue;
+            }
+            let at = *flat.last().unwrap();
+            let k = (0..w.len()).min_by(|a, b| (w[*a][0] - at[0]).hypot(w[*a][1] - at[1]).total_cmp(&(w[*b][0] - at[0]).hypot(w[*b][1] - at[1]))).unwrap_or(0);
+            w.rotate_left(k);
+            w.push(w[0]);
+            flat.extend(w);
+        }
+        let (first, heading) = along(0.0);
+        let back = heading + TAU / 2.0;
+        for (k, depth) in p.depths.iter().enumerate() {
+            let (z, above) = (top - depth, if k == 0 { top } else { top - p.depths[k - 1] });
+            // down a spiral round the first circle, in whole turns so it ends where the circles begin
+            let turns = ((above - z) / (TAU * round * ramp).max(0.05)).ceil().max(1.0);
+            let n = (turns as usize) * ROUND;
+            let mut path: Vec<[f64; 3]> = (0..n)
+                .map(|i| {
+                    let a = back + TAU * i as f64 / ROUND as f64;
+                    [first[0] + round * a.cos(), first[1] + round * a.sin(), above - (above - z) * i as f64 / n as f64]
+                })
+                .collect();
+            path.extend(flat.iter().map(|q| [q[0], q[1], z]));
+            p.paths3.push(path);
+        }
+    }
+    if p.paths3.is_empty() {
+        p.note = Some("No line to cut the slot along".into());
+    }
+    p
+}
+
+/// Holes made with a milling tool: opened to size down a spiral (circle
+/// milling), or threaded with a thread mill going round and up.
+fn plan_hole_milling(op: &Op, g: &Geometry, depth: f64) -> Plan {
+    use std::f64::consts::TAU;
+    let mut p = Plan { depths: vec![depth], ..Default::default() };
+    let r = (op.diameter / 2.0).max(0.01);
+    let mut holes: Vec<&Hole> = g.holes.iter().filter(|h| op.chains.is_empty() || h.chain.is_some_and(|c| op.chains.contains(&c))).collect();
+    holes.sort_by(|a, b| a.at[0].total_cmp(&b.at[0]).then(a.at[1].total_cmp(&b.at[1])));
+    let top = g.stock_z.map_or(0.0, |z| z.1);
+    let z = top - depth;
+    let ramp = op.ramp_angle.clamp(0.5, 30.0).to_radians().tan();
+    let mut small = 0;
+    for h in holes {
+        let dia = if op.hole_dia > 1e-6 { op.hole_dia } else { h.diameter };
+        let c = h.at;
+        let at = |round: f64, a: f64, z: f64| [c[0] + round * a.cos(), c[1] + round * a.sin(), z];
+        if op.cycle == HoleCycle::ThreadMill {
+            // inside a hole the cutter's teeth reach the thread's major diameter; round a boss
+            // they reach its minor diameter, 1.227 pitches smaller for a 60 degree thread
+            let round = if op.thread_out { (dia - 1.2269 * op.pitch) / 2.0 + r } else { dia / 2.0 - r };
+            if round < 0.05 || op.pitch < 0.05 || (op.thread_out && dia - 1.2269 * op.pitch <= 0.0) {
+                small += 1;
+                continue;
+            }
+            // climb milling goes counter-clockwise inside a hole and clockwise round a boss. A
+            // right-hand thread rises as it goes counter-clockwise, a left-hand one as it goes
+            // clockwise: that settles whether the cut runs up from the bottom or down from the top
+            let ccw = !op.thread_out;
+            let up = ccw != op.thread_left;
+            let turn = if ccw { 1.0 } else { -1.0 };
+            let (z_from, z_to) = if up { (z, top) } else { (top, z) };
+            // the way on and off the thread: from the middle of a hole, or from outside a boss
+            let lead = if op.thread_out { r.max(1.0) + 1.0 } else { round / 2.0 };
+            let off = |a: f64, zz: f64| if op.thread_out { at(round + 2.0 * lead, a, zz) } else { [c[0], c[1], zz] };
+            // a half circle that meets the thread going the way the cut goes
+            let arc = |a: f64, zz: f64, coming_on: bool| -> Vec<[f64; 3]> {
+                let mid = if op.thread_out { round + lead } else { round - lead };
+                let centre = [c[0] + mid * a.cos(), c[1] + mid * a.sin()];
+                // about its own centre: from the far side (pi) for a hole, the near side (0) for a boss
+                let far_side = if op.thread_out { 0.0 } else { std::f64::consts::PI };
+                let wall = far_side + std::f64::consts::PI;
+                // round a boss the half circle turns the other way to the cut; in a hole, the same way
+                let sense = if op.thread_out { -turn } else { turn };
+                (1..=16)
+                    .map(|k| k as f64 / 16.0)
+                    .map(|t| if coming_on { far_side + sense * std::f64::consts::PI * t } else { wall + sense * std::f64::consts::PI * t })
+                    .map(|b| [centre[0] + lead * (a + b).cos(), centre[1] + lead * (a + b).sin(), zz])
+                    .collect()
+            };
+            let start = off(0.0, z_from);
+            let mut path = vec![[start[0], start[1], top], start];
+            if op.thread_arc {
+                path.extend(arc(0.0, z_from, true));
+            } else {
+                path.push(at(round, 0.0, z_from));
+            }
+            let n = ((depth / op.pitch).ceil().max(1.0) as usize) * 48;
+            let mut end = 0.0;
+            for i in 1..=n {
+                let gone = op.pitch * i as f64 / 48.0;
+                let zz = if up { (z_from + gone).min(z_to) } else { (z_from - gone).max(z_to) };
+                end = turn * TAU * i as f64 / 48.0;
+                path.push(at(round, end, zz));
+                if (zz - z_to).abs() < 1e-12 {
+                    break;
+                }
+            }
+            if op.thread_arc {
+                path.extend(arc(end, z_to, false));
+            } else {
+                path.push(off(end, z_to));
+            }
+            // (clear of the boss before lifting, when the thread was cut downwards round one)
+            let last = path[path.len() - 1];
+            if (last[2] - top).abs() > 1e-9 {
+                path.push([last[0], last[1], top]);
+            }
+            p.paths3.push(path);
+        } else {
+            let round = dia / 2.0 - r - op.leave.max(0.0);
+            if round < 0.05 {
+                small += 1;
+                continue;
+            }
+            // from a circle the tool can spiral down on without leaving a pip, out to size
+            let over = (op.diameter * op.step_over.clamp(0.05, 0.95)).max(0.05);
+            let mut rounds = vec![round.min(0.9 * r)];
+            while rounds[rounds.len() - 1] < round - 1e-9 {
+                rounds.push((rounds[rounds.len() - 1] + over).min(round));
+            }
+            let turns = (depth / (TAU * rounds[0] * ramp).max(0.05)).ceil().max(1.0) as usize;
+            let n = turns * 32;
+            let mut path: Vec<[f64; 3]> = (0..=n).map(|i| at(rounds[0], TAU * i as f64 / 32.0, top - depth * i as f64 / n as f64)).collect();
+            for round in rounds {
+                path.extend((0..=32).map(|i| at(round, TAU * i as f64 / 32.0, z)));
+            }
+            // off the wall before lifting
+            path.push([c[0], c[1], z]);
+            p.paths3.push(path);
+        }
+    }
+    if small > 0 {
+        p.warnings.push(format!("{small} hole{} no bigger than the tool: left alone", if small == 1 { " is" } else { "s are" }));
+    }
+    if p.paths3.is_empty() {
+        p.note = Some(if small > 0 { "The tool is too big for these holes".into() } else { "No circles to mill: this needs circles, with a size, not bare points".into() });
+    }
+    p
+}
+
+/// A pocket's corners after a bigger tool: only where that tool could not
+/// reach, worked into from the ground it cleared.
+fn plan_pocket_rest(op: &Op, g: &Geometry, field: &Field, depths: Vec<f64>) -> Plan {
+    let mut p = Plan { depths, ..Default::default() };
+    let r = (op.diameter / 2.0).max(0.01);
+    let leave = op.leave.max(0.0);
+    let keep = r + leave;
+    let (nx, ny, cell) = (field.nx, field.ny, field.cell);
+    let allowed: Vec<bool> = field.d.iter().map(|d| (*d as f64) <= -keep).collect();
+    if !allowed.iter().any(|a| *a) {
+        p.note = Some("The tool does not fit inside this pocket".into());
+        return p;
+    }
+    // what the bigger tool left: inside the pocket, further than its radius from anywhere its middle could be
+    let big = op.rest_tool / 2.0;
+    let big_centres: Vec<bool> = field.d.iter().map(|d| (*d as f64) <= -(big + leave)).collect();
+    let from_big = distances(&big_centres, nx, ny);
+    let left: Vec<bool> = (0..nx * ny).map(|k| (field.d[k] as f64) < -leave - cell && from_big[k] as f64 * cell > big + cell).collect();
+    if !left.iter().any(|v| *v) {
+        p.note = Some("The bigger tool left nothing in this pocket for this one".into());
+        return p;
+    }
+    let from_left = distances(&left, nx, ny);
+    let go: Vec<bool> = (0..nx * ny).map(|k| allowed[k] && from_left[k] as f64 * cell <= r).collect();
+    let open: Vec<bool> = (0..nx * ny)
+        .map(|k| {
+            let (i, j) = ((k % nx) as i32, (k / nx) as i32);
+            go[k] && (-1..=1).any(|b| (-1..=1).any(|a| {
+                let (x, y) = (i + a, j + b);
+                x >= 0 && y >= 0 && x < nx as i32 && y < ny as i32 && allowed[y as usize * nx + x as usize] && !go[y as usize * nx + x as usize]
+            }))
+        })
+        .collect();
+    let step = (op.diameter * op.step_over.clamp(0.05, 0.95)).max(cell);
+    let loops = op.trochoidal.then(|| ((0.4 * op.diameter).max(2.0 * cell), (op.diameter * op.step_over.clamp(0.02, 0.95)).max(0.02)));
+    let step = loops.map_or(step, |l| l.0);
+    let areas = clear_outwards(&go, &open, nx, ny, cell, field.origin, r, step);
+    // the walls, where they are within this tool's reach of what was left
+    let mut wall: Vec<Vec<[f64; 2]>> = Vec::new();
+    for c in field.contours(-keep) {
+        let mut pts = oriented(c, true).pts;
+        pts.push(pts[0]);
+        let mut piece: Vec<[f64; 2]> = Vec::new();
+        for q in pts {
+            let (i, j) = (((q[0] - field.origin[0]) / cell).round() as usize, ((q[1] - field.origin[1]) / cell).round() as usize);
+            if i < nx && j < ny && from_left[j * nx + i] as f64 * cell <= r + 2.0 * cell {
+                piece.push(q);
+            } else if piece.len() > 1 {
+                wall.push(std::mem::take(&mut piece));
+            } else {
+                piece.clear();
+            }
+        }
+        if piece.len() > 1 {
+            wall.push(piece);
+        }
+    }
+    let top = g.stock_z.map_or(0.0, |z| z.1);
+    let ramp = op.ramp_angle.clamp(0.5, 30.0).to_radians().tan();
+    for (k, depth) in p.depths.clone().iter().enumerate() {
+        let (z, above) = (top - depth, if k == 0 { top } else { top - p.depths[k - 1] });
+        let mut used = vec![false; wall.len()];
+        for area in &areas {
+            let mut mine: Vec<Vec<[f64; 2]>> = Vec::new();
+            for (n, w) in wall.iter().enumerate() {
+                let (i, j) = (((w[0][0] - field.origin[0]) / cell).round() as usize, ((w[0][1] - field.origin[1]) / cell).round() as usize);
+                let near = (0..9).any(|o| {
+                    let (a, b) = ((i + o % 3).saturating_sub(1).min(nx - 1), (j + o / 3).saturating_sub(1).min(ny - 1));
+                    area.reached[b * nx + a].is_finite()
+                });
+                if !used[n] && near {
+                    used[n] = true;
+                    mine.push(w.clone());
+                }
+            }
+            p.paths3.extend(clearing_paths(area, &allowed, nx, ny, cell, field.origin, step, above, z, ramp, &mine, loops));
+        }
+        // a corner too tight for any clearing pass still gets its wall
+        for (n, w) in wall.iter().enumerate() {
+            if !used[n] {
+                p.paths3.push(w.iter().map(|q| [q[0], q[1], z]).collect());
+            }
+        }
+    }
+    if p.paths3.is_empty() {
+        p.note = Some("The bigger tool left nothing in this pocket for this one".into());
+    }
+    p
+}
+
+/// A slot cut under an overhang with a T-slot or dovetail cutter, along the
+/// chosen lines. The tool's head is wider than what is above it, so it comes
+/// down clear of the stock (or in a hole made for it), runs along the line
+/// at one depth, and goes back out the way it came before it lifts.
+fn plan_undercut(op: &Op, g: &Geometry, depth: f64) -> Plan {
+    let mut p = Plan { depths: vec![depth], ..Default::default() };
+    let r = (op.diameter / 2.0).max(0.01);
+    let top = g.stock_z.map_or(0.0, |z| z.1);
+    let z = top - depth;
+    // where the stock is, seen from above: off it by the tool's radius the tool is in the clear
+    let stock = g.stock_xy.or_else(|| bounds_of(g.chains.iter().flat_map(|c| c.pts.iter().copied())));
+    let clear = |q: [f64; 2]| stock.is_none_or(|(lo, hi)| q[0] < lo[0] - r - 1.0 || q[0] > hi[0] + r + 1.0 || q[1] < lo[1] - r - 1.0 || q[1] > hi[1] + r + 1.0);
+    let chains = chosen(op, g, false);
+    for c in chains.iter().filter(|c| !c.closed && c.pts.len() >= 2) {
+        let mut line = c.pts.clone();
+        line.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9);
+        if line.len() < 2 {
+            continue;
+        }
+        if !op.undercut_hole {
+            // in from whichever end is off the stock; with neither, the line is carried on
+            // backwards from its start until the tool is clear, which cuts a way in from the edge
+            if !clear(line[0]) && clear(line[line.len() - 1]) {
+                line.reverse();
+            }
+            if !clear(line[0]) {
+                let d = [line[0][0] - line[1][0], line[0][1] - line[1][1]];
+                let len = d[0].hypot(d[1]).max(1e-9);
+                let (mut far, mut at) = (0.0, line[0]);
+                while !clear(at) && far < 5000.0 {
+                    far += 0.5;
+                    at = [line[0][0] + d[0] / len * far, line[0][1] + d[1] / len * far];
+                }
+                line.insert(0, at);
+                p.warnings.push(format!("The line is carried on {:.1} mm from its start to the edge of the stock, for the tool to come in from the open. For a slot that does not reach an edge, make a hole for the tool's head to go down and tick Starts in a hole", far));
+            }
+        }
+        let wide = op.slot_width > op.diameter + 0.01;
+        let mut flat: Vec<[f64; 2]> = Vec::new();
+        if wide {
+            // wider than the cutter: out along one wall and back along the other
+            let by = (op.slot_width - op.diameter) / 2.0;
+            let whole = Chain { pts: line.clone(), closed: false };
+            let round = Field::new(&[&whole], by + r, RESOLUTION).and_then(|f| f.contours(by).into_iter().max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())));
+            if let Some(round) = round {
+                let mut pts = oriented(round, true).pts;
+                // begun and ended at the tip of the round end where it comes in: the place furthest in the clear
+                let d = [line[0][0] - line[1][0], line[0][1] - line[1][1]];
+                let len = d[0].hypot(d[1]).max(1e-9);
+                let tip = [line[0][0] + d[0] / len * by, line[0][1] + d[1] / len * by];
+                let k = (0..pts.len()).min_by(|a, b| (pts[*a][0] - tip[0]).hypot(pts[*a][1] - tip[1]).total_cmp(&(pts[*b][0] - tip[0]).hypot(pts[*b][1] - tip[1]))).unwrap_or(0);
+                pts.rotate_left(k);
+                pts.push(pts[0]);
+                flat = pts;
+            }
+        }
+        if flat.is_empty() {
+            flat = line.clone();
+            // out the way it came, unless the far end is off the stock too
+            if op.undercut_hole || !clear(line[line.len() - 1]) {
+                flat.extend(line.iter().rev().skip(1));
+            }
+        }
+        p.paths3.push(flat.iter().map(|q| [q[0], q[1], z]).collect());
+    }
+    if p.paths3.is_empty() {
+        p.note = Some(if chains.iter().any(|c| c.closed) { "An undercut slot is cut along an open line: one the tool can go in and out of at an end".into() } else { "No line to cut the slot along".into() });
+    }
+    p
+}
+
+/// A pocket cleared outwards from a spiral entry: see [`clear_outwards`].
+fn plan_adaptive_pocket(op: &Op, g: &Geometry, field: &Field, depths: Vec<f64>) -> Plan {
+    let mut p = Plan { depths, ..Default::default() };
+    let r = (op.diameter / 2.0).max(0.01);
+    let keep = r + op.leave.max(0.0);
+    let (nx, ny) = (field.nx, field.ny);
+    // where the middle of the tool may be: inside the outline by its radius
+    let allowed: Vec<bool> = field.d.iter().map(|d| (*d as f64) <= -keep).collect();
+    if !allowed.iter().any(|a| *a) {
+        p.note = Some("The tool does not fit inside this pocket".into());
+        return p;
+    }
+    let step = (op.diameter * op.step_over.clamp(0.05, 0.95)).max(field.cell);
+    // trochoidal: circles 0.8 of the tool across, moving a stepover along each time;
+    // the passes are then half a circle apart
+    let loops = op.trochoidal.then(|| ((0.4 * op.diameter).max(2.0 * field.cell), (op.diameter * op.step_over.clamp(0.02, 0.95)).max(0.02)));
+    let step = loops.map_or(step, |l| l.0);
+    let areas = clear_outwards(&allowed, &vec![false; nx * ny], nx, ny, field.cell, field.origin, r, step);
+    // a last pass along the walls, the way round that climb mills
+    let wall: Vec<Vec<[f64; 2]>> = field
+        .contours(-keep)
+        .into_iter()
+        .map(|c| {
+            let mut pts = oriented(c, true).pts;
+            pts.push(pts[0]);
+            pts
+        })
+        .collect();
+    let top = g.stock_z.map_or(0.0, |z| z.1);
+    let ramp = op.ramp_angle.clamp(0.5, 30.0).to_radians().tan();
+    for (k, depth) in p.depths.clone().iter().enumerate() {
+        let (z, above) = (top - depth, if k == 0 { top } else { top - p.depths[k - 1] });
+        for area in &areas {
+            // each wall goes with the area it bounds: the one whose passes reach it
+            let mine: Vec<Vec<[f64; 2]>> = wall
+                .iter()
+                .filter(|w| {
+                    let (i, j) = (((w[0][0] - field.origin[0]) / field.cell).round() as usize, ((w[0][1] - field.origin[1]) / field.cell).round() as usize);
+                    (0..9).any(|o| {
+                        let (a, b) = ((i + o % 3).saturating_sub(1).min(nx - 1), (j + o / 3).saturating_sub(1).min(ny - 1));
+                        area.reached[b * nx + a].is_finite()
+                    })
+                })
+                .cloned()
+                .collect();
+            p.paths3.extend(clearing_paths(area, &allowed, nx, ny, field.cell, field.origin, step, above, z, ramp, &mine, loops));
+        }
+    }
+    if p.paths3.is_empty() {
+        p.note = Some("The tool does not fit inside this pocket".into());
+    }
+    p
+}
+
+/// Roughing a 3D model out of its stock: at each level, from the top of the
+/// stock down, the tool clears everywhere it can go without coming closer to
+/// the model than the material to be left on it. The clearing is done in
+/// passes side by side, then one pass follows the model's shape at that level.
+fn plan_rough(op: &Op, g: &Geometry, stock_left: Option<&crate::stock::Stock>) -> Plan {
+    let mut p = Plan::default();
+    let Some(model) = &g.model else {
+        p.note = Some("Rough needs a 3D model: import a STEP, STL or OBJ file".into());
+        return p;
+    };
+    let Some((mlo, mhi)) = model.bounds() else { return p };
+    let r = (op.diameter / 2.0).max(0.05);
+    let leave = op.leave.max(0.0);
+    let (slo, shi) = g.stock_xy.unwrap_or(([mlo[0], mlo[1]], [mhi[0], mhi[1]]));
+    let top = g.stock_z.map_or(mhi[2], |z| z.1).max(mhi[2]);
+    let step = if op.step_down > 1e-6 { op.step_down } else { (top - mlo[2]).max(0.1) };
+    let lowest = if op.depth > 1e-6 { (top - op.depth).max(mlo[2]) } else { mlo[2] };
+    if top - lowest < 1e-6 {
+        p.note = Some("There is nothing above the model to rough away".into());
+        return p;
+    }
+    // the map reaches a tool's width past the stock, so the tool can run off its edges
+    let margin = (slo[0] - mlo[0]).abs().max((shi[0] - mhi[0]).abs()).max((slo[1] - mlo[1]).abs()).max((shi[1] - mhi[1]).abs()) + 2.0 * r + 1.0;
+    let Some(hm) = mesh::HeightMap::new(model, 320, margin) else { return p };
+    let (nx, ny, cell) = (hm.nx, hm.ny, hm.cell);
+    let centre = |i: usize, j: usize| [hm.origin[0] + (i as f64 + 0.5) * cell, hm.origin[1] + (j as f64 + 0.5) * cell];
+    // where the tool's centre may be at all: over the stock, or just off its edge
+    let inside = bounded(op, g);
+    let reach: Vec<bool> = (0..nx * ny)
+        .map(|k| {
+            let c = centre(k % nx, k / nx);
+            c[0] >= slo[0] - r - cell && c[0] <= shi[0] + r + cell && c[1] >= slo[1] - r - cell && c[1] <= shi[1] + r + cell && inside(c[0], c[1])
+        })
+        .collect();
+    let over = (op.diameter * op.step_over.clamp(0.05, 0.95)).max(cell);
+    let every = ((over / cell).round() as usize).max(1);
+    let keep_off = ((r + leave) / cell + 0.75) as f32; // in cells, with a little in hand for the grid
+    let levels = (((top - lowest) / step - 1e-9).ceil() as usize).max(1);
+    let rest = stock_left.is_some() || op.rest_tool > op.diameter + 1e-6;
+    let holder = holder_floor(op, &hm);
+    let mut held = false;
+    let mut above = top;
+    for n in 1..=levels {
+        let z = (top - (top - lowest) * n as f64 / levels as f64).max(lowest);
+        // the model, with what is to be left on it, where it stands above this level
+        let solid: Vec<bool> = (0..nx * ny).map(|k| hm.covered(k % nx, k / nx) && hm.z[k] as f64 + leave > z + 1e-6).collect();
+        let from_model = distances(&solid, nx, ny);
+        let mut go: Vec<bool> = (0..nx * ny).map(|k| reach[k] && from_model[k] >= keep_off).collect();
+        if let Some(h) = &holder {
+            // not where the holder would touch the model at this depth
+            for k in 0..nx * ny {
+                if go[k] && h[k] as f64 > z + 1e-6 {
+                    go[k] = false;
+                    held = true;
+                }
+            }
+        }
+        // where the tool may be at all, before narrowing that to where it has work to do
+        let free = if rest && (op.adaptive || op.trochoidal) { go.clone() } else { Vec::new() };
+        if rest {
+            let left: Vec<bool> = match stock_left {
+                // as simulated: wherever the stock still stands above this level, off the model
+                Some(st) => (0..nx * ny)
+                    .map(|k| {
+                        let c = centre(k % nx, k / nx);
+                        !solid[k] && from_model[k] as f64 * cell > leave + cell && stock_at(st, c[0], c[1]) > z + 0.1
+                    })
+                    .collect(),
+                None => {
+                    // what the bigger tool cleared: everywhere within its radius of where its centre could go
+                    let big = ((op.rest_tool / 2.0 + leave) / cell + 0.75) as f32;
+                    let big_centres: Vec<bool> = (0..nx * ny).map(|k| reach[k] && from_model[k] >= big).collect();
+                    let from_big = distances(&big_centres, nx, ny);
+                    let cleared = (op.rest_tool / 2.0 / cell) as f32;
+                    // material still standing that is not the model's own allowance
+                    (0..nx * ny)
+                        .map(|k| {
+                            let c = centre(k % nx, k / nx);
+                            let in_stock = c[0] >= slo[0] && c[0] <= shi[0] && c[1] >= slo[1] && c[1] <= shi[1];
+                            in_stock && !solid[k] && from_model[k] as f64 * cell > leave + cell && from_big[k] > cleared + 1.0
+                        })
+                        .collect()
+                }
+            };
+            if !left.iter().any(|v| *v) {
+                above = z;
+                continue;
+            }
+            // this tool is wanted only where it touches some of that
+            let from_left = distances(&left, nx, ny);
+            let touch = (r / cell) as f32;
+            for k in 0..nx * ny {
+                go[k] = go[k] && from_left[k] <= touch;
+            }
+        }
+        if !go.iter().any(|v| *v) {
+            above = z;
+            continue;
+        }
+        // ---- passes side by side, joined end to end where the next is close by ------------
+        let mut level: Vec<Vec<[f64; 3]>> = Vec::new();
+        let mut current: Vec<[f64; 3]> = Vec::new();
+        let mut forward = true;
+        let mut j = (every / 2).min(ny.saturating_sub(1));
+        if op.adaptive || op.trochoidal {
+            // ---- or working in from the open ground round the stock, a stepover at a time ----
+            let open: Vec<bool> = (0..nx * ny)
+                .map(|k| {
+                    if rest {
+                        // rest roughing: in from the ground the bigger tool cleared, which is
+                        // wherever the tool may be without touching what is left
+                        let (i, j) = ((k % nx) as i32, (k / nx) as i32);
+                        return go[k] && (-1..=1).any(|b| (-1..=1).any(|a| {
+                            let (x, y) = (i + a, j + b);
+                            x >= 0 && y >= 0 && x < nx as i32 && y < ny as i32 && free[y as usize * nx + x as usize] && !go[y as usize * nx + x as usize]
+                        }));
+                    }
+                    let c = centre(k % nx, k / nx);
+                    go[k] && (c[0] < slo[0] - r || c[0] > shi[0] + r || c[1] < slo[1] - r || c[1] > shi[1] + r)
+                })
+                .collect();
+            // the circles may swing out over that cleared ground
+            let roam = if rest { &free } else { &go };
+            let grid = [hm.origin[0] + 0.5 * cell, hm.origin[1] + 0.5 * cell];
+            let ramp = op.ramp_angle.clamp(0.5, 30.0).to_radians().tan();
+            let loops = op.trochoidal.then(|| ((0.4 * op.diameter).max(2.0 * cell), (op.diameter * op.step_over.clamp(0.02, 0.95)).max(0.02)));
+            let apart = loops.map_or(over, |l| l.0);
+            for area in clear_outwards(&go, &open, nx, ny, cell, grid, r, apart) {
+                level.extend(clearing_paths(&area, roam, nx, ny, cell, grid, apart, above, z, ramp, &[], loops));
+            }
+            // (none of the straight passes below)
+            j = ny;
+        }
+        while j < ny {
+            // the stretches of this row the tool may run along
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut i = 0;
+            while i < nx {
+                if go[j * nx + i] {
+                    let start = i;
+                    while i < nx && go[j * nx + i] {
+                        i += 1;
+                    }
+                    runs.push((start, i - 1));
+                } else {
+                    i += 1;
+                }
+            }
+            if !forward {
+                runs.reverse();
+            }
+            for (a, b) in runs {
+                let (from, to) = if forward { (centre(a, j), centre(b, j)) } else { (centre(b, j), centre(a, j)) };
+                let near = current.last().is_some_and(|q| (q[0] - from[0]).hypot(q[1] - from[1]) <= over * 1.6 + cell);
+                // only step across where the way is clear
+                let clear = near && current.last().is_some_and(|q| {
+                    let mid = [(q[0] + from[0]) / 2.0, (q[1] + from[1]) / 2.0];
+                    let (ci, cj) = (((mid[0] - hm.origin[0]) / cell) as usize, ((mid[1] - hm.origin[1]) / cell) as usize);
+                    ci < nx && cj < ny && from_model[cj * nx + ci] >= keep_off - 0.75
+                });
+                if !clear && !current.is_empty() {
+                    level.push(std::mem::take(&mut current));
+                }
+                current.push([from[0], from[1], z]);
+                if a != b {
+                    current.push([to[0], to[1], z]);
+                }
+            }
+            forward = !forward;
+            j += every;
+        }
+        if !current.is_empty() {
+            level.push(current);
+        }
+        // ---- then once along the model's shape at this level --------------------------------
+        let field = Field { origin: [hm.origin[0] + 0.5 * cell, hm.origin[1] + 0.5 * cell], cell, nx, ny, d: from_model.iter().map(|d| (keep_off - *d) * cell as f32).collect() };
+        for c in field.contours(0.0) {
+            // only where the tool is wanted and may be
+            let mut piece: Vec<[f64; 3]> = Vec::new();
+            let n_pts = c.pts.len();
+            for (k, q) in c.pts.iter().chain(c.closed.then_some(&c.pts[0])).enumerate() {
+                let (ci, cj) = (((q[0] - hm.origin[0]) / cell) as usize, ((q[1] - hm.origin[1]) / cell) as usize);
+                let wanted = ci < nx && cj < ny && reach[cj * nx + ci] && (!rest || go[cj * nx + ci] || (0..9).any(|o| {
+                    let (a, b) = ((ci + o % 3).saturating_sub(1), (cj + o / 3).saturating_sub(1));
+                    a < nx && b < ny && go[b * nx + a]
+                }));
+                if wanted {
+                    piece.push([q[0], q[1], z]);
+                } else if piece.len() > 1 {
+                    level.push(std::mem::take(&mut piece));
+                } else {
+                    piece.clear();
+                }
+                let _ = (k, n_pts);
+            }
+            if piece.len() > 1 {
+                level.push(piece);
+            }
+        }
+        // ---- getting down to the level: from off the stock where it can, else down a ramp ----
+        let pieces = level.len();
+        for (n, mut path) in level.clone().into_iter().enumerate() {
+            // on to the next piece of this level just above the level before, where every
+            // spot on the way there is one this level may cut: all of that was cleared a level up
+            let hop = (n + 1 < pieces && !rest).then(|| {
+                let (a, b) = (*path.last().unwrap(), level[n + 1][0]);
+                let steps = (((b[0] - a[0]).hypot(b[1] - a[1]) / cell).ceil() as usize).max(1);
+                (0..=steps).all(|s| {
+                    let t = s as f64 / steps as f64;
+                    let (ci, cj) = (((a[0] + (b[0] - a[0]) * t - hm.origin[0]) / cell) as usize, ((a[1] + (b[1] - a[1]) * t - hm.origin[1]) / cell) as usize);
+                    ci < nx && cj < ny && go[cj * nx + ci]
+                })
+            });
+            p.hops.push(if hop == Some(true) { Some(above + 1.0) } else { None });
+            let start = path[0];
+            let off_stock = start[0] < slo[0] - r * 0.5 || start[0] > shi[0] + r * 0.5 || start[1] < slo[1] - r * 0.5 || start[1] > shi[1] + r * 0.5;
+            if !off_stock && path.len() > 1 && above > z + 1e-6 {
+                let next = path[1];
+                let run = (next[0] - start[0]).hypot(next[1] - start[1]);
+                // about four degrees, back to the start, then on
+                let length = run.min((above - z) * 14.0);
+                if length > r {
+                    let f = length / run;
+                    let foot = [start[0] + (next[0] - start[0]) * f, start[1] + (next[1] - start[1]) * f, z];
+                    path.splice(0..1, [[start[0], start[1], above], foot, [start[0], start[1], z]]);
+                }
+            }
+            p.paths3.push(path);
+        }
+        above = z;
+    }
+    p.depths = vec![0.0];
+    if held {
+        p.warnings.push("The holder would touch the model in places: those are left uncut. A tool that sticks out further would reach".into());
+    }
+    if p.paths3.is_empty() {
+        p.note = Some(if rest { "The tool before left nothing this tool can reach".into() } else { "The tool cannot reach anything to rough away".into() });
+    }
+    p
+}
+
+/// The height of the stock as cut so far over a point; its underside where there is none.
+fn stock_at(st: &crate::stock::Stock, x: f64, y: f64) -> f64 {
+    let (i, j) = (((x - st.origin[0]) / st.cell).floor(), ((y - st.origin[1]) / st.cell).floor());
+    if i < 0.0 || j < 0.0 || i as usize >= st.nx || j as usize >= st.ny {
+        return st.bottom;
+    }
+    st.height(i as usize, j as usize) as f64
+}
+
+/// The turn that stands the tool's direction (A, then C, degrees) upright:
+/// rows are the tool frame's X, Y, Z in terms of the part's. Its transpose
+/// carries the tool's frame back onto the part.
+fn tool_frame(a: f64, c: f64) -> [[f64; 3]; 3] {
+    let (sa, ca) = a.to_radians().sin_cos();
+    let (sc, cc) = c.to_radians().sin_cos();
+    // part = Rz(c) Rx(a) tool, so tool = Rx(-a) Rz(-c) part
+    [[cc, sc, 0.0], [-ca * sc, ca * cc, sa], [sa * sc, -sa * cc, ca]]
+}
+
+/// A point in the tool's frame, on the part.
+pub fn onto_part(a: f64, c: f64, p: [f64; 3]) -> [f64; 3] {
+    let r = tool_frame(a, c);
+    [0, 1, 2].map(|k| r[0][k] * p[0] + r[1][k] * p[1] + r[2][k] * p[2])
+}
+
+/// The part's 3D geometry as the tool sees it when it comes from the
+/// direction (A, C): the model and the stock turned so that direction is up.
+fn turned(job: &Job, a: f64, c: f64) -> Option<Geometry> {
+    let model = job.geometry.model.as_ref()?;
+    let r = tool_frame(a, c);
+    let mut g = Geometry { model: Some(model.transformed(r, [0.0; 3])), ..Default::default() };
+    if let Some((lo, hi)) = job.stock_box {
+        let (mut a_, mut b_) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for k in 0..8 {
+            let p = [if k & 1 == 0 { lo[0] } else { hi[0] }, if k & 2 == 0 { lo[1] } else { hi[1] }, if k & 4 == 0 { lo[2] } else { hi[2] }];
+            for q in 0..3 {
+                let v = r[q][0] * p[0] + r[q][1] * p[1] + r[q][2] * p[2];
+                a_[q] = a_[q].min(v);
+                b_[q] = b_[q].max(v);
+            }
+        }
+        g.stock_xy = Some(([a_[0], a_[1]], [b_[0], b_[1]]));
+        g.stock_z = Some((a_[2], b_[2]));
+    }
+    Some(g)
+}
+
+/// How far the stock (or failing that the model) reaches from the X axis:
+/// the room a part needs to turn in.
+fn swing(job: &Job) -> f64 {
+    let corners = |lo: [f64; 3], hi: [f64; 3]| [lo[1], hi[1]].iter().flat_map(|y| [lo[2], hi[2]].map(|z| y.hypot(z))).fold(0.0, f64::max);
+    job.stock_box.map(|(lo, hi)| corners(lo, hi)).or_else(|| job.geometry.model.as_ref().and_then(|m| m.bounds()).map(|(lo, hi)| corners(lo, hi))).unwrap_or(0.0)
+}
+
+/// A 4-axis toolpath: the part turns about X while the tool, pointing at
+/// that axis, follows the model in and out. Either in rings round the part,
+/// one after another along it, or in lines along it, one after another round it.
+fn plan_rotary(op: &Op, job: &Job) -> Plan {
+    let mut p = Plan::default();
+    let Some(model) = &job.geometry.model else {
+        p.note = Some("Rotary needs a 3D model: import a STEP, STL or OBJ file".into());
+        return p;
+    };
+    if job.rotary == RotaryAxes::None {
+        p.note = Some("Rotary needs a machine with rotary axes: choose them under Machine".into());
+        return p;
+    }
+    let Some((lo, hi)) = model.bounds() else { return p };
+    let tool = op.cutter();
+    let r = tool.radius;
+    let reach = swing(job).max(1.0);
+    let over = (op.diameter * op.step_over.clamp(0.02, 1.0)).max(0.05);
+    let leave = op.leave.max(0.0);
+    let core = op.depth.max(0.0);
+    // along the axis: every `over` for rings, finely for lines
+    let cell = ((hi[0] - lo[0] + 2.0 * r) / 400.0).max(0.1);
+    // (trochoidal: finely both ways, for the circles to be read from)
+    let x_step = if op.along_axis || op.trochoidal { cell } else { over };
+    let nxs = (((hi[0] - lo[0] + 2.0 * r) / x_step).ceil() as usize).max(1);
+    let xs: Vec<f64> = (0..=nxs).map(|k| (lo[0] - r + k as f64 * x_step).min(hi[0] + r)).collect();
+    // round the axis: every `over` of arc at the outside for lines, about half a millimetre for rings
+    let arc = if op.along_axis && !op.trochoidal { over } else { 0.5 };
+    let turns = ((std::f64::consts::TAU * reach / arc).ceil() as usize).clamp(24, 720);
+    // ---- how far out the tool's tip sits at each station, at each angle -------------------
+    let (strip_nx, strip_ny) = (((hi[0] - lo[0] + 2.0 * r) / cell).ceil() as usize + 3, ((2.0 * r) / cell).ceil() as usize + 5);
+    let origin = [lo[0] - r - cell, -(strip_ny as f64) * cell / 2.0];
+    let mut radius = vec![vec![0.0f64; xs.len()]; turns];
+    for (t, row) in radius.iter_mut().enumerate() {
+        let a = t as f64 * 360.0 / turns as f64;
+        // the part as the tool sees it at this angle, and the strip of it under the tool
+        let seen = model.transformed(tool_frame(a, 0.0), [0.0; 3]);
+        let strip = mesh::HeightMap::on_grid(&seen, origin, cell, strip_nx, strip_ny);
+        for (k, x) in xs.iter().enumerate() {
+            // where nothing is under the tool it goes down to the core, not through the axis
+            let any = strip.z.iter().any(|v| *v > f32::NEG_INFINITY);
+            let touch = if any { strip.drop_cutter(*x, 0.0, &tool) } else { core };
+            row[k] = (touch + leave).max(core);
+        }
+    }
+    let angle = |t: usize| t as f64 * 360.0 / turns as f64;
+    if op.trochoidal {
+        // ---- each pass as circles stepping along it, on the surface unrolled: every cut a thin
+        // crescent, where the first straight pass would be a slot ------------------------------
+        use std::f64::consts::{PI, TAU};
+        // where the tool's tip sits at any place along the axis and any angle, read between stations
+        let tip = |x: f64, a: f64| -> f64 {
+            let fx = ((x - xs[0]) / x_step).clamp(0.0, (xs.len() - 1) as f64);
+            let k = (fx.floor() as usize).min(xs.len().saturating_sub(2));
+            let u = if xs.len() > 1 { ((x - xs[k]) / (xs[k + 1] - xs[k]).max(1e-9)).clamp(0.0, 1.0) } else { 0.0 };
+            let ft = a.rem_euclid(360.0) / 360.0 * turns as f64;
+            let t = (ft.floor() as usize).min(turns - 1);
+            let v = ft - t as f64;
+            let at = |t: usize, k: usize| radius[t % turns][k.min(xs.len() - 1)];
+            (at(t, k) * (1.0 - u) + at(t, k + 1) * u) * (1.0 - v) + (at(t + 1, k) * (1.0 - u) + at(t + 1, k + 1) * u) * v
+        };
+        let round = 0.4 * op.diameter.max(0.1);
+        let (x0, x1) = (xs[0], xs[xs.len() - 1]);
+        // a circle about a place on the surface, begun at its back; `heading` is 0 along the axis, a quarter turn round it
+        let circle = |out: &mut Vec<[f64; 5]>, x: f64, a: f64, heading: f64| {
+            let r0 = tip(x, a).max(2.0 * round);
+            for n in 0..=12 {
+                let t = heading + PI + TAU * n as f64 / 12.0;
+                let (px, pa) = ((x + round * t.cos()).clamp(x0, x1), a + (round * t.sin() / r0).to_degrees());
+                out.push([px, 0.0, tip(px, pa), pa, 0.0]);
+            }
+        };
+        if op.along_axis {
+            // lines a circle's width apart round the outside
+            let lanes = ((TAU * reach / (2.0 * round)).ceil() as usize).max(1);
+            let count = (((x1 - x0) / over).ceil() as usize).max(1);
+            for i in 0..lanes {
+                let a = 360.0 * i as f64 / lanes as f64;
+                let mut line = Vec::with_capacity((count + 1) * 13);
+                for k in 0..=count {
+                    // to and fro, so the tool does not travel back in the air
+                    let k = if i % 2 == 0 { k } else { count - k };
+                    circle(&mut line, x0 + (x1 - x0) * k as f64 / count as f64, a, if i % 2 == 0 { 0.0 } else { PI });
+                }
+                p.paths5.push(line);
+            }
+        } else {
+            // rings a circle's width apart along the axis
+            let lanes = (((x1 - x0) / (2.0 * round)).ceil() as usize).max(1);
+            for i in 0..=lanes {
+                let x = x0 + (x1 - x0) * i as f64 / lanes as f64;
+                let mut ring = Vec::new();
+                // one way round, and back the other way at the next ring so the axis does not wind up
+                let (mut a, way) = if i % 2 == 0 { (0.0, 1.0) } else { (360.0, -1.0) };
+                while (0.0..=360.0).contains(&a) {
+                    circle(&mut ring, x, a, way * PI / 2.0);
+                    a += way * (over / tip(x, a).max(2.0 * round)).to_degrees().max(0.05);
+                }
+                p.paths5.push(ring);
+            }
+        }
+    } else if op.along_axis {
+        for t in 0..turns {
+            let mut line: Vec<[f64; 5]> = xs.iter().enumerate().map(|(k, x)| [*x, 0.0, radius[t][k], angle(t), 0.0]).collect();
+            // thin out the straight stretches
+            let thin = simplify3(&line.iter().map(|q| [q[0], q[1], q[2]]).collect::<Vec<_>>(), 0.01);
+            line = thin.into_iter().map(|q| [q[0], q[1], q[2], angle(t), 0.0]).collect();
+            if t % 2 == 1 {
+                line.reverse();
+            }
+            p.paths5.push(line);
+        }
+    } else {
+        for (k, x) in xs.iter().enumerate() {
+            // once round, and back the other way at the next station so the axis does not wind up
+            let mut ring: Vec<[f64; 5]> = (0..=turns).map(|t| [*x, 0.0, radius[t % turns][k], t as f64 * 360.0 / turns as f64, 0.0]).collect();
+            if k % 2 == 1 {
+                ring.reverse();
+            }
+            p.paths5.push(ring);
+        }
+    }
+    p.retract5 = reach + job.retract.max(0.5);
+    p.clear5 = reach + job.clearance.max(1.0);
+    p.depths = vec![0.0];
+    p
+}
+
+/// Plan a toolpath for a job, turning the part for it when the toolpath
+/// comes from a direction other than straight down.
+pub fn plan_oriented(op: &Op, job: &Job, left: Option<&crate::stock::Stock>) -> Plan {
+    if op.kind == OpKind::Rotary {
+        return plan_rotary(op, job);
+    }
+    if op.wrap > 1e-6 && job.rotary != RotaryAxes::None && matches!(op.kind, OpKind::Contour | OpKind::Pocket | OpKind::Drill) {
+        // ---- a flat toolpath wrapped round a cylinder: Y becomes the angle it has turned to,
+        // and depth is measured in from its surface. Holes become holes pointing at the axis --
+        let flat = plan_with(op, &job.geometry, None);
+        if flat.note.is_some() {
+            return flat;
+        }
+        let round = op.wrap / 2.0;
+        let top3 = job.geometry.stock_z.map_or(0.0, |z| z.1);
+        let onto = |q: [f64; 3], top: f64| [q[0], 0.0, round + q[2] - top, q[1] / (std::f64::consts::PI * op.wrap) * 360.0, 0.0];
+        let mut p = Plan { depths: flat.depths.clone(), warnings: flat.warnings.clone(), ..Default::default() };
+        for depth in &flat.depths {
+            for path in &flat.paths {
+                let mut line: Vec<[f64; 5]> = path.pts.iter().map(|q| onto([q[0], q[1], job.top - depth], job.top)).collect();
+                if path.closed && !line.is_empty() {
+                    line.push(line[0]);
+                }
+                p.paths5.push(line);
+            }
+        }
+        p.paths5.extend(flat.paths3.iter().map(|path| path.iter().map(|q| onto(*q, top3)).collect()));
+        let depth = flat.depths.first().copied().unwrap_or(0.0);
+        p.paths5.extend(flat.holes.iter().map(|h| vec![onto([h[0], h[1], job.top + job.retract.max(0.5)], job.top), onto([h[0], h[1], job.top - depth], job.top)]));
+        if !flat.leads.iter().all(|l| l.is_none()) {
+            p.warnings.push("Lead arcs are left out of a wrapped toolpath".into());
+        }
+        p.retract5 = round + job.retract.max(0.5);
+        p.clear5 = round + job.clearance.max(1.0);
+        return p;
+    }
+    let (a, c) = (op.tilt_a, if job.rotary == RotaryAxes::Five { op.turn_c } else { 0.0 });
+    let tilted = op.kind.is_3d() && job.rotary != RotaryAxes::None && (a.abs() > 1e-9 || c.abs() > 1e-9);
+    if tilted {
+        // ---- from another side: plan it with the part turned, upright in the tool's frame ----
+        let Some(g) = turned(job, a, c) else {
+            return Plan { note: Some("A tilted toolpath needs a 3D model".into()), ..Default::default() };
+        };
+        let mut p = plan_with(op, &g, None);
+        let top = g.stock_z.map_or_else(|| g.model.as_ref().and_then(|m| m.bounds()).map_or(0.0, |b| b.1[2]), |z| z.1);
+        p.retract5 = top + job.retract.max(0.5);
+        p.clear5 = top + job.clearance.max(1.0);
+        p.paths5 = std::mem::take(&mut p.paths3).into_iter().map(|path| path.into_iter().map(|q| [q[0], q[1], q[2], a, c]).collect()).collect();
+        p.hops.clear();
+        if !op.chains.is_empty() {
+            p.warnings.push("Boundaries are not used on a tilted toolpath: the whole model is cut from that side".into());
+        }
+        return p;
+    }
+    let mut p = plan_with(op, &job.geometry, left);
+    // ---- swarf cutting: a wall that leans, cut with the side of a tool leaned to match ------
+    if op.kind == OpKind::Contour && op.draft > 0.01 && job.rotary == RotaryAxes::Five && op.side != Side::On && op.chamfer <= 1e-6 && !p.paths.is_empty() {
+        let lean = op.draft.clamp(0.0, 45.0).to_radians();
+        let r = (op.diameter / 2.0).max(0.01);
+        let mut turned_to = 0.0f64;
+        let mut out: Vec<Vec<[f64; 5]>> = Vec::new();
+        for depth in &p.depths {
+            // the lower corner of the tool on the wall's foot, at the depth asked for
+            let z = job.top - depth + r * lean.sin();
+            for path in &p.paths {
+                let mut line = path.pts.clone();
+                if path.closed && !line.is_empty() {
+                    line.push(line[0]);
+                }
+                let mut piece = Vec::with_capacity(line.len() * 2);
+                for w in line.windows(2) {
+                    let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                    let len = dx.hypot(dy);
+                    if len < 1e-9 {
+                        continue;
+                    }
+                    // the part is on the right of the path, either way round: the tool's top leans towards it
+                    let into = [dy / len, -dx / len];
+                    let d = [into[0] * lean.sin(), into[1] * lean.sin()];
+                    let c = d[0].atan2(-d[1]).to_degrees();
+                    turned_to = c + ((turned_to - c) / 360.0).round() * 360.0;
+                    // each straight stretch at its own lean from end to end; at a corner the tool swings round
+                    for q in [w[0], w[1]] {
+                        piece.push([q[0] + into[0] * r * (1.0 - lean.cos()), q[1] + into[1] * r * (1.0 - lean.cos()), z, lean.to_degrees(), turned_to]);
+                    }
+                }
+                if piece.len() > 1 {
+                    out.push(piece);
+                }
+            }
+        }
+        p.paths5 = out;
+        p.paths.clear();
+        p.leads.clear();
+        p.on_part = true;
+        p.retract5 = job.top + job.retract.max(0.5);
+        p.clear5 = job.top + job.clearance.max(1.0);
+        return p;
+    }
+    // ---- 5-axis surface finishing: lean a ball tool towards square to the surface -----------
+    if op.kind == OpKind::Surface && job.rotary == RotaryAxes::Five && op.lean > 0.01 && op.tool_kind.like() == ToolKind::Ball && op.taper <= 0.0 && !p.paths3.is_empty() {
+        if let Some(model) = &job.geometry.model {
+            let r = (op.diameter / 2.0).max(0.05);
+            if let Some(hm) = mesh::HeightMap::new(model, 300, r + 1.0) {
+                // the lie of the surface, evened out over the width of the tool so the tool does not twitch
+                let (nx, ny, cell) = (hm.nx, hm.ny, hm.cell);
+                let k = ((r / cell).round() as usize).max(1);
+                let h = |i: usize, j: usize| hm.height(i.min(nx - 1), j.min(ny - 1)) as f64;
+                let normal = |x: f64, y: f64| -> [f64; 3] {
+                    let (i, j) = ((((x - hm.origin[0]) / cell).floor().max(0.0) as usize).min(nx - 1), (((y - hm.origin[1]) / cell).floor().max(0.0) as usize).min(ny - 1));
+                    let gx = (h(i + k, j) - h(i.saturating_sub(k), j)) / (2.0 * k as f64 * cell);
+                    let gy = (h(i, j + k) - h(i, j.saturating_sub(k))) / (2.0 * k as f64 * cell);
+                    let len = (gx * gx + gy * gy + 1.0).sqrt();
+                    [-gx / len, -gy / len, 1.0 / len]
+                };
+                let limit = op.lean.min(60.0).to_radians();
+                let mut turned_to = 0.0f64;
+                let mut out: Vec<Vec<[f64; 5]>> = Vec::new();
+                for path in &p.paths3 {
+                    let mut piece = Vec::with_capacity(path.len());
+                    for q in path {
+                        // the ball's centre stays where the upright tool put it, so the cut is the same
+                        // whichever way the tool leans: only its tip, and what is above the ball, move
+                        let centre = [q[0], q[1], q[2] + r];
+                        let n = normal(q[0], q[1]);
+                        let off = n[2].clamp(-1.0, 1.0).acos();
+                        let lean = off.min(limit);
+                        let flat = n[0].hypot(n[1]);
+                        let d = if flat < 1e-9 || lean < 1e-6 { [0.0, 0.0, 1.0] } else { [n[0] / flat * lean.sin(), n[1] / flat * lean.sin(), lean.cos()] };
+                        // the direction (sin A sin C, -sin A cos C, cos A): where the tool is upright C can be anything, so it stays put
+                        if lean > 1e-4 {
+                            let c = d[0].atan2(-d[1]).to_degrees();
+                            turned_to = c + ((turned_to - c) / 360.0).round() * 360.0;
+                        }
+                        piece.push([centre[0] - r * d[0], centre[1] - r * d[1], centre[2] - r * d[2], lean.to_degrees(), turned_to]);
+                    }
+                    out.push(piece);
+                }
+                p.paths5 = out;
+                p.paths3.clear();
+                p.hops.clear();
+                p.on_part = true;
+                let top = job.top;
+                p.retract5 = top + job.retract.max(0.5);
+                p.clear5 = top + job.clearance.max(1.0);
+            }
+        }
+    }
+    // ---- 5-axis roughing: the tool leans away from the walls it works beside --------------------
+    if op.kind == OpKind::Rough && job.rotary == RotaryAxes::Five && op.lean > 0.01 && op.taper <= 0.0 && op.tilt_a.abs() < 1e-9 && !p.paths3.is_empty() {
+        if let Some(leant) = job.geometry.model.as_ref().and_then(|m| lean_from_walls(op, m, &p.paths3)) {
+            p.paths5 = leant;
+            p.paths3.clear();
+            p.hops.clear();
+            p.leads.clear();
+            p.on_part = true;
+            p.retract5 = job.top + job.retract.max(0.5);
+            p.clear5 = job.top + job.clearance.max(1.0);
+        }
+    }
+    p
+}
+
+/// Roughing passes with the tool leant away from whatever of the model stands higher than
+/// its tip close by: beside a tall wall the top of the tool, and its holder, swing out
+/// over the open side, so a shorter tool reaches the bottom. Where walls stand all round,
+/// as in a slot, they pull against each other and the tool stays upright. A ball tool
+/// turns about the middle of its ball, so what it cuts does not change; any other is
+/// lifted by what its lower edge would otherwise dip, so it never cuts deeper than the
+/// upright pass would have, and leaves a little more.
+fn lean_from_walls(op: &Op, model: &mesh::Mesh, paths: &[Vec<[f64; 3]>]) -> Option<Vec<Vec<[f64; 5]>>> {
+    let r = (op.diameter / 2.0).max(0.05);
+    // how far round the tool a wall counts: as far as the holder reaches, or three tool radii
+    let reach = (op.holder_dia / 2.0 + 2.0).max(3.0 * r);
+    let hm = mesh::HeightMap::new(model, 300, reach + 1.0)?;
+    let (nx, ny, cell) = (hm.nx, hm.ny, hm.cell);
+    let high = |x: f64, y: f64| -> f64 {
+        let (i, j) = (((x - hm.origin[0]) / cell).floor(), ((y - hm.origin[1]) / cell).floor());
+        if i < 0.0 || j < 0.0 || i >= nx as f64 || j >= ny as f64 {
+            return hm.floor as f64;
+        }
+        hm.height(i as usize, j as usize) as f64
+    };
+    let limit = op.lean.min(45.0).to_radians();
+    let ball = op.tool_kind.like() == ToolKind::Ball;
+    let rings = ((reach - r) / (2.0 * cell).max(1.0)).ceil().max(1.0) as usize;
+    let mut turned_to = 0.0f64;
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        // which way to lean at each place, and how hard: away from the higher ground about it
+        let mut pull: Vec<[f64; 2]> = path
+            .iter()
+            .map(|q| {
+                let mut sum = [0.0f64; 2];
+                for k in 0..16 {
+                    let a = std::f64::consts::TAU * k as f64 / 16.0;
+                    for ring in 1..=rings {
+                        let d = r + (reach - r) * ring as f64 / rings as f64;
+                        // a wall counts once it stands a tool's radius above the tip, and for more the nearer it is
+                        if high(q[0] + d * a.cos(), q[1] + d * a.sin()) > q[2] + r {
+                            sum = [sum[0] - a.cos() * (reach / d), sum[1] - a.sin() * (reach / d)];
+                            break;
+                        }
+                    }
+                }
+                // walls on a quarter of the way round or more pull as hard as any can
+                let full = 4.0;
+                [(sum[0] / full).clamp(-1.0, 1.0), (sum[1] / full).clamp(-1.0, 1.0)]
+            })
+            .collect();
+        // evened out along the pass, so the tool swings over instead of twitching
+        for _ in 0..3 {
+            let was = pull.clone();
+            for i in 0..pull.len() {
+                let (a, b) = (was[i.saturating_sub(1)], was[(i + 1).min(was.len() - 1)]);
+                pull[i] = [(a[0] + 2.0 * was[i][0] + b[0]) / 4.0, (a[1] + 2.0 * was[i][1] + b[1]) / 4.0];
+            }
+        }
+        let mut piece = Vec::with_capacity(path.len());
+        for (q, v) in path.iter().zip(&pull) {
+            let pulled = v[0].hypot(v[1]);
+            let lean = limit * pulled.min(1.0);
+            let d = if lean < 1e-4 { [0.0, 0.0, 1.0] } else { [v[0] / pulled * lean.sin(), v[1] / pulled * lean.sin(), lean.cos()] };
+            if lean > 1e-4 {
+                let c = d[0].atan2(-d[1]).to_degrees();
+                turned_to = c + ((turned_to - c) / 360.0).round() * 360.0;
+            }
+            let tip = if ball {
+                // about the middle of the ball
+                let centre = [q[0], q[1], q[2] + r];
+                [centre[0] - r * d[0], centre[1] - r * d[1], centre[2] - r * d[2]]
+            } else {
+                // about the middle of its end, lifted so that its lower edge comes no deeper than the pass
+                [q[0], q[1], q[2] + r * lean.sin()]
+            };
+            piece.push([tip[0], tip[1], tip[2], lean.to_degrees(), turned_to]);
+        }
+        out.push(piece);
+    }
+    Some(out)
+}
+
+pub fn plan(op: &Op, g: &Geometry) -> Plan {
+    plan_with(op, g, None)
+}
+
+/// Plan a toolpath. `left` is the stock as the toolpaths before this one
+/// leave it, for one that is to cut only what is left.
+/// Dog-bone corners: a round tool cannot cut a sharp inside corner, so at each one the
+/// nearest pass steps into the corner until the edge of the tool reaches the corner's
+/// point, and back. A square-cornered piece then fits right into it: for joints in sheet.
+fn add_dogbones(p: &mut Plan, op: &Op, g: &Geometry) {
+    let r = (op.diameter / 2.0).max(0.01);
+    let leave = op.leave.max(0.0);
+    let picked = if op.chains.is_empty() { auto_chains(op, g) } else { op.chains.clone() };
+    // (which path, after which of its points, the points to put in)
+    let mut puts: Vec<(usize, usize, [[f64; 2]; 3])> = Vec::new();
+    for c in picked.iter().filter_map(|i| g.chains.get(*i)).filter(|c| c.closed && c.pts.len() >= 3) {
+        let n = c.pts.len();
+        for k in 0..n {
+            let (a, v, b) = (c.pts[(k + n - 1) % n], c.pts[k], c.pts[(k + 1) % n]);
+            let (d1, d2) = ([v[0] - a[0], v[1] - a[1]], [b[0] - v[0], b[1] - v[1]]);
+            let (l1, l2) = (d1[0].hypot(d1[1]), d2[0].hypot(d2[1]));
+            if l1 < 1e-9 || l2 < 1e-9 || ((d1[0] * d2[1] - d1[1] * d2[0]).atan2(d1[0] * d2[0] + d1[1] * d2[1])).abs() < 30f64.to_radians() {
+                continue;
+            }
+            // the place on any pass nearest this corner
+            let mut best: Option<(f64, usize, usize, [f64; 2])> = None;
+            for (pi, path) in p.paths.iter().enumerate() {
+                let m = path.pts.len();
+                let last = if path.closed { m } else { m.saturating_sub(1) };
+                for s in 0..last {
+                    let (u, w) = (path.pts[s], path.pts[(s + 1) % m]);
+                    let d = [w[0] - u[0], w[1] - u[1]];
+                    let t = (((v[0] - u[0]) * d[0] + (v[1] - u[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-18)).clamp(0.0, 1.0);
+                    let q = [u[0] + d[0] * t, u[1] + d[1] * t];
+                    let far = (q[0] - v[0]).hypot(q[1] - v[1]);
+                    if best.is_none_or(|b| far < b.0) {
+                        best = Some((far, pi, s, q));
+                    }
+                }
+            }
+            // an inside corner: the tool, which goes round an outside one at its own radius, is further off than that here
+            if let Some((far, pi, s, q)) = best {
+                if far > (r + leave) * 1.05 && far < (r + leave) * 4.0 {
+                    let reach = [v[0] + (q[0] - v[0]) / far * r, v[1] + (q[1] - v[1]) / far * r];
+                    puts.push((pi, s, [q, reach, q]));
+                }
+            }
+        }
+    }
+    // from the far end of each path back, so the places counted stay right
+    puts.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    let made = puts.len();
+    for (pi, s, pts) in puts {
+        let at = s + 1;
+        for (k, q) in pts.into_iter().enumerate() {
+            p.paths[pi].pts.insert(at + k, q);
+        }
+    }
+    if made > 0 && op.comp != CutComp::Computed && op.kind == OpKind::Contour && op.side != Side::On {
+        p.warnings.push("Dog-bone corners need the tool's radius allowed for in the program: with the control's compensation (G41) it will not follow them".into());
+    }
+}
+
+pub fn plan_with(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Plan {
+    let mut p = plan_single(op, g, left);
+    if op.kind.is_3d() || p.note.is_some() {
+        return p;
+    }
+    if op.dogbone && matches!(op.kind, OpKind::Contour | OpKind::Pocket) {
+        add_dogbones(&mut p, op, g);
+    }
+    // ---- a 2D toolpath as its mirror image: a left-hand part from a right-hand drawing ----------
+    if op.mirror == 1 || op.mirror == 2 {
+        let over = |q: [f64; 2]| if op.mirror == 1 { [2.0 * op.mirror_at - q[0], q[1]] } else { [q[0], 2.0 * op.mirror_at - q[1]] };
+        // A mirror image goes the other way round, which would turn climb milling into
+        // conventional: so each path is also run backwards, from the same starting place.
+        let paths: Vec<Path2> = p
+            .paths
+            .iter()
+            .map(|c| {
+                let mut pts: Vec<[f64; 2]> = c.pts.iter().map(|q| over(*q)).collect();
+                if c.closed && pts.len() > 1 {
+                    pts[1..].reverse();
+                }
+                Path2 { pts, closed: c.closed }
+            })
+            .collect();
+        // (the way on becomes the way off and the other way about, for the same reason)
+        let leads: Vec<Option<Lead>> = p.leads.iter().map(|l| l.map(|l| Lead { from: over(l.to), centre: over(l.centre), to: over(l.from) })).collect();
+        let comp: Vec<Option<([f64; 2], [f64; 2])>> = p.comp_leads.iter().map(|l| l.map(|l| (over(l.1), over(l.0)))).collect();
+        let mut other_way = false;
+        let paths3: Vec<Vec<[f64; 3]>> = p
+            .paths3
+            .iter()
+            .map(|c| {
+                let mut pts: Vec<[f64; 3]> = c.iter().map(|q| { let m = over([q[0], q[1]]); [m[0], m[1], q[2]] }).collect();
+                // one that begins and ends at the same height can be run backwards; one that goes
+                // down a spiral or a ramp first cannot, and is cut the other way round
+                if pts.first().zip(pts.last()).is_some_and(|(a, b)| (a[2] - b[2]).abs() < 1e-9) {
+                    pts.reverse();
+                } else {
+                    other_way = true;
+                }
+                pts
+            })
+            .collect();
+        let holes: Vec<[f64; 2]> = p.holes.iter().map(|h| over(*h)).collect();
+        if other_way {
+            p.warnings.push("The mirror image of a path that spirals or ramps down is cut the other way round: conventional milling where the original climb mills".into());
+        }
+        if op.mirror_keep {
+            p.paths.extend(paths);
+            p.leads.extend(leads);
+            p.comp_leads.extend(comp);
+            let hops = p.hops.clone();
+            p.hops.extend(hops);
+            p.paths3.extend(paths3);
+            p.holes.extend(holes);
+        } else {
+            (p.paths, p.leads, p.comp_leads, p.paths3, p.holes) = (paths, leads, comp, paths3, holes);
+        }
+    }
+    // ---- a 2D toolpath repeated: in rows and columns, and round a point ----------------------
+    let (nx, ny, round) = (op.rep_x.clamp(1, 200), op.rep_y.clamp(1, 200), op.rep_round.clamp(1, 360));
+    if nx * ny * round == 1 {
+        return p;
+    }
+    let once = Plan { paths: std::mem::take(&mut p.paths), paths3: std::mem::take(&mut p.paths3), holes: std::mem::take(&mut p.holes), leads: std::mem::take(&mut p.leads), hops: std::mem::take(&mut p.hops), comp_leads: std::mem::take(&mut p.comp_leads), ..Default::default() };
+    for k in 0..round {
+        let (sin, cos) = (std::f64::consts::TAU * k as f64 / round as f64).sin_cos();
+        for j in 0..ny {
+            for i in 0..nx {
+                // moved along first, then turned about the middle of the circle
+                let to = |q: [f64; 2]| {
+                    let (x, y) = (q[0] + i as f64 * op.rep_dx - op.rep_cx, q[1] + j as f64 * op.rep_dy - op.rep_cy);
+                    [op.rep_cx + x * cos - y * sin, op.rep_cy + x * sin + y * cos]
+                };
+                p.paths.extend(once.paths.iter().map(|c| Path2 { pts: c.pts.iter().map(|q| to(*q)).collect(), closed: c.closed }));
+                p.leads.extend(once.leads.iter().map(|l| l.map(|l| Lead { from: to(l.from), centre: to(l.centre), to: to(l.to) })));
+                p.comp_leads.extend(once.comp_leads.iter().map(|l| l.map(|l| (to(l.0), to(l.1)))));
+                p.paths3.extend(once.paths3.iter().map(|c| c.iter().map(|q| { let t = to([q[0], q[1]]); [t[0], t[1], q[2]] }).collect::<Vec<_>>()));
+                p.hops.extend(once.hops.iter().copied());
+                p.holes.extend(once.holes.iter().map(|h| to(*h)));
+            }
+        }
+    }
+    p
+}
+
+/// One copy of a toolpath, where it is drawn.
+fn plan_single(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Plan {
+    let left = left.filter(|_| op.rest_stock);
+    if op.kind == OpKind::Surface {
+        return plan_surface(op, g, left);
+    }
+    if op.kind == OpKind::Rough {
+        return plan_rough(op, g, left);
+    }
+    if op.kind == OpKind::Waterline {
+        return plan_waterline(op, g);
+    }
+    if op.kind == OpKind::Flats {
+        return plan_flats(op, g);
+    }
+    let mut p = Plan::default();
+    let r = (op.diameter / 2.0).max(0.01);
+    // depths, stepping down to the full depth
+    let depth = op.depth.max(0.0);
+    if depth <= 0.0 {
+        p.note = Some("Depth is zero".into());
+        return p;
+    }
+    let step = if op.step_down > 1e-6 { op.step_down } else { depth };
+    let n = (depth / step - 1e-9).ceil().max(1.0) as usize;
+    p.depths = (1..=n).map(|k| (depth * k as f64 / n as f64).min(depth)).collect();
+    match op.kind {
+        OpKind::Surface | OpKind::Rough | OpKind::Waterline | OpKind::Flats | OpKind::Rotary | OpKind::Probe | OpKind::ToolSet => {}
+        OpKind::Drill => {
+            p.depths = vec![depth];
+            if matches!(op.cycle, HoleCycle::CircleMill | HoleCycle::ThreadMill) {
+                return plan_hole_milling(op, g, depth);
+            }
+            let mut pts: Vec<[f64; 2]> = if op.chains.is_empty() {
+                g.holes.iter().map(|h| h.at).collect()
+            } else {
+                g.holes.iter().filter(|h| h.chain.is_some_and(|c| op.chains.contains(&c))).map(|h| h.at).collect()
+            };
+            if pts.is_empty() {
+                p.note = Some("No circles or points to drill".into());
+                return p;
+            }
+            // nearest next, starting from the lower left
+            let mut at = [f64::MIN, f64::MIN];
+            if let Some((lo, _)) = bounds_of(pts.iter().copied()) {
+                at = lo;
+            }
+            while !pts.is_empty() {
+                let k = (0..pts.len())
+                    .min_by(|a, b| {
+                        let d = |i: usize| (pts[i][0] - at[0]).powi(2) + (pts[i][1] - at[1]).powi(2);
+                        d(*a).total_cmp(&d(*b))
+                    })
+                    .unwrap();
+                at = pts.swap_remove(k);
+                p.holes.push(at);
+            }
+        }
+        OpKind::Face => {
+            let chains = chosen(op, g, false);
+            // left to itself, facing covers the whole top of the stock
+            let own = bounds_of(chains.iter().flat_map(|c| c.pts.iter().copied()));
+            let Some((lo, hi)) = (if op.chains.is_empty() { g.stock_xy.or(own) } else { own }) else {
+                p.note = Some("No geometry to face".into());
+                return p;
+            };
+            let over = (op.diameter * op.step_over.clamp(0.05, 1.0)).max(0.05);
+            let rows = (((hi[1] - lo[1]) / over).ceil() as usize).max(1);
+            let mut pts = Vec::new();
+            for k in 0..=rows {
+                let y = (lo[1] + k as f64 * over).min(hi[1]);
+                let (a, b) = ([lo[0] - r - 1.0, y], [hi[0] + r + 1.0, y]);
+                if k % 2 == 0 {
+                    pts.extend([a, b]);
+                } else {
+                    pts.extend([b, a]);
+                }
+            }
+            p.paths.push(Path2 { pts, closed: false });
+        }
+        OpKind::Contour => {
+            if op.side == Side::On && op.undercut {
+                return plan_undercut(op, g, depth);
+            }
+            if op.side == Side::On && op.slot_width > op.diameter + 0.01 {
+                return plan_trochoid(op, g, p.depths.clone());
+            }
+            if op.side == Side::On {
+                for c in chosen(op, g, false) {
+                    p.paths.push(Path2 { pts: c.pts.clone(), closed: c.closed });
+                }
+            } else {
+                let chains = chosen(op, g, true);
+                // a chamfer: the point of a 90 degree cutter half a millimetre outside the edge
+                // and that much deeper than the chamfer is wide, so its flank does the cutting
+                let chamfer = op.chamfer > 1e-6;
+                // compensated by the control, the path is the outline itself (with whatever is left on it)
+                let by_control = op.comp == CutComp::Control && !chamfer && op.tabs == 0;
+                let off = if chamfer { 0.5 } else if by_control { op.leave.max(0.0) } else { r + op.leave.max(0.0) };
+                if chamfer {
+                    // (for a cutter of another angle, as much deeper as puts its flank through the same edge)
+                    p.depths = vec![(op.chamfer + 0.5) / (op.chamfer_angle.clamp(20.0, 160.0) / 2.0).to_radians().tan()];
+                }
+                let Some(field) = Field::new(&chains, off, RESOLUTION) else {
+                    p.note = Some("Contour needs a closed outline".into());
+                    return p;
+                };
+                let outside = op.side == Side::Outside;
+                // climb milling with a right-hand spindle: clockwise round the outside, the other way inside
+                for c in field.contours(if outside { off } else { -off }) {
+                    let mut path = oriented(c, !outside);
+                    let mut lead = None;
+                    if op.lead > 1e-6 && path.closed && path.pts.len() > 2 {
+                        // start in the middle of the longest straight, where the path does not turn
+                        let n = path.pts.len();
+                        let long = (0..n).max_by(|a, b| {
+                            let l = |k: usize| (path.pts[(k + 1) % n][0] - path.pts[k][0]).hypot(path.pts[(k + 1) % n][1] - path.pts[k][1]);
+                            l(*a).total_cmp(&l(*b))
+                        }).unwrap_or(0);
+                        let (a, b) = (path.pts[long], path.pts[(long + 1) % n]);
+                        let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+                        let dir = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+                        let start = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+                        let mut pts = vec![start];
+                        pts.extend((1..=n).map(|k| path.pts[(long + k) % n]));
+                        path.pts = pts;
+                        // the path goes clockwise round the outside and the other way inside:
+                        // either way, off the part is to the left
+                        let left = [-dir[1], dir[0]];
+                        // as big as asked for if there is room, else half, else a quarter
+                        for radius in [op.lead, op.lead / 2.0, op.lead / 4.0] {
+                            let centre = [start[0] + left[0] * radius, start[1] + left[1] * radius];
+                            let (from, to) = ([centre[0] - dir[0] * radius, centre[1] - dir[1] * radius], [centre[0] + dir[0] * radius, centre[1] + dir[1] * radius]);
+                            // all the way round both arcs the tool keeps its distance from the part
+                            let clear = (0..=16).all(|k| {
+                                let t = std::f64::consts::PI * (1.0 + k as f64 / 16.0);
+                                let q = [centre[0] + radius * (t.cos() * dir[0] - t.sin() * left[0]), centre[1] + radius * (t.cos() * dir[1] - t.sin() * left[1])];
+                                let d = field.at(q);
+                                if outside { d >= off - field.cell } else { -d >= off - field.cell }
+                            });
+                            if clear {
+                                lead = Some(Lead { from, centre, to });
+                                break;
+                            }
+                        }
+                        if lead.is_none() {
+                            p.warnings.push("No room for the lead arcs on one outline: the tool goes straight down there".into());
+                        }
+                    }
+                    p.paths.push(path);
+                    p.leads.push(lead);
+                }
+                if p.paths.is_empty() {
+                    p.note = Some("The tool does not fit inside this outline".into());
+                }
+                if op.comp != CutComp::Computed && !chamfer && op.tabs > 0 {
+                    p.warnings.push("Tabs are cut with the radius allowed for in the program: the control's compensation is not used with them".into());
+                } else if op.comp != CutComp::Computed && !chamfer {
+                    // ---- the control's cutter compensation: on along a straight move onto the path
+                    // from off the part, off along another away from it -------------------------
+                    let reach = op.lead.max(op.diameter).max(1.0);
+                    let mut leads = Vec::with_capacity(p.paths.len());
+                    for path in p.paths.iter_mut() {
+                        let n = path.pts.len();
+                        if !path.closed || n < 3 {
+                            leads.push(None);
+                            continue;
+                        }
+                        // begin in the middle of the longest straight, where the path does not turn
+                        let long = (0..n).max_by(|a, b| {
+                            let l = |k: usize| (path.pts[(k + 1) % n][0] - path.pts[k][0]).hypot(path.pts[(k + 1) % n][1] - path.pts[k][1]);
+                            l(*a).total_cmp(&l(*b))
+                        }).unwrap_or(0);
+                        let (a, b) = (path.pts[long], path.pts[(long + 1) % n]);
+                        let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+                        let dir = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+                        let start = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+                        // (a path already begun in mid-straight for lead arcs begins there still)
+                        if (path.pts[0][0] - start[0]).hypot(path.pts[0][1] - start[1]) > 1e-9 {
+                            let mut pts = vec![start];
+                            pts.extend((1..=n).map(|k| path.pts[(long + k) % n]));
+                            path.pts = pts;
+                        }
+                        // off the part is to the left, either way round: in from behind, out ahead
+                        let left = [-dir[1], dir[0]];
+                        leads.push(Some(([start[0] + (left[0] - dir[0]) * reach, start[1] + (left[1] - dir[1]) * reach], [start[0] + (left[0] + dir[0]) * reach, start[1] + (left[1] + dir[1]) * reach])));
+                    }
+                    p.comp_leads = leads;
+                    // the straight moves take the place of lead arcs
+                    p.leads.iter_mut().for_each(|l| *l = None);
+                    p.warnings.retain(|w| !w.starts_with("No room for the lead arcs"));
+                }
+                if op.tabs > 0 && !chamfer && !p.paths.is_empty() {
+                    // ---- tabs: the tool lifts over evenly spaced bridges, which hold the part in
+                    // the sheet until it is broken out ------------------------------------------
+                    let top = g.stock_z.map_or(0.0, |z| z.1);
+                    let over = top - p.depths.last().copied().unwrap_or(0.0) + op.tab_height.max(0.1);
+                    let half = (op.tab_width.max(0.5) + op.diameter) / 2.0;
+                    let mut out: Vec<Vec<[f64; 3]>> = Vec::new();
+                    for depth in &p.depths {
+                        let z = top - depth;
+                        for path in &p.paths {
+                            let mut line = path.pts.clone();
+                            if path.closed && !line.is_empty() {
+                                line.push(line[0]);
+                            }
+                            let total: f64 = line.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+                            if z >= over - 1e-9 || !path.closed || total < 4.0 * half * op.tabs as f64 {
+                                // above the tabs, or no room for them: straight round
+                                out.push(line.iter().map(|q| [q[0], q[1], z]).collect());
+                                continue;
+                            }
+                            let middles: Vec<f64> = (0..op.tabs).map(|k| total * (k as f64 + 0.5) / op.tabs as f64).collect();
+                            let on_tab = |s: f64| middles.iter().any(|m| (s - m).abs().min(total - (s - m).abs()) <= half);
+                            let mut cuts: Vec<f64> = middles.iter().flat_map(|m| [(m - half).rem_euclid(total), (m + half).rem_euclid(total)]).collect();
+                            cuts.sort_by(|a, b| a.total_cmp(b));
+                            let mut piece: Vec<[f64; 3]> = Vec::new();
+                            let put = |q: [f64; 2], h: f64, piece: &mut Vec<[f64; 3]>| {
+                                // a change of height is a move straight up or down where it stands
+                                if let Some(last) = piece.last().copied() {
+                                    if (last[2] - h).abs() > 1e-9 {
+                                        piece.push([last[0], last[1], h]);
+                                    }
+                                }
+                                piece.push([q[0], q[1], h]);
+                            };
+                            let mut gone = 0.0;
+                            for w in line.windows(2) {
+                                let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                                if len < 1e-12 {
+                                    continue;
+                                }
+                                let mut stops: Vec<f64> = vec![0.0];
+                                stops.extend(cuts.iter().filter(|c| **c > gone + 1e-9 && **c < gone + len - 1e-9).map(|c| c - gone));
+                                stops.push(len);
+                                for st in stops.windows(2) {
+                                    let h = if on_tab(gone + (st[0] + st[1]) / 2.0) { over } else { z };
+                                    for t in [st[0], st[1]] {
+                                        put([w[0][0] + (w[1][0] - w[0][0]) * t / len, w[0][1] + (w[1][1] - w[0][1]) * t / len], h, &mut piece);
+                                    }
+                                }
+                                gone += len;
+                            }
+                            piece.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-12 && (a[1] - b[1]).abs() < 1e-12 && (a[2] - b[2]).abs() < 1e-12);
+                            out.push(piece);
+                        }
+                    }
+                    if p.leads.iter().any(|l| l.is_some()) || op.ramp {
+                        p.warnings.push("With tabs the tool goes straight down at the start of each pass: lead arcs and ramps are left out".into());
+                    }
+                    p.paths3 = out;
+                    p.paths.clear();
+                    p.leads.clear();
+                }
+            }
+        }
+        OpKind::Pocket => {
+            let chains = chosen(op, g, true);
+            let Some(field) = Field::new(&chains, 0.0, RESOLUTION) else {
+                p.note = Some("Pocket needs a closed outline".into());
+                return p;
+            };
+            if op.rest_tool > op.diameter + 1e-6 {
+                return plan_pocket_rest(op, g, &field, p.depths.clone());
+            }
+            if op.adaptive || op.trochoidal {
+                return plan_adaptive_pocket(op, g, &field, p.depths.clone());
+            }
+            let over = (op.diameter * op.step_over.clamp(0.05, 0.95)).max(0.05);
+            let deepest = field.min();
+            let mut levels = Vec::new();
+            let mut l = -(r + op.leave.max(0.0));
+            while l > deepest {
+                levels.push(l);
+                l -= over;
+            }
+            // from the middle outwards, so the last pass is the wall
+            for l in levels.iter().rev() {
+                for c in field.contours(*l) {
+                    p.paths.push(oriented(c, true));
+                }
+            }
+            if p.paths.is_empty() {
+                p.note = Some("The tool does not fit inside this pocket".into());
+            }
+        }
+    }
+    if p.paths.is_empty() && p.holes.is_empty() && p.paths3.is_empty() && p.note.is_none() {
+        p.note = Some("Nothing selected to cut".into());
+    }
+    p
+}
+
+// ---- the post -----------------------------------------------------------------------
+
+/// A number the way a Fanuc-style control wants it: a decimal point always, no padding.
+pub fn num(v: f64) -> String {
+    let v = if v.abs() < 5e-5 { 0.0 } else { v };
+    let s = format!("{:.4}", v);
+    let s = s.trim_end_matches('0');
+    s.to_string()
+}
+
+fn plain(s: &str) -> String {
+    s.replace('°', " DEG").chars().filter(|c| c.is_ascii() && !matches!(c, '(' | ')' | '\n' | '\r')).collect::<String>().to_ascii_uppercase()
+}
+
+/// What the post produced.
+pub struct Posted {
+    pub text: String,
+    /// One line per operation that needs attention.
+    pub notes: Vec<String>,
+    /// For each operation of the job, in order: how far it cuts (mm) and how
+    /// many lines of program it came to. `None` when it was left out or empty.
+    pub summary: Vec<Option<(f64, usize)>>,
+    /// What optimising the feeds did, when it was asked for and could be done.
+    pub gain: Option<feeds::Gain>,
+}
+
+pub fn post(job: &Job) -> Posted {
+    if job.turn.is_some() {
+        return turn::post(job);
+    }
+    if job.wire.is_some() {
+        return wire::post(job);
+    }
+    if job.torch.is_some() {
+        return torch::post(job);
+    }
+    let mut o = String::new();
+    let mut notes = Vec::new();
+    let ops: Vec<(usize, &Op)> = job.ops.iter().enumerate().filter(|(_, op)| op.enabled).collect();
+    let mut summary: Vec<Option<(f64, usize)>> = vec![None; job.ops.len()];
+    o.push_str("%\n");
+    o.push_str(&format!("O{:04} ({})\n", job.program, plain(&job.name)));
+    o.push_str("( PROGRAMMED WITH BICAM )\n");
+    if job.post.info { o.push_str(&output::info_header(job)); }
+    // the tool list, in the layout CAM systems use, so it is read back like any other program
+    let mut listed: Vec<u32> = Vec::new();
+    for (_, op) in ops.iter().filter(|(_, op)| op.kind != OpKind::ToolSet) {
+        if !listed.contains(&op.tool) {
+            listed.push(op.tool);
+            o.push_str(&format!("( T{} | {} | H{} | TOOL DIA. - {} )\n", op.tool, plain(&op.tool_name), op.tool, num(if job.post.inch { op.diameter / 25.4 } else { op.diameter })));
+        }
+    }
+    o.push_str("G21\nG0 G17 G40 G49 G80 G90\n");
+    // travel between cuts goes over whatever holds the part
+    let tallest = job.clamps.iter().map(|c| c.height).fold(0.0, f64::max);
+    let clear = job.top + job.clearance.max(0.5).max(if job.clamps.is_empty() { 0.0 } else { tallest + 2.0 + job.hold_clear.max(0.0) });
+    let retract = job.top + job.retract.clamp(0.2, job.clearance.max(0.5));
+    // the height the tool goes back up to after each cut, to travel to the next at: the retract height, or,
+    // with collisions avoided and something holding the stock that stands higher than that, right up over it
+    let travel = if job.collide.on && job.collide.avoid && job.clamps.iter().any(|c| c.span(job.top).1[2] + job.hold_clear.max(0.0) > retract) { clear } else { retract };
+    // on a machine with rotary axes: a height at which the part can turn under the tool
+    let safe_turn = clear.max(swing(job) + job.clearance.max(1.0));
+    // the farthest the tool goes each way, over the whole program
+    let mut reach = ([f64::MAX; 3], [f64::MIN; 3]);
+    // the stock as it is cut, toolpath by toolpath: kept only when one of them asks what is left
+    let mut cut_so_far = job.stock_box.filter(|_| ops.iter().any(|(_, op)| op.rest_stock)).map(|(lo, hi)| {
+        let mut st = crate::stock::Stock::new([lo[0], lo[1]], [hi[0], hi[1]], hi[2], lo[2].min(hi[2] - 0.01), 300);
+        if let Some((c, r)) = job.round_stock() {
+            st.make_round(c, r);
+        }
+        st
+    });
+    // the model as heights, to check every toolpath against
+    let model_map = job.geometry.model.as_ref().and_then(|m| mesh::HeightMap::new(m, 300, 1.0));
+    let mut in_spindle: Option<u32> = None;
+    let leave_tool = |o: &mut String| {
+        o.push_str(if job.coolant { "M5\nM9\n" } else { "M5\n" });
+        o.push_str("G91 G28 Z0.\nG90\n");
+    };
+    for (index, op) in &ops {
+        let lines_before = o.lines().count();
+        if op.kind == OpKind::ToolSet {
+            // ---- the table's tool setter: each tool called and measured, the spindle left stopped ----
+            // (number, diameter, a milling cutter, what it is)
+            let mut list: Vec<(u32, f64, bool, String)> = Vec::new();
+            for (_, other) in ops.iter().filter(|(_, x)| !matches!(x.kind, OpKind::Probe | OpKind::ToolSet)) {
+                if (op.tool == 0 || op.tool == other.tool) && !list.iter().any(|l| l.0 == other.tool) {
+                    list.push((other.tool, other.diameter, other.tool_kind.group() == "Milling", other.tool_name.clone()));
+                }
+            }
+            if list.is_empty() {
+                notes.push(format!("{}: {}", op.name, if op.tool == 0 { "the job has no tools to set".to_string() } else { format!("no toolpath uses T{}", op.tool) }));
+                continue;
+            }
+            let checking = op.probe_tol > 0.0;
+            let lines: Vec<&String> = if checking { vec![&job.setter.broken] } else if op.set_dia { vec![&job.setter.length, &job.setter.diameter] } else { vec![&job.setter.length] };
+            if lines.iter().any(|l| l.trim().is_empty()) {
+                notes.push(format!("{}: the line that does this on your tool setter is empty: fill it in under Machine", op.name));
+                continue;
+            }
+            if lines.iter().any(|l| !l.contains("{t}")) {
+                notes.push(format!("{}: a tool setter line has no {{t}} in it, so every tool would be measured as the same one", op.name));
+            }
+            if job.rotary != RotaryAxes::None {
+                notes.push(format!("{}: the table is taken to be square (A0) when the tools go to the setter", op.name));
+            }
+            if job.post.info { o.push_str(&output::info_toolpath(job, op, *index + 1)); }
+            o.push_str(&format!("( {} )\n", plain(&op.name)));
+            if in_spindle.is_some() {
+                leave_tool(&mut o);
+            }
+            for (tool, dia, mill, what) in &list {
+                o.push_str(&format!("( {} T{} {} )\nT{} M6\n", if checking { "CHECK" } else { "SET" }, tool, plain(what), tool));
+                let fill = |l: &str| l.trim().replace("{t}", &tool.to_string()).replace("{d}", num(*dia).trim_end_matches('.')).replace("{h}", num(op.probe_tol).trim_end_matches('.'));
+                if checking {
+                    o.push_str(&format!("{}\n", fill(&job.setter.broken)));
+                } else {
+                    o.push_str(&format!("{}\n", fill(&job.setter.length)));
+                    // a drill or a tap has no diameter worth measuring this way
+                    if op.set_dia && *mill {
+                        o.push_str(&format!("{}\n", fill(&job.setter.diameter)));
+                    }
+                }
+            }
+            // up out of the way, and nothing taken as being in the spindle: the next toolpath calls its own tool and offset
+            o.push_str("G91 G28 Z0.\nG90\n");
+            in_spindle = None;
+            summary[*index] = Some((0.0, o.lines().count() - lines_before));
+            continue;
+        }
+        if op.kind == OpKind::Probe {
+            // ---- a touch probe: no spindle, no coolant, and macro calls or probing moves ----
+            if job.rotary != RotaryAxes::None {
+                notes.push(format!("{}: probing is written for a 3-axis setup only", op.name));
+                continue;
+            }
+            match probe::lines(op, job, clear) {
+                Ok((lines, went, said)) => {
+                    notes.extend(said.into_iter().map(|n| format!("{}: {}", op.name, n)));
+                    o.push_str(&format!("( {} )\n", plain(&op.name)));
+                    let first = went[0];
+                    if in_spindle != Some(op.tool) {
+                        if in_spindle.is_some() {
+                            leave_tool(&mut o);
+                        }
+                        o.push_str(&format!("T{} M6\n", op.tool));
+                        in_spindle = Some(op.tool);
+                        o.push_str(&format!("G0 G90 G{} X{} Y{}\nG43 H{} Z{}\n", job.wcs.clamp(54, 59), num(first[0]), num(first[1]), op.tool, num(clear)));
+                    } else {
+                        o.push_str(&format!("M5\nG0 Z{}\nG0 X{} Y{}\n", num(clear), num(first[0]), num(first[1])));
+                    }
+                    for l in lines {
+                        o.push_str(&l);
+                        o.push('\n');
+                    }
+                    for q in went {
+                        for a in 0..3 {
+                            reach.0[a] = reach.0[a].min(q[a]);
+                            reach.1[a] = reach.1[a].max(q[a]);
+                        }
+                    }
+                    summary[*index] = Some((0.0, o.lines().count() - lines_before));
+                }
+                Err(why) => notes.push(format!("{}: {}", op.name, why)),
+            }
+            continue;
+        }
+        let mut plan = plan_oriented(op, job, cut_so_far.as_ref());
+        // ---- collisions avoided: where the cutter would meet what holds the stock, it lifts over it ----
+        if job.collide.on && job.collide.avoid {
+            for (name, places) in collide::avoid(&mut plan, op, job) {
+                notes.push(format!("{}: lifts over {} in {} place{}, to keep clear of it: the stock there is left uncut", op.name, name, places, if places == 1 { "" } else { "s" }));
+            }
+        }
+        // what this toolpath cuts is gone for the ones after it
+        if let Some(st) = cut_so_far.as_mut() {
+            let tool = crate::stock::ToolShape::new(op.diameter, if op.tool_kind.like() == ToolKind::Ball { ToolKind::Ball } else { ToolKind::Flat });
+            for path in &plan.paths3 {
+                for w in path.windows(2) {
+                    st.cut(w[0], w[1], tool, false);
+                }
+            }
+            for depth in &plan.depths {
+                let z = job.top - depth;
+                for path in &plan.paths {
+                    let k = path.pts.len();
+                    let last = if path.closed { k } else { k.saturating_sub(1) };
+                    for i in 0..last {
+                        let (a, b) = (path.pts[i], path.pts[(i + 1) % k]);
+                        st.cut([a[0], a[1], z], [b[0], b[1], z], tool, false);
+                    }
+                }
+                for h in &plan.holes {
+                    st.cut([h[0], h[1], job.top], [h[0], h[1], z], tool, false);
+                }
+            }
+        }
+        if let Some(n) = &plan.note {
+            notes.push(format!("{}: {}", op.name, n));
+        }
+        for w in &plan.warnings {
+            notes.push(format!("{}: {}", op.name, w));
+        }
+        if plan.paths.is_empty() && plan.holes.is_empty() && plan.paths3.is_empty() && plan.paths5.is_empty() {
+            continue;
+        }
+        // ---- where this toolpath takes the tool, for the machine's travel --------------------
+        for q in plan.paths3.iter().flatten() {
+            for a in 0..3 {
+                reach.0[a] = reach.0[a].min(q[a]);
+                reach.1[a] = reach.1[a].max(q[a]);
+            }
+        }
+        let flat_low = job.top - plan.depths.last().copied().unwrap_or(0.0);
+        for q in plan.paths.iter().flat_map(|p| p.pts.iter()).chain(plan.holes.iter()).chain(plan.leads.iter().flatten().flat_map(|l| [&l.from, &l.to])) {
+            for a in 0..2 {
+                reach.0[a] = reach.0[a].min(q[a]);
+                reach.1[a] = reach.1[a].max(q[a]);
+            }
+            reach.0[2] = reach.0[2].min(flat_low);
+        }
+        reach.1[2] = reach.1[2].max(clear);
+        // ---- deeper than the tool can cut? -----------------------------------------------------
+        let lowest = plan.paths3.iter().flatten().map(|q| q[2]).fold(f64::MAX, f64::min).min(if plan.paths.is_empty() && plan.holes.is_empty() { f64::MAX } else { job.top - plan.depths.last().copied().unwrap_or(0.0) });
+        let under = op.kind == OpKind::Contour && op.side == Side::On && op.undercut;
+        if op.flute_len > 0.0 && op.kind != OpKind::Drill && !under && job.top - lowest > op.flute_len + 1e-6 {
+            notes.push(format!("{}: cuts {:.1} mm below the top of the stock, more than the tool's {:.1} mm of cutting length", op.name, job.top - lowest, op.flute_len));
+        }
+        // ---- does it cut into the model it is meant to leave? --------------------------------
+        if let Some(map) = &model_map {
+            let tool = if op.kind == OpKind::Drill { mesh::Cutter { radius: op.diameter * 0.4, corner: 0.0, taper: 0.0 } } else { op.cutter() };
+            let mut worst: (f64, [f64; 2]) = (0.0, [0.0; 2]);
+            // Beside an upright wall a hair's breadth sideways is a long way up or down, and the
+            // model is only known to a grid: a point counts as cutting in only if it still does
+            // with the tool nudged a little to every side.
+            let nudge = map.cell * 1.2;
+            let mut look = |x: f64, y: f64, z: f64| {
+                let mut over = map.drop_cutter(x, y, &tool) - z;
+                if over > 0.25 {
+                    for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)] {
+                        over = over.min(map.drop_cutter(x + dx * nudge, y + dy * nudge, &tool) - z);
+                        if over <= 0.25 {
+                            break;
+                        }
+                    }
+                }
+                if over > worst.0 {
+                    worst = (over, [x, y]);
+                }
+            };
+            let step = map.cell * 2.0;
+            let mut along = |a: [f64; 3], b: [f64; 3]| {
+                let n = ((((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt() / step).ceil() as usize).max(1);
+                for s in 0..=n {
+                    let t = s as f64 / n as f64;
+                    look(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
+                }
+            };
+            for path in &plan.paths3 {
+                for w in path.windows(2) {
+                    along(w[0], w[1]);
+                }
+            }
+            // flat toolpaths: at their full depth, where they are closest to the model
+            let deep = job.top - plan.depths.last().copied().unwrap_or(0.0);
+            for path in &plan.paths {
+                let k = path.pts.len();
+                let last = if path.closed { k } else { k.saturating_sub(1) };
+                for i in 0..last {
+                    let (a, b) = (path.pts[i], path.pts[(i + 1) % k]);
+                    along([a[0], a[1], deep], [b[0], b[1], deep]);
+                }
+            }
+            for h in &plan.holes {
+                along([h[0], h[1], deep], [h[0], h[1], deep]);
+            }
+            // (the model is known here as heights on a grid: a quarter of a millimetre is within its reading)
+            if worst.0 > 0.25 {
+                notes.push(format!("{}: cuts {:.2} mm into the model near X{} Y{}", op.name, worst.0, num(worst.1[0]).trim_end_matches('.'), num(worst.1[1]).trim_end_matches('.')));
+            }
+        }
+        // ---- does the tool, as wide as it is, pass through anything holding the part? ----
+        // (a toolpath that would is not posted at all: the tool is never sent into a clamp or a vise jaw)
+        let r = op.diameter / 2.0;
+        let mut hits: Vec<String> = Vec::new();
+        for (n, clamp) in job.clamps.iter().enumerate() {
+            // the cutter keeps the distance asked for from it, to the side and above. (A fixture the stock sits
+            // on is the one thing not kept off from above: a cut through the stock comes down to its surface)
+            let keep = job.hold_clear.max(0.0);
+            let (lo, hi) = ([clamp.at[0] - r - keep, clamp.at[1] - r - keep], [clamp.at[0] + clamp.size[0] + r + keep, clamp.at[1] + clamp.size[1] + r + keep]);
+            // a 3D pass may go over a clamp, if it is high enough there; and a flat one passes over a vise jaw
+            // whose top is below the deepest the toolpath cuts
+            let top = clamp.span(job.top).1[2] + if clamp.fixture { 0.0 } else { keep };
+            let reaches = job.top - op.depth.max(0.0) < top;
+            let flat = reaches && plan.paths.iter().any(|p| {
+                let k = p.pts.len();
+                let last = if p.closed { k } else { k.saturating_sub(1) };
+                (0..last).any(|i| crosses_box(p.pts[i], p.pts[(i + 1) % k], lo, hi))
+            });
+            let deep = plan.paths3.iter().any(|p| p.windows(2).any(|w| w[0][2].min(w[1][2]) < top && crosses_box([w[0][0], w[0][1]], [w[1][0], w[1][1]], lo, hi)));
+            let hole = reaches && plan.holes.iter().any(|h| h[0] >= lo[0] && h[0] <= hi[0] && h[1] >= lo[1] && h[1] <= hi[1]);
+            if flat || deep || hole {
+                let name = if clamp.name.trim().is_empty() { format!("clamp {}", n + 1) } else { clamp.name.clone() };
+                if !hits.contains(&name) {
+                    hits.push(name);
+                }
+            }
+        }
+        if !hits.is_empty() {
+            notes.push(format!("{}: left out of the program, because the tool would {} {}. Move the holding device, or change the toolpath so it keeps clear", op.name, if job.hold_clear > 0.0 { format!("come within {} mm of", num(job.hold_clear).trim_end_matches('.')) } else { "run into".to_string() }, hits.join(" and ")));
+            continue;
+        }
+        let first = plan.holes.first().copied().or_else(|| plan.paths.first().and_then(|p| p.pts.first().copied())).or_else(|| plan.paths3.first().and_then(|p| p.first().map(|q| [q[0], q[1]]))).unwrap_or([0.0, 0.0]);
+        let tcp = job.rotary == RotaryAxes::Five;
+        if job.post.info { o.push_str(&output::info_toolpath(job, op, *index + 1)); }
+        o.push_str(&format!("( {} )\n", plain(&op.name)));
+        if in_spindle != Some(op.tool) {
+            if in_spindle.is_some() {
+                leave_tool(&mut o);
+            }
+            o.push_str(&format!("T{} M6\n", op.tool));
+            in_spindle = Some(op.tool);
+            o.push_str(&format!("G0 G90 G{} X{} Y{} S{:.0} M3\n", job.wcs.clamp(54, 59), num(first[0]), num(first[1]), op.rpm.max(1.0)));
+            // with tool centre point control the length offset is called as G43.4
+            o.push_str(&format!("{} H{} Z{}{}\n", if tcp { "G43.4" } else { "G43" }, op.tool, num(if job.rotary == RotaryAxes::None { clear } else { safe_turn }), if job.coolant { " M8" } else { "" }));
+        } else {
+            o.push_str(&format!("S{:.0} M3\n", op.rpm.max(1.0)));
+            if job.rotary != RotaryAxes::None {
+                o.push_str(&format!("G0 Z{}\n", num(safe_turn)));
+            }
+            o.push_str(&format!("G0 X{} Y{}\n", num(first[0]), num(first[1])));
+        }
+        let (feed, plunge) = (op.feed.max(1.0), op.plunge.max(1.0));
+        if job.rotary != RotaryAxes::None {
+            // ---- point the tool (or turn the part) for this toolpath, up where there is room ----
+            let (a, c) = plan.paths5.first().and_then(|p| p.first()).map_or((0.0, 0.0), |q| (q[3], q[4]));
+            o.push_str(&format!("G0 A{}{}\n", num(a), if tcp { format!(" C{}", num(c)) } else { String::new() }));
+        }
+        if !plan.paths5.is_empty() {
+            // ---- a toolpath with the tool's direction in it: every move written out in full ------
+            let place = |q: [f64; 5], z: f64| -> [f64; 3] {
+                let p = [q[0], q[1], z];
+                if tcp && !plan.on_part { onto_part(q[3], q[4], p) } else { p }
+            };
+            let mut length = 0.0;
+            let mut last = [f64::NAN; 5];
+            let mut word = |o: &mut String, code: &str, p: [f64; 3], a: f64, c: f64, f: Option<f64>| {
+                let mut line = code.to_string();
+                for (k, name) in ["X", "Y", "Z"].iter().enumerate() {
+                    if !(p[k] - last[k]).abs().lt(&5e-5) {
+                        line.push_str(&format!(" {}{}", name, num(p[k])));
+                    }
+                }
+                if !(a - last[3]).abs().lt(&5e-5) {
+                    line.push_str(&format!(" A{}", num(a)));
+                }
+                if tcp && !(c - last[4]).abs().lt(&5e-5) {
+                    line.push_str(&format!(" C{}", num(c)));
+                }
+                if let Some(v) = f {
+                    line.push_str(&format!(" F{}", num(v)));
+                }
+                if line.len() > code.len() {
+                    o.push_str(&line);
+                    o.push('\n');
+                }
+                last = [p[0], p[1], p[2], a, c];
+            };
+            for path in &plan.paths5 {
+                let Some(start) = path.first().copied() else { continue };
+                // across at the travel height, down to just off the work, then in at the plunge feed
+                let high = if plan.on_part { plan.clear5 } else { plan.retract5 };
+                word(&mut o, "G0", place(start, high), start[3], start[4], None);
+                if plan.on_part {
+                    word(&mut o, "G0", place(start, start[2] + 2.0), start[3], start[4], None);
+                }
+                word(&mut o, "G1", place(start, start[2]), start[3], start[4], Some(plunge));
+                let mut f = Some(feed);
+                let mut at = start;
+                for q in path.iter().skip(1) {
+                    word(&mut o, "G1", place(*q, q[2]), q[3], q[4], f.take());
+                    length += ((q[0] - at[0]).powi(2) + (q[1] - at[1]).powi(2) + (q[2] - at[2]).powi(2)).sqrt();
+                    at = *q;
+                }
+                word(&mut o, "G0", place(at, high), at[3], at[4], None);
+            }
+            // well clear before anything turns again
+            if tcp {
+                o.push_str(&format!("G0 Z{}\n", num(safe_turn)));
+            } else {
+                o.push_str(&format!("G0 Z{}\n", num(safe_turn.max(plan.clear5))));
+            }
+            summary[*index] = Some((length, o.lines().count() - lines_before));
+            continue;
+        }
+        let (feed, plunge) = (op.feed.max(1.0), op.plunge.max(1.0));
+        if op.kind == OpKind::Drill && !plan.holes.is_empty() && !job.post.cycles {
+            // a control with no drilling cycles: every hole written out, peck by peck
+            let z = job.top - plan.depths[0];
+            for hole in &plan.holes {
+                o.push_str(&format!("G0 X{} Y{}\nG0 Z{}\n", num(hole[0]), num(hole[1]), num(retract)));
+                if op.cycle != HoleCycle::Auto {
+                    // down at the feed; a dwell for a spot or a seat; a reamer comes out at the feed too
+                    o.push_str(&format!("G1 Z{} F{}\n", num(z), num(feed)));
+                    if matches!(op.cycle, HoleCycle::Spot | HoleCycle::Counterbore) && op.dwell > 0.0 {
+                        o.push_str(&format!("G4 P{}\n", (op.dwell.clamp(0.0, 60.0) * 1000.0).round() as i64));
+                    }
+                    o.push_str(&format!("{} Z{}\n", if op.cycle == HoleCycle::Ream { "G1" } else { "G0" }, num(travel)));
+                } else if op.peck > 1e-6 && op.tool_kind.like() != ToolKind::Tap {
+                    let mut at = job.top;
+                    let mut f = Some(feed);
+                    while at > z + 1e-9 {
+                        let next = (at - op.peck).max(z);
+                        // back down to just above where the last peck stopped, then on
+                        if at < job.top - 1e-9 {
+                            o.push_str(&format!("G0 Z{}\n", num(at + 0.5)));
+                        }
+                        o.push_str(&format!("G1 Z{}", num(next)));
+                        if let Some(v) = f.take() {
+                            o.push_str(&format!(" F{}", num(v)));
+                        }
+                        o.push_str(&format!("\nG0 Z{}\n", num(travel)));
+                        at = next;
+                    }
+                } else {
+                    o.push_str(&format!("G1 Z{} F{}\nG0 Z{}\n", num(z), num(feed), num(travel)));
+                }
+            }
+            o.push_str(&format!("G0 Z{}\n", num(clear)));
+            summary[*index] = Some((plan.holes.len() as f64 * plan.depths[0], o.lines().count() - lines_before));
+            continue;
+        }
+        if op.kind == OpKind::Drill && !plan.holes.is_empty() {
+            let z = job.top - plan.depths[0];
+            let cycle = if matches!(op.cycle, HoleCycle::Spot | HoleCycle::Counterbore) {
+                format!("G98 G82 Z{} R{} P{} F{}", num(z), num(retract), (op.dwell.clamp(0.0, 60.0) * 1000.0).round() as i64, num(feed))
+            } else if op.cycle == HoleCycle::Ream {
+                format!("G98 G85 Z{} R{} F{}", num(z), num(retract), num(feed))
+            } else if op.cycle == HoleCycle::Bore {
+                format!("G98 G86 Z{} R{} F{}", num(z), num(retract), num(feed))
+            } else if op.tool_kind.like() == ToolKind::Tap {
+                format!("G98 G84 Z{} R{} F{}", num(z), num(retract), num(feed))
+            } else if op.peck > 1e-6 {
+                format!("G98 G83 Z{} R{} Q{} F{}", num(z), num(retract), num(op.peck), num(feed))
+            } else {
+                format!("G98 G81 Z{} R{} F{}", num(z), num(retract), num(feed))
+            };
+            o.push_str(&cycle);
+            o.push('\n');
+            for h in plan.holes.iter().skip(1) {
+                o.push_str(&format!("X{} Y{}\n", num(h[0]), num(h[1])));
+            }
+            o.push_str("G80\n");
+            summary[*index] = Some((plan.holes.len() as f64 * plan.depths[0], o.lines().count() - lines_before));
+            continue;
+        }
+        // ---- writing moves: lines, and arcs where the path is one ---------------------------
+        let arcs = job.arcs;
+        let moves = |o: &mut String, from: [f64; 2], pts: &[[f64; 2]], f: &mut Option<f64>| {
+            let mut seq = Vec::with_capacity(pts.len() + 1);
+            seq.push(from);
+            seq.extend_from_slice(pts);
+            let found = if arcs { fit_arcs(&seq, 0.02) } else { seq[1..].iter().map(|q| Move::Line(*q)).collect() };
+            let mut at = from;
+            for m in found {
+                let (to, mut line) = match m {
+                    Move::Line(to) => {
+                        if (to[0] - at[0]).abs() < 5e-5 && (to[1] - at[1]).abs() < 5e-5 {
+                            continue;
+                        }
+                        (to, format!("G1 X{} Y{}", num(to[0]), num(to[1])))
+                    }
+                    Move::Arc { to, centre, ccw } => (to, format!("{} X{} Y{} I{} J{}", if ccw { "G3" } else { "G2" }, num(to[0]), num(to[1]), num(centre[0] - at[0]), num(centre[1] - at[1]))),
+                };
+                if let Some(v) = f.take() {
+                    line.push_str(&format!(" F{}", num(v)));
+                }
+                o.push_str(&line);
+                o.push('\n');
+                at = to;
+            }
+        };
+        // once round a closed path from its first point, or along an open one
+        let lap = |o: &mut String, pts: &[[f64; 2]], closed: bool, f: &mut Option<f64>| {
+            let mut rest: Vec<[f64; 2]> = pts[1..].to_vec();
+            if closed {
+                rest.push(pts[0]);
+            }
+            moves(o, pts[0], &rest, f);
+        };
+        // down a closed path at a shallow angle, from its first point: writes the moves and
+        // gives the path back starting from where the ramp ended
+        let slope = op.ramp_angle.clamp(0.5, 30.0).to_radians().tan();
+        let ramp_feed = (feed + plunge) / 2.0;
+        let ramp_round = |o: &mut String, pts: &[[f64; 2]], from: f64, to: f64| -> Vec<[f64; 2]> {
+            let n = pts.len();
+            let mut z = from;
+            let mut f = Some(ramp_feed);
+            let mut k = 0;
+            // (never more than a few hundred turns, whatever the numbers)
+            for _ in 0..n * 400 {
+                let (a, b) = (pts[k % n], pts[(k + 1) % n]);
+                let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+                let drop = len * slope;
+                if len < 1e-9 {
+                    k += 1;
+                    continue;
+                }
+                let part = if z - drop <= to { ((z - to) / drop).clamp(0.0, 1.0) } else { 1.0 };
+                let end = [a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part];
+                z = (z - drop * part).max(to);
+                o.push_str(&format!("G1 X{} Y{} Z{}", num(end[0]), num(end[1]), num(z)));
+                if let Some(v) = f.take() {
+                    o.push_str(&format!(" F{}", num(v)));
+                }
+                o.push('\n');
+                if z <= to + 1e-9 {
+                    // the path again, from here
+                    let mut out = vec![end];
+                    for q in 1..=n {
+                        let v = pts[(k + q) % n];
+                        if (v[0] - end[0]).hypot(v[1] - end[1]) > 1e-6 {
+                            out.push(v);
+                        }
+                    }
+                    return out;
+                }
+                k += 1;
+            }
+            pts.to_vec()
+        };
+        // down an open path: to and fro along its first stretch, a little lower each way,
+        // ending back at its start. Returns false when the stretch is too short to ramp on.
+        let ramp_to_and_fro = |o: &mut String, pts: &[[f64; 2]], from: f64, to: f64| -> bool {
+            // the stretch to ramp on: along the path itself, up to four tool widths of it
+            let mut leg = vec![pts[0]];
+            let mut run = 0.0;
+            for w in pts.windows(2) {
+                let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                if run + len > 4.0 * op.diameter {
+                    let part = (4.0 * op.diameter - run) / len.max(1e-9);
+                    leg.push([w[0][0] + (w[1][0] - w[0][0]) * part, w[0][1] + (w[1][1] - w[0][1]) * part]);
+                    run = 4.0 * op.diameter;
+                    break;
+                }
+                leg.push(w[1]);
+                run += len;
+            }
+            if run < 0.5 || from - to < 1e-9 {
+                return false;
+            }
+            let mut z = from;
+            let mut f = Some(ramp_feed);
+            let mut at = 0usize;
+            let mut forward = true;
+            for _ in 0..100_000 {
+                let next = if forward { at + 1 } else { at - 1 };
+                let (p, q) = (leg[at], leg[next]);
+                let len = (q[0] - p[0]).hypot(q[1] - p[1]);
+                let drop = len * slope;
+                let part = if drop > 1e-12 && z - drop <= to { ((z - to) / drop).clamp(0.0, 1.0) } else { 1.0 };
+                let end = [p[0] + (q[0] - p[0]) * part, p[1] + (q[1] - p[1]) * part];
+                z = (z - drop * part).max(to);
+                if len > 1e-9 {
+                    o.push_str(&format!("G1 X{} Y{} Z{}", num(end[0]), num(end[1]), num(z)));
+                    if let Some(v) = f.take() {
+                        o.push_str(&format!(" F{}", num(v)));
+                    }
+                    o.push('\n');
+                }
+                if z <= to + 1e-9 {
+                    // back along the path to its start, now at depth
+                    let back_from = if part >= 1.0 { next } else if forward { at } else { next };
+                    for k in (0..=back_from).rev() {
+                        if (leg[k][0] - end[0]).hypot(leg[k][1] - end[1]) > 1e-6 || k == 0 {
+                            o.push_str(&format!("G1 X{} Y{}\n", num(leg[k][0]), num(leg[k][1])));
+                        }
+                    }
+                    return true;
+                }
+                at = next;
+                if at == leg.len() - 1 {
+                    forward = false;
+                } else if at == 0 {
+                    forward = true;
+                }
+            }
+            true
+        };
+        let mut length3 = 0.0;
+        let mut hopped: Option<f64> = None;
+        for (n, path) in plan.paths3.iter().enumerate() {
+            let Some(start) = path.first() else { continue };
+            match hopped.take() {
+                // came across low: straight down from there
+                Some(_) => o.push_str(&format!("G0 X{} Y{}\nG1 Z{} F{}\n", num(start[0]), num(start[1]), num(start[2]), num(plunge))),
+                None => o.push_str(&format!("G0 X{} Y{}\nG0 Z{}\nG1 Z{} F{}\n", num(start[0]), num(start[1]), num(retract.max(start[2] + 1.0)), num(start[2]), num(plunge))),
+            }
+            let mut f = Some(feed);
+            let mut at = *start;
+            // the way down first, point to point; then, where the rest of the path is at one
+            // height, its curves can be arcs
+            let end_z = path[path.len() - 1][2];
+            let mut tail = path.len() - 1;
+            while tail > 0 && (path[tail - 1][2] - end_z).abs() < 1e-9 {
+                tail -= 1;
+            }
+            if !(arcs && path.len() - tail > 3) {
+                tail = path.len() - 1;
+            }
+            for q in path.iter().take(tail + 1).skip(1) {
+                // only the words that change
+                let mut line = String::from("G1");
+                for (a, name) in ["X", "Y", "Z"].iter().enumerate() {
+                    if (q[a] - at[a]).abs() > 5e-5 {
+                        line.push_str(&format!(" {}{}", name, num(q[a])));
+                    }
+                }
+                if line.len() == 2 {
+                    continue;
+                }
+                if let Some(v) = f.take() {
+                    line.push_str(&format!(" F{}", num(v)));
+                }
+                o.push_str(&line);
+                o.push('\n');
+                length3 += ((q[0] - at[0]).powi(2) + (q[1] - at[1]).powi(2) + (q[2] - at[2]).powi(2)).sqrt();
+                at = *q;
+            }
+            if tail + 1 < path.len() {
+                let flat: Vec<[f64; 2]> = path.iter().skip(tail + 1).map(|q| [q[0], q[1]]).collect();
+                moves(&mut o, [at[0], at[1]], &flat, &mut f);
+                for q in path.iter().skip(tail + 1) {
+                    length3 += (q[0] - at[0]).hypot(q[1] - at[1]);
+                    at = *q;
+                }
+            }
+            // on to the next: low where that is known to be clear, else up and out
+            let hop = plan.hops.get(n).copied().flatten().filter(|h| n + 1 < plan.paths3.len() && *h < retract - 0.25 && *h >= at[2]);
+            match hop {
+                Some(h) => {
+                    o.push_str(&format!("G0 Z{}\n", num(h)));
+                    hopped = Some(h);
+                }
+                None => o.push_str(&format!("G0 Z{}\n", num(retract.max(at[2] + 1.0)))),
+            }
+        }
+        let z_of = |k: usize| job.top - plan.depths[k];
+        let above = |k: usize| if k == 0 { job.top } else { job.top - plan.depths[k - 1] };
+        if op.kind == OpKind::Pocket {
+            // level by level: every ring at one depth before going deeper
+            for k in 0..plan.depths.len() {
+                for path in &plan.paths {
+                    o.push_str(&format!("G0 X{} Y{}\nG0 Z{}\n", num(path.pts[0][0]), num(path.pts[0][1]), num(retract)));
+                    let mut f = Some(feed);
+                    if op.ramp && path.closed {
+                        // down to where the level above was cut, then round and down
+                        o.push_str(&format!("G1 Z{} F{}\n", num(above(k)), num(plunge)));
+                        let from_here = ramp_round(&mut o, &path.pts, above(k), z_of(k));
+                        lap(&mut o, &from_here, true, &mut f);
+                    } else if op.ramp && path.pts.len() > 1 {
+                        o.push_str(&format!("G1 Z{} F{}\n", num(above(k)), num(plunge)));
+                        if !ramp_to_and_fro(&mut o, &path.pts, above(k), z_of(k)) {
+                            o.push_str(&format!("G1 Z{} F{}\n", num(z_of(k)), num(plunge)));
+                        }
+                        lap(&mut o, &path.pts, path.closed, &mut f);
+                    } else {
+                        o.push_str(&format!("G1 Z{} F{}\n", num(z_of(k)), num(plunge)));
+                        lap(&mut o, &path.pts, path.closed, &mut f);
+                    }
+                    o.push_str(&format!("G0 Z{}\n", num(travel)));
+                }
+            }
+        } else {
+            // path by path: all the way down one outline before moving to the next
+            for (n, path) in plan.paths.iter().enumerate() {
+                let lead = plan.leads.get(n).copied().flatten().filter(|_| path.closed);
+                let comp = plan.comp_leads.get(n).copied().flatten().filter(|_| path.closed);
+                let first = comp.map_or(lead.map_or(path.pts[0], |l| l.from), |c| c.0);
+                o.push_str(&format!("G0 X{} Y{}\nG0 Z{}\n", num(first[0]), num(first[1]), num(retract)));
+                let mut pts = path.pts.clone();
+                for k in 0..plan.depths.len() {
+                    let mut f = Some(feed);
+                    if let Some((from, to)) = comp {
+                        // down clear of the part, onto the path along a straight with the control's
+                        // compensation coming on (tool to the left: climb milling), round, and off
+                        // along another with it going off
+                        if k > 0 {
+                            o.push_str(&format!("G1 X{} Y{} F{}\n", num(from[0]), num(from[1]), num(feed)));
+                        }
+                        o.push_str(&format!("G1 Z{} F{}\n", num(z_of(k)), num(plunge)));
+                        o.push_str(&format!("G41 D{} G1 X{} Y{} F{}\n", op.tool, num(pts[0][0]), num(pts[0][1]), num(feed)));
+                        f = None;
+                        lap(&mut o, &pts, true, &mut f);
+                        o.push_str(&format!("G40 G1 X{} Y{}\n", num(to[0]), num(to[1])));
+                    } else if let Some(l) = lead {
+                        // in on an arc from off the part, round, and off on another
+                        if k > 0 {
+                            o.push_str(&format!("G1 X{} Y{} F{}\n", num(l.from[0]), num(l.from[1]), num(feed)));
+                        }
+                        o.push_str(&format!("G1 Z{} F{}\n", num(z_of(k)), num(plunge)));
+                        o.push_str(&format!("G3 X{} Y{} I{} J{} F{}\n", num(pts[0][0]), num(pts[0][1]), num(l.centre[0] - l.from[0]), num(l.centre[1] - l.from[1]), num(feed)));
+                        f = None;
+                        lap(&mut o, &pts, true, &mut f);
+                        o.push_str(&format!("G3 X{} Y{} I{} J{}\n", num(l.to[0]), num(l.to[1]), num(l.centre[0] - pts[0][0]), num(l.centre[1] - pts[0][1])));
+                    } else if op.ramp && path.closed {
+                        if k == 0 {
+                            o.push_str(&format!("G1 Z{} F{}\n", num(above(0)), num(plunge)));
+                        }
+                        pts = ramp_round(&mut o, &pts, above(k), z_of(k));
+                        lap(&mut o, &pts, true, &mut f);
+                    } else {
+                        if k > 0 && !path.closed {
+                            // back to the start of an open path, above the work
+                            o.push_str(&format!("G0 Z{}\nG0 X{} Y{}\n", num(travel), num(pts[0][0]), num(pts[0][1])));
+                        }
+                        if op.ramp && pts.len() > 1 {
+                            // an open path: to and fro down its first stretch
+                            o.push_str(&format!("G1 Z{} F{}\n", num(above(k)), num(plunge)));
+                            if !ramp_to_and_fro(&mut o, &pts, above(k), z_of(k)) {
+                                o.push_str(&format!("G1 Z{} F{}\n", num(z_of(k)), num(plunge)));
+                            }
+                        } else {
+                            o.push_str(&format!("G1 Z{} F{}\n", num(z_of(k)), num(plunge)));
+                        }
+                        lap(&mut o, &pts, path.closed, &mut f);
+                    }
+                }
+                o.push_str(&format!("G0 Z{}\n", num(travel)));
+            }
+        }
+        o.push_str(&format!("G0 Z{}\n", num(clear)));
+        let length: f64 = plan
+            .paths
+            .iter()
+            .map(|p| {
+                let n = p.pts.len();
+                let last = if p.closed { n } else { n.saturating_sub(1) };
+                (0..last).map(|i| ((p.pts[i][0] - p.pts[(i + 1) % n][0]).powi(2) + (p.pts[i][1] - p.pts[(i + 1) % n][1]).powi(2)).sqrt()).sum::<f64>()
+            })
+            .sum::<f64>()
+            * plan.depths.len() as f64;
+        summary[*index] = Some((length + length3, o.lines().count() - lines_before));
+    }
+    if in_spindle.is_some() {
+        if job.rotary != RotaryAxes::None {
+            // everything square again before going home
+            o.push_str(&format!("G0 Z{}\nG0 A0.{}\n", num(safe_turn), if job.rotary == RotaryAxes::Five { " C0." } else { "" }));
+        }
+        leave_tool(&mut o);
+    }
+    // ---- does the job fit the machine? ------------------------------------------------------
+    if let (Some((lo, hi)), true) = (job.envelope(), reach.0[0] <= reach.1[0]) {
+        let axis = ["X", "Y", "Z"];
+        for a in 0..3 {
+            if reach.0[a] < lo[a] - 1e-6 {
+                notes.push(if a == 2 { format!("Machine: the tool goes {:.1} mm below the table", lo[a] - reach.0[a]) } else { format!("Machine: the job runs {:.1} mm past the low end of the {} travel", lo[a] - reach.0[a], axis[a]) });
+            }
+            if reach.1[a] > hi[a] + 1e-6 && !(a == 2 && job.machine.head_on) {
+                notes.push(if a == 2 { format!("Machine: the clearance height is {:.1} mm above the top of the Z travel", reach.1[a] - hi[a]) } else { format!("Machine: the job runs {:.1} mm past the high end of the {} travel", reach.1[a] - hi[a], axis[a]) });
+            }
+        }
+    }
+    o.push_str("M30\n%\n");
+    // ---- the spindle head, taken through the program ---------------------------------------
+    // (a toolpath with the tool leaning keeps no reach of its own: the program is followed all the same)
+    if job.machine.on && (job.machine.head_on || job.machine.vice) && (reach.0[0] <= reach.1[0] || job.rotary != RotaryAxes::None) {
+        // (on a rotary setup the height the part turns at is the one that counts as going home)
+        notes.extend(machine::check(job, &o, if job.rotary == RotaryAxes::None { reach.1[2] } else { safe_turn.max(reach.1[2]) - 1e-3 }, model_map.as_ref()));
+    }
+    if job.post.control == output::Control::Grbl && ops.iter().any(|(_, op)| op.kind == OpKind::Contour && op.comp != CutComp::Computed && op.side != Side::On && op.chamfer <= 1e-6 && op.tabs == 0) {
+        notes.push("Grbl has no cutter compensation (G41): set the Contour's Tool radius to In the program".into());
+    }
+    if !job.post.cycles && ops.iter().any(|(_, op)| op.kind == OpKind::Drill && op.tool_kind.like() == ToolKind::Tap) {
+        notes.push("Tapping needs a tapping cycle, which this control's post does not use: the tap is fed straight in and out".into());
+    }
+    // ---- feeds set from what each move takes off, if asked for -----------------------------
+    let mut gain = None;
+    if job.feed_opt.on {
+        match feeds::optimise(&o, job) {
+            Ok((text, g)) => {
+                o = text;
+                gain = Some(g);
+            }
+            Err(why) => notes.push(why),
+        }
+    }
+    // ---- moves cut more than once, written once and called -----------------------------------
+    if job.post.subs {
+        if matches!(job.post.control, output::Control::Fanuc | output::Control::Mach) {
+            o = subs::factor(&o, (job.program + 1).min(9000), 4).0;
+        } else {
+            notes.push(format!("Sub-programs are written for Fanuc, Haas and Mach controls only: {} gets the program in full", job.post.control.name()));
+        }
+    }
+    Posted { text: output::finish(&o, job), notes, summary, gain }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_zero_goes_to_a_picked_point_and_stays_on_the_part() {
+        let mut j = Job::default();
+        j.geometry.chains.push(Chain { pts: vec![[10.0, 20.0], [110.0, 20.0], [110.0, 80.0], [10.0, 80.0]], closed: true, ..Default::default() });
+        j.stock.thickness = 10.0;
+        j.place();
+        // the far right corner of the plate, as it stands, becomes X0 Y0, and 4 mm down becomes Z0
+        j.zero_at([110.0, 80.0, -4.0], true, true);
+        j.place();
+        let at = j.to_placed([110.0, 80.0]);
+        assert!(at[0].abs() < 1e-9 && at[1].abs() < 1e-9, "{:?}", at);
+        assert!((j.top - 4.0).abs() < 1e-9, "{}", j.top);
+        assert_eq!((j.placement.origin, j.placement.zero), (OriginXY::Picked, ZeroZ::Picked));
+        // turned a quarter and turned over, the same corner of the part is still the zero
+        j.placement.turn = 90.0;
+        j.placement.up = Up::Bottom;
+        j.place();
+        let at = j.to_placed([110.0, 80.0]);
+        assert!(at[0].abs() < 1e-9 && at[1].abs() < 1e-9, "{:?}", at);
+        // a point picked where the part now stands goes back to where it was drawn
+        let back = j.to_drawn3([0.0, 0.0, 0.0]);
+        assert!((back[0] - 110.0).abs() < 1e-9 && (back[1] - 80.0).abs() < 1e-9, "{:?}", back);
+        // Z alone: X0 Y0 is left where it was
+        let mut k = Job::default();
+        k.geometry.chains.push(Chain { pts: vec![[0.0, 0.0], [50.0, 0.0], [50.0, 30.0], [0.0, 30.0]], closed: true, ..Default::default() });
+        k.place();
+        k.zero_at([25.0, 15.0, -2.0], false, true);
+        k.place();
+        assert_eq!(k.placement.origin, OriginXY::AsDrawn);
+        assert!((k.top - 2.0).abs() < 1e-9 && k.to_placed([0.0, 0.0])[0].abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_axes_turn_about_themselves_and_line_up_with_an_edge() {
+        let mut j = Job::default();
+        j.geometry.chains.push(Chain { pts: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0]], closed: true, ..Default::default() });
+        j.place();
+        // about Z: the axes a quarter turn counter-clockwise is the part a quarter turn clockwise
+        j.rotate_axes(2, 1).unwrap();
+        assert!((j.placement.turn - 270.0).abs() < 1e-9);
+        j.place();
+        let at = j.to_placed([100.0, 0.0]);
+        assert!(at[0].abs() < 1e-9 && (at[1] + 100.0).abs() < 1e-9, "{:?}", at);
+        // a flat drawing can be turned right over about X or Y, and not by a quarter
+        assert!(j.rotate_axes(0, 1).is_err());
+        j.placement.turn = 0.0;
+        j.rotate_axes(1, 2).unwrap();
+        assert_eq!((j.placement.up, j.placement.turn), (Up::Bottom, 0.0));
+        j.rotate_axes(0, 2).unwrap();
+        assert_eq!(j.placement.up, Up::Top);
+        assert!((j.placement.turn - 180.0).abs() < 1e-9, "{}", j.placement.turn);
+        // with a model, four quarter turns about X bring every side up in turn and come back
+        let mut m = Job::default();
+        m.geometry = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            m.rotate_axes(0, 1).unwrap();
+            seen.push(m.placement.up);
+        }
+        assert_eq!(m.placement.up, Up::Top);
+        assert!(m.placement.turn.abs() < 1e-9, "{}", m.placement.turn);
+        assert!(seen.contains(&Up::Front) && seen.contains(&Up::Back) && seen.contains(&Up::Bottom), "{:?}", seen);
+        // by an odd angle about Z, then about X: no side is squarely up, and it says so
+        m.placement.turn = 30.0;
+        assert!(m.rotate_axes(0, 1).is_err());
+        // an edge lying at 30 degrees is brought along X by turning the part back 30, along Y by 60 the other way
+        let mut k = Job::default();
+        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        assert!((k.align_axis([0.0, 0.0, 0.0], [10.0 * c, 10.0 * s, 0.0], false).unwrap() + 30.0).abs() < 1e-9);
+        assert!((k.placement.turn - 330.0).abs() < 1e-9);
+        k.placement.turn = 0.0;
+        assert!((k.align_axis([10.0 * c, 10.0 * s, 0.0], [0.0, 0.0, 0.0], true).unwrap() - 60.0).abs() < 1e-9);
+        assert!(k.align_axis([0.0, 0.0, 0.0], [0.0, 0.0, 5.0], false).is_err());
+    }
+
+    #[test]
+    fn clamps_stay_out_of_the_stock_and_a_vise_bears_on_its_sides() {
+        let mut j = Job::default();
+        j.geometry.chains.push(Chain { pts: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0]], closed: true, ..Default::default() });
+        j.stock.thickness = 20.0;
+        j.place();
+        let (slo, shi) = j.stock_box.unwrap();
+        // a strap on top of the stock is not in it, however far over it lies
+        j.clamps.push(Clamp { at: [40.0, 20.0], ..Default::default() });
+        assert!(!j.clamp_in_stock(&j.clamps[0]) && !j.settle_clamp(0));
+        // reaching down beside the stock is well; reaching down into it is not, and it is pushed out the near way
+        j.clamps[0] = Clamp { at: [shi[0], 20.0], drop: 15.0, ..Default::default() };
+        assert!(!j.clamp_in_stock(&j.clamps[0]));
+        j.clamps[0].at[0] = shi[0] - 4.0;
+        assert!(j.clamp_in_stock(&j.clamps[0]) && j.settle_clamp(0));
+        assert!((j.clamps[0].at[0] - shi[0]).abs() < 1e-9 && !j.clamp_in_stock(&j.clamps[0]));
+        // deep inside, the short way out is up: it becomes a strap on the top
+        j.clamps[0] = Clamp { at: [40.0, 20.0], drop: 3.0, ..Default::default() };
+        assert!(j.settle_clamp(0) && j.clamps[0].drop == 0.0);
+        // a vise: two jaws against the front and back, their tops 10 mm above the underside of the stock
+        // (plain jaws hold by 12 mm, or half the height of thinner stock)
+        j.clamps.clear();
+        let id = j.add_vise(false, Jaw::Plain);
+        assert_eq!(j.clamps.len(), 2);
+        let (flo, fhi) = j.clamps[0].span(j.top);
+        let (mlo, _) = j.clamps[1].span(j.top);
+        assert!((fhi[1] - slo[1]).abs() < 1e-9 && (mlo[1] - shi[1]).abs() < 1e-9, "{:?} {:?}", fhi, mlo);
+        assert!((fhi[2] - (slo[2] + 10.0)).abs() < 1e-9 && flo[2] < slo[2] && flo[0] < slo[0]);
+        assert!((j.vise_grip(id) - 10.0).abs() < 1e-9);
+        assert!(!j.clamp_in_stock(&j.clamps[0]) && !j.clamp_in_stock(&j.clamps[1]));
+        // one jaw made thicker, wider and moved along: the other follows, and both still bear on the stock
+        j.clamps[1].size = [70.0, 40.0];
+        j.clamps[1].at[0] = -3.0;
+        j.clamps[1].at[1] += 9.0;
+        j.sync_vise(1);
+        assert_eq!((j.clamps[0].size, j.clamps[0].at[0]), ([70.0, 40.0], -3.0));
+        assert!((j.clamps[0].span(j.top).1[1] - slo[1]).abs() < 1e-9 && (j.clamps[1].at[1] - shi[1]).abs() < 1e-9);
+        // step jaws: the stock sits on a 3 mm step and is held by 3 mm; grip jaws bite 1.5 mm
+        j.set_jaws(id, Jaw::Step);
+        assert!((j.vise_grip(id) - 3.0).abs() < 1e-9 && j.clamps.iter().all(|c| c.jaw == Jaw::Step && c.ledge == 3.0));
+        let (steps, teeth) = j.jaw_marks();
+        assert!(steps.len() == 2 && teeth.is_empty());
+        // (the fixed jaw's step reaches in under the front of the stock, up to its underside)
+        assert!((steps[0].0[1] - slo[1]).abs() < 1e-9 && (steps[0].1[1] - slo[1] - 3.0).abs() < 1e-9 && (steps[0].1[2] - slo[2]).abs() < 1e-9);
+        j.set_jaws(id, Jaw::Grip);
+        assert!((j.vise_grip(id) - 1.5).abs() < 1e-9 && j.jaw_marks().1.len() == 2);
+        // left and right, as a second vise; and a jaw taken away takes its partner with it
+        let second = j.add_vise(true, Jaw::Plain);
+        assert!(second == id + 1 && j.clamps[2].name.starts_with("Vise 2") && (j.clamps[2].span(j.top).1[0] - slo[0]).abs() < 1e-9);
+        j.remove_clamp(3);
+        assert!(j.clamps.len() == 2 && j.clamps.iter().all(|c| c.vise == id));
+        // a facing pass goes over the jaws without a word
+        j.ops.push(Op { depth: 2.0, ..Op::new(OpKind::Face) });
+        assert!(!post(&j).notes.iter().any(|n| n.contains("runs into")), "{:?}", post(&j).notes);
+    }
+
+    #[test]
+    fn tools_keep_their_distance_and_fixtures_and_kept_devices_go_on() {
+        let mut j = Job::default();
+        j.geometry.chains.push(Chain { pts: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0]], closed: true, ..Default::default() });
+        j.stock.thickness = 20.0;
+        j.place();
+        let (slo, shi) = j.stock_box.unwrap();
+        // a contour round the plate with a 6 mm cutter passes 3 mm outside it; a clamp 5 mm off the edge is 2 mm clear
+        j.ops.push(Op { chains: vec![0], depth: 5.0, ..Op::new(OpKind::Contour) });
+        j.clamps.push(Clamp { at: [shi[0] + 8.0, 20.0], drop: 10.0, ..Default::default() });
+        assert!(post(&j).notes.is_empty(), "{:?}", post(&j).notes);
+        // asked to keep 1 mm away it still passes; asked for 3 mm it does not, and the note says how near it would come
+        j.hold_clear = 1.0;
+        assert!(post(&j).notes.is_empty());
+        j.hold_clear = 3.0;
+        let notes = post(&j).notes;
+        assert!(notes.len() == 1 && notes[0].contains("lifts over Clamp"), "{:?}", notes);
+        j.collide.avoid = false;
+        let notes = post(&j).notes;
+        assert!(notes.len() == 1 && notes[0].contains("would come within 3 mm of Clamp"), "{:?}", notes);
+        j.collide.avoid = true;
+        // a fixture plate under the stock: a cut right through comes down to it and is let pass, however far
+        // the tool is to keep away; a hole drilled deeper than the stock is not
+        j.clamps.clear();
+        j.add_fixture_plate(None, 15.0);
+        let (plo, phi) = j.clamps[0].span(j.top);
+        assert!((phi[2] - slo[2]).abs() < 1e-9 && (plo[2] - (slo[2] - 15.0)).abs() < 1e-9 && plo[0] < slo[0] && phi[0] > shi[0]);
+        assert!(j.clamps[0].fixture && !j.clamp_in_stock(&j.clamps[0]));
+        j.ops[0].depth = 20.0;
+        assert!(post(&j).notes.is_empty(), "{:?}", post(&j).notes);
+        j.ops[0].depth = 22.0;
+        assert!(post(&j).notes.iter().any(|n| n.contains("Fixture plate 1")), "{:?}", post(&j).notes);
+        // from the library: a vise with its own jaw length and step, a clamp, and a plate; and back again
+        j.clamps.clear();
+        j.hold_clear = 0.0;
+        let kept = HoldItem::starters();
+        let step = kept.iter().find(|k| k.name == "150 mm vise, step jaws").unwrap();
+        j.add_held(step);
+        assert!(j.clamps.len() == 2 && j.clamps.iter().all(|c| c.size == [150.0, 25.0] && c.jaw == Jaw::Step));
+        assert!((j.vise_grip(j.clamps[0].vise) - 3.0).abs() < 1e-9 && (j.clamps[0].at[0] - (50.0 - 75.0)).abs() < 1e-9);
+        assert!((j.clamps[0].span(j.top).1[1] - slo[1]).abs() < 1e-9);
+        let back = j.held_item(0, "Mine").unwrap();
+        assert_eq!((back.kind, back.size, back.jaw, back.ledge), (1, [150.0, 25.0], Jaw::Step, 3.0));
+        assert!((back.grip - 3.0).abs() < 1e-9);
+        j.add_held(kept.iter().find(|k| k.kind == 0 && k.drop > 0.0).unwrap());
+        assert!(!j.clamp_in_stock(j.clamps.last().unwrap()));
+        assert!(kept.iter().find(|k| k.kind == 0 && k.drop > 0.0).unwrap().more().starts_with("beside the stock"));
+        j.add_held(kept.iter().find(|k| k.name == "Fixture plate 200 x 150 x 20").unwrap());
+        let plate = j.held_item(j.clamps.len() - 1, "Plate").unwrap();
+        assert_eq!((plate.kind, plate.size, plate.group.as_str()), (2, [200.0, 150.0], HoldItem::OWN));
+        assert!((plate.height - 20.0).abs() < 1e-9);
+        // the standard set: every name once, every item under a heading, the common sizes there
+        let mut names: Vec<&str> = kept.iter().map(|k| k.name.as_str()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), kept.len());
+        assert!(kept.len() >= 30 && kept.iter().all(|k| !k.group.is_empty()), "{}", kept.len());
+        for name in ["75 mm vise, plain jaws", "200 mm vise, plain jaws", "125 mm vise, grip jaws", "Self-centring vise 125 mm", "Strap clamp M12, 30 x 100", "Step clamp M16, 45 x 150", "Edge clamp M10, low profile", "Toggle clamp, medium", "Fixture plate 400 x 300 x 25"] {
+            assert!(kept.iter().any(|k| k.name == name), "{}", name);
+        }
+        // an older library: its old starters give way, what the user kept stays and gets a heading, the rest is added once
+        let mut old = vec![
+            HoldItem { name: "Strap clamp 20 x 60".into(), ..Default::default() },
+            HoldItem { name: "150 mm vise, step jaws".into(), kind: 1, size: [150.0, 25.0], jaw: Jaw::Step, grip: 4.0, ledge: 3.0, ..Default::default() },
+            HoldItem { name: "My big clamp".into(), size: [50.0, 200.0], ..Default::default() },
+        ];
+        let added = HoldItem::restore(&mut old);
+        assert_eq!(old.len(), kept.len() + 1);
+        assert_eq!(added, kept.len() - 1);
+        assert!(!old.iter().any(|h| h.name == "Strap clamp 20 x 60"));
+        let mine = old.iter().find(|h| h.name == "My big clamp").unwrap();
+        assert_eq!(mine.group, HoldItem::OWN);
+        // (the one of the standard names the user had changed keeps their figures)
+        let step = old.iter().find(|h| h.name == "150 mm vise, step jaws").unwrap();
+        assert!((step.grip - 4.0).abs() < 1e-9 && step.group == "Machine vises, step jaws");
+        assert_eq!(HoldItem::restore(&mut old), 0);
+    }
+
+    #[test]
+    fn setups_are_added_on_a_chosen_or_a_free_offset() {
+        let mut j = Job::default();
+        j.store_setup();
+        assert_eq!(j.free_offset(), Some(55));
+        // another setup in the same offset, then one on the next free
+        j.add_setup_on(54);
+        assert_eq!((j.setups.len(), j.active, j.wcs, j.setups[1].wcs), (2, 1, 54, 54));
+        assert_eq!(j.free_offset(), Some(55));
+        let free = j.free_offset().unwrap();
+        j.add_setup_on(free);
+        assert_eq!((j.setups.len(), j.wcs), (3, 55));
+        // an offset changed in hand counts as used, before it is stored
+        j.wcs = 57;
+        assert_eq!(j.free_offset(), Some(55));
+        for w in [55, 56, 58, 59] {
+            j.add_setup_on(w);
+        }
+        assert_eq!(j.free_offset(), None);
+    }
+
+    use super::*;
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Chain {
+        Chain { pts: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]], closed: true }
+    }
+
+    fn job(ops: Vec<Op>) -> Job {
+        let mut g = Geometry::default();
+        g.chains.push(rect(0.0, 0.0, 60.0, 40.0));
+        let mut circle = Vec::new();
+        for k in 0..64 {
+            let a = k as f64 / 64.0 * std::f64::consts::TAU;
+            circle.push([30.0 + 4.0 * a.cos(), 20.0 + 4.0 * a.sin()]);
+        }
+        g.holes.push(Hole { at: [30.0, 20.0], diameter: 8.0, chain: Some(1) });
+        g.chains.push(Chain { pts: circle, closed: true });
+        Job { geometry: g, ops, ..Default::default() }
+    }
+
+    #[test]
+    fn numbers_keep_their_decimal_point() {
+        assert_eq!(num(10.0), "10.");
+        assert_eq!(num(-2.5), "-2.5");
+        assert_eq!(num(0.00001), "0.");
+        assert_eq!(num(1.23456), "1.2346");
+    }
+
+    #[test]
+    fn an_outside_contour_stands_off_by_the_tool_radius() {
+        let mut op = Op::new(OpKind::Contour);
+        op.chains = vec![0];
+        let j = job(vec![op.clone()]);
+        let p = plan(&op, &j.geometry);
+        assert_eq!(p.paths.len(), 1, "{:?}", p.note);
+        let path = &p.paths[0];
+        assert!(path.closed);
+        // every point is a tool radius from the rectangle, corners rolled round
+        for q in &path.pts {
+            let d = j.geometry.chains[0].distance(*q);
+            assert!((d - 3.0).abs() < 0.03, "{d}");
+        }
+        // clockwise: climb milling round the outside
+        assert!(Chain { pts: path.pts.clone(), closed: true }.area() < 0.0);
+        assert_eq!(p.depths, vec![2.5, 5.0]);
+    }
+
+    #[test]
+    fn a_pocket_clears_inside_and_leaves_the_island() {
+        let mut op = Op::new(OpKind::Pocket);
+        op.chains = vec![0, 1];
+        let j = job(vec![op.clone()]);
+        let p = plan(&op, &j.geometry);
+        assert!(p.paths.len() >= 4, "{}", p.paths.len());
+        for path in &p.paths {
+            for q in &path.pts {
+                // inside the rectangle, outside the circle, never closer than the tool radius
+                assert!(q[0] > 2.9 && q[0] < 57.1 && q[1] > 2.9 && q[1] < 37.1, "{q:?}");
+                assert!(((q[0] - 30.0).powi(2) + (q[1] - 20.0).powi(2)).sqrt() > 6.9, "{q:?}");
+            }
+        }
+        // a tool too big for the gap leaves nothing to do, and says so
+        op.diameter = 50.0;
+        assert!(plan(&op, &j.geometry).note.is_some());
+    }
+
+    #[test]
+    fn the_posted_program_checks_clean_and_drills_the_hole() {
+        let mut contour = Op::new(OpKind::Contour);
+        contour.chains = vec![0];
+        let mut drill = Op::new(OpKind::Drill);
+        drill.tool = 2;
+        let j = job(vec![Op::new(OpKind::Face), contour, drill]);
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        let text = posted.text;
+        assert!(text.contains("( T1 | 6 MM END MILL | H1 | TOOL DIA. - 6. )"));
+        assert!(text.contains("T2 M6"));
+        assert!(text.contains("G98 G83 Z-10. R2. Q2.5 F150."));
+        assert!(text.ends_with("M30\n%\n"));
+        // the editor's own checker has nothing to say about it
+        let a = crate::gcode::analyze(&text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics.iter().map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        assert_eq!(a.stats.tools, vec![1, 2]);
+    }
+
+    #[test]
+    fn a_job_survives_saving() {
+        let j = job(vec![Op::new(OpKind::Pocket)]);
+        let back: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        // (coordinates may differ in their last digit after a trip through text)
+        assert_eq!(back.ops, j.ops);
+        assert_eq!(back.geometry.holes, j.geometry.holes);
+        assert_eq!(back.geometry.chains.len(), 2);
+        assert_eq!(post(&back).text.lines().count(), post(&j).text.lines().count());
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+
+    /// The example jobs that go out with the program open, post, and show what each is there to show.
+    #[test]
+    fn the_example_jobs_show_what_they_are_for() {
+        let load = |text: &str| -> Job {
+            let mut j: Job = serde_json::from_str(text).expect("a job file");
+            j.place();
+            j
+        };
+        // toolpaths that reach the clamps, with avoidance off: collisions are found
+        let j = load(include_str!("../../samples/collision_example.bicam"));
+        let posted = post(&j);
+        let scan = collide::scan(&j, &posted);
+        assert!(!scan.hits.is_empty() || posted.notes.iter().any(|n| n.contains("left out")), "{:?} {:?}", scan.hits.len(), posted.notes);
+        // the same job with avoidance on: none are left
+        let j = load(include_str!("../../samples/avoid_example.bicam"));
+        assert!(collide::scan(&j, &post(&j)).hits.is_empty());
+        // three tools, the next called up after each change
+        let j = load(include_str!("../../samples/next_tool_example.bicam"));
+        let text = post(&j).text;
+        let calls: Vec<&str> = text.lines().filter(|l| l.starts_with('T')).map(|l| l.split(" (").next().unwrap()).collect();
+        assert_eq!(calls, vec!["T1 M6", "T2", "T2 M6", "T3", "T3 M6", "T1"], "{text}");
+        // toolpaths out of order: said so
+        let j = load(include_str!("../../samples/order_example.bicam"));
+        assert!(order::check(&j).iter().any(|n| n.contains("face the top first")), "{:?}", order::check(&j));
+    }
+
+    /// The sample drawing: an outline, a pocket drawn as loose lines and arcs, four holes.
+    #[test]
+    fn the_sample_plate_is_programmed_from_its_drawing() {
+        let g = dxf::parse(include_str!("../../samples/plate.dxf")).unwrap();
+        assert_eq!(g.holes.len(), 4);
+        assert_eq!(g.chains.iter().filter(|c| c.closed).count(), 6, "{:?}", g.chains.iter().map(|c| (c.closed, c.pts.len())).collect::<Vec<_>>());
+        let job = Job { geometry: g, ops: vec![Op::new(OpKind::Face), Op::new(OpKind::Pocket), Op::new(OpKind::Contour), Op { tool: 2, ..Op::new(OpKind::Drill) }], ..Default::default() };
+        // left to themselves: the contour takes the plate, the pocket the inner outline
+        assert_eq!(auto_chains(&job.ops[2], &job.geometry).len(), 1);
+        assert_eq!(auto_chains(&job.ops[1], &job.geometry).len(), 1);
+        let posted = post(&job);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        let a = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics.iter().map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        // the tool never cuts outside the plate by more than its radius and a little
+        let b = a.stats.cut_bounds.unwrap();
+        assert!(b.0[0] > -5.0 && b.1[0] < 105.0 && b.0[2] >= -10.01, "{b:?}");
+    }
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+
+    /// A 3D pass over the test block: on the flat top it runs at the top, it
+    /// climbs the pyramid, drops to the floor beside the part, and never cuts in.
+    #[test]
+    fn a_surface_pass_follows_the_model() {
+        let g = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        let mut op = Op::new(OpKind::Surface);
+        op.step_over = 0.25;
+        let p = plan(&op, &g);
+        assert!(p.note.is_none(), "{:?}", p.note);
+        let path = &p.paths3[0];
+        let hm = mesh::HeightMap::new(g.model.as_ref().unwrap(), 360, 4.0).unwrap();
+        let (mut top, mut low) = (f64::MIN, f64::MAX);
+        for q in path {
+            top = top.max(q[2]);
+            low = low.min(q[2]);
+            // the tool is never below where it would touch
+            assert!(q[2] >= hm.drop(q[0], q[1], 3.0, true) - 0.02, "{q:?}");
+        }
+        assert!(top > 15.5 && top <= 16.0 + 1e-6, "{top}");
+        assert!(low.abs() < 1e-6, "{low}");
+        // a depth limit keeps it up
+        op.depth = 4.0;
+        let limited = plan(&op, &g);
+        assert!(limited.paths3[0].iter().all(|q| q[2] >= 12.0 - 1e-9));
+
+        // posted with the model's top as the stock top, the program checks clean
+        let job = Job { geometry: g, ops: vec![Op { depth: 0.0, ..op }], top: 16.0, ..Default::default() };
+        let posted = post(&job);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        assert!(posted.summary[0].is_some());
+        let a = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics.iter().map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        assert!(a.stats.cut_bounds.unwrap().0[2] > -1e-6);
+        // without a model there is nothing to follow
+        assert!(plan(&Op::new(OpKind::Surface), &Geometry::default()).note.is_some());
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    #[test]
+    fn a_drawing_in_inches_is_scaled_whole() {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]], closed: true });
+        g.holes.push(Hole { at: [1.0, 0.5], diameter: 0.25, chain: None });
+        g.model = Some(mesh::Mesh { tris: vec![[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.5]]], face: Vec::new() });
+        g.scale(25.4);
+        assert_eq!(g.bounds().unwrap().1, [50.8, 25.4]);
+        assert!((g.holes[0].diameter - 6.35).abs() < 1e-12);
+        let hi = g.model.as_ref().unwrap().bounds().unwrap().1;
+        assert!((hi[0] - 50.8).abs() < 1e-4 && (hi[2] - 12.7).abs() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    fn plate() -> Job {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[10.0, 20.0], [70.0, 20.0], [70.0, 60.0], [10.0, 60.0]], closed: true });
+        g.holes.push(Hole { at: [20.0, 30.0], diameter: 6.0, chain: None });
+        Job { geometry: g, ..Default::default() }
+    }
+
+    #[test]
+    fn a_job_left_alone_sits_as_it_was_drawn() {
+        let mut j = plate();
+        let before = j.geometry.clone();
+        j.place();
+        assert_eq!(j.geometry.chains, before.chains);
+        assert_eq!(j.top, 0.0);
+        assert_eq!(j.stock_box, Some(([10.0, 20.0, -10.0], [70.0, 60.0, 0.0])));
+    }
+
+    #[test]
+    fn stock_allowances_and_origin_move_the_part() {
+        let mut j = plate();
+        j.stock = StockDef { side: 5.0, top: 2.0, bottom: 1.0, thickness: 12.0, ..Default::default() };
+        j.placement = Placement { origin: OriginXY::StockCorner, zero: ZeroZ::StockTop, ..Default::default() };
+        j.place();
+        // stock 70 x 50 x 15 with its front left top corner at the origin
+        let (lo, hi) = j.stock_box.unwrap();
+        for k in 0..3 {
+            assert!((lo[k] - [0.0, 0.0, -15.0][k]).abs() < 1e-9 && (hi[k] - [70.0, 50.0, 0.0][k]).abs() < 1e-9, "{lo:?} {hi:?}");
+        }
+        assert_eq!(j.top, 0.0);
+        // the part sits 5 mm in from the stock's edges, the hole with it
+        assert_eq!(j.geometry.chains[0].pts[0], [5.0, 5.0]);
+        assert_eq!(j.geometry.holes[0].at, [15.0, 15.0]);
+        // facing left to itself covers the stock, not just the part
+        let face = plan(&Op::new(OpKind::Face), &j.geometry);
+        let xs: Vec<f64> = face.paths[0].pts.iter().map(|p| p[0]).collect();
+        assert!(xs.iter().cloned().fold(f64::MAX, f64::min) < 0.0 && xs.iter().cloned().fold(f64::MIN, f64::max) > 70.0);
+        // Z zero on the part instead: the stock top is the top allowance above it
+        j.placement.zero = ZeroZ::PartTop;
+        j.place();
+        assert!((j.top - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn turning_and_flipping_a_drawing() {
+        let mut j = plate();
+        j.placement = Placement { up: Up::Bottom, origin: OriginXY::PartCorner, ..Default::default() };
+        j.place();
+        // turned over left to right: the hole that was 10 mm from the left is now 10 mm from the right
+        assert!((j.geometry.holes[0].at[0] - 50.0).abs() < 1e-9 && (j.geometry.holes[0].at[1] - 10.0).abs() < 1e-9, "{:?}", j.geometry.holes[0].at);
+        j.placement = Placement { turn: 90.0, origin: OriginXY::PartCorner, ..Default::default() };
+        j.place();
+        let (lo, hi) = j.geometry.bounds().unwrap();
+        assert!((hi[0] - lo[0] - 40.0).abs() < 1e-9 && (hi[1] - lo[1] - 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_model_can_be_stood_on_another_side() {
+        // a 30 x 20 x 10 box
+        let v = |x: f32, y: f32, z: f32| [x * 30.0, y * 20.0, z * 10.0];
+        let c = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(1.0, 1.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0), v(1.0, 0.0, 1.0), v(1.0, 1.0, 1.0), v(0.0, 1.0, 1.0)];
+        let mut m = mesh::Mesh::default();
+        for q in [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+            m.tris.push([c[q[0]], c[q[1]], c[q[2]]]);
+            m.tris.push([c[q[0]], c[q[2]], c[q[3]]]);
+        }
+        let mut j = Job { geometry: mesh::geometry(m), ..Default::default() };
+        let mut op = Op::new(OpKind::Contour);
+        op.chains = vec![0];
+        j.ops.push(op);
+        j.placement = Placement { origin: OriginXY::PartCorner, zero: ZeroZ::PartBottom, ..Default::default() };
+        j.place();
+        assert!((j.top - 10.0).abs() < 1e-4);
+        assert_eq!(j.ops[0].chains, vec![0]);
+        // the right-hand side up: now 10 wide, 20 deep and 30 tall
+        j.placement.up = Up::Right;
+        j.place();
+        let (lo, hi) = j.geometry.model.as_ref().unwrap().bounds().unwrap();
+        for k in 0..3 {
+            assert!(lo[k].abs() < 1e-4 && (hi[k] - [10.0, 20.0, 30.0][k]).abs() < 1e-4, "{lo:?} {hi:?}");
+        }
+        assert!((j.top - 30.0).abs() < 1e-4);
+        let (a, b) = j.geometry.bounds().unwrap();
+        assert!((b[0] - a[0] - 10.0).abs() < 0.2 && (b[1] - a[1] - 20.0).abs() < 0.2);
+        // picks made on the other side's outlines are let go
+        assert!(j.ops[0].chains.is_empty());
+    }
+
+    #[test]
+    fn clamps_are_cleared_and_collisions_reported() {
+        let mut j = plate();
+        j.ops.push(Op { chains: vec![0], ..Op::new(OpKind::Contour) });
+        j.place();
+        assert!(post(&j).notes.is_empty());
+        // a clamp out of the way: travel just goes higher
+        j.clamps.push(Clamp { name: "Back clamp".into(), at: [100.0, 100.0], size: [20.0, 10.0], height: 30.0, ..Default::default() });
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        assert!(posted.text.contains("G43 H1 Z32."), "{}", posted.text.lines().take(12).collect::<Vec<_>>().join("\n"));
+        // one sitting on the edge the contour runs round: with collisions avoided the cutter lifts over it,
+        // travelling at the clearance height, and the rest of the outline is cut
+        j.clamps[0].at = [60.0, 30.0];
+        let lifted = post(&j);
+        assert_eq!(lifted.notes.len(), 1, "{:?}", lifted.notes);
+        assert!(lifted.notes[0].starts_with("Contour: lifts over Back clamp in 1 place, to keep clear of it"), "{}", lifted.notes[0]);
+        assert!(lifted.text.contains("( CONTOUR )") && lifted.summary[0].is_some_and(|s| s.0 > 50.0), "{:?}", lifted.summary);
+        // (no cutting move passes within the cutter's radius of the clamp, and no move at all passes through it below its top)
+        let lines = crate::gcode::parse::parse_program(&lifted.text);
+        let run = crate::gcode::interp::run(&lines, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        let (lo, hi, top) = ([60.0 - 3.0, 30.0 - 3.0], [80.0 + 3.0, 40.0 + 3.0], j.top + 30.0);
+        for s in run.segments.iter().skip(1) {
+            let low = s.from[2].min(s.to[2]);
+            assert!(low >= top - 1e-6 || !crosses_box([s.from[0], s.from[1]], [s.to[0], s.to[1]], [lo[0] + 0.01, lo[1] + 0.01], [hi[0] - 0.01, hi[1] - 0.01]), "line {}: {:?} -> {:?}", s.line + 1, s.from, s.to);
+        }
+        // not avoided, the toolpath is left out whole
+        j.collide.avoid = false;
+        let posted = post(&j);
+        assert_eq!(posted.notes.len(), 1, "{:?}", posted.notes);
+        assert!(posted.notes[0].starts_with("Contour: left out of the program, because the tool would run into Back clamp"), "{}", posted.notes[0]);
+        // and the toolpath is not in the program: the tool is never sent into what holds the part
+        assert!(!posted.text.contains("( CONTOUR )") && !posted.text.contains("G1 "), "{}", posted.text);
+        assert!(posted.summary[0].is_none());
+        // with the clamp moved away again, it is posted as before
+        j.clamps[0].at = [100.0, 100.0];
+        assert!(post(&j).text.contains("( CONTOUR )"));
+    }
+
+    #[test]
+    fn each_setup_keeps_its_own_work() {
+        let mut j = plate();
+        j.place();
+        j.ops.push(Op::new(OpKind::Pocket));
+        j.clamps.push(Clamp::default());
+        j.add_setup();
+        assert_eq!((j.setups.len(), j.active, j.setup_name.as_str()), (2, 1, "Setup 2"));
+        assert_eq!((j.wcs, j.program, j.placement.up), (55, 1001, Up::Bottom));
+        assert!(j.ops.is_empty() && j.clamps.is_empty());
+        j.ops.push(Op::new(OpKind::Drill));
+        // back to the first: its toolpath and clamp are there, the part the right way up again
+        j.activate(0);
+        assert_eq!((j.ops.len(), j.ops[0].kind, j.clamps.len(), j.wcs, j.placement.up), (1, OpKind::Pocket, 1, 54, Up::Top));
+        assert_eq!(j.geometry.holes[0].at, [20.0, 30.0]);
+        j.activate(1);
+        assert_eq!((j.ops[0].kind, j.wcs), (OpKind::Drill, 55));
+        // saved and read back, both setups are still there
+        let back: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!((back.setups.len(), back.active, back.ops.len()), (2, 1, 1));
+        // removing the second leaves the first in hand
+        j.remove_setup(1);
+        assert_eq!((j.setups.len(), j.active, j.ops[0].kind), (1, 0, OpKind::Pocket));
+    }
+}
+
+#[cfg(test)]
+mod rough_tests {
+    use super::*;
+
+    #[test]
+    fn distances_are_exact() {
+        // one marked cell in a 7 x 5 grid
+        let mut m = vec![false; 35];
+        m[2 * 7 + 3] = true;
+        let d = distances(&m, 7, 5);
+        assert_eq!(d[2 * 7 + 3], 0.0);
+        assert!((d[2 * 7 + 6] - 3.0).abs() < 1e-5);
+        assert!((d[0] - (9.0f32 + 4.0).sqrt()).abs() < 1e-5);
+        assert!((d[4 * 7 + 4] - (1.0f32 + 4.0).sqrt()).abs() < 1e-5);
+        // nothing marked: nothing is near
+        assert!(distances(&[false; 12], 4, 3).iter().all(|v| *v > 1000.0));
+    }
+
+    fn block_job() -> Job {
+        let g = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.stock = StockDef { side: 4.0, top: 1.0, ..Default::default() };
+        j.place();
+        j
+    }
+
+    fn length(p: &Plan) -> f64 {
+        p.paths3.iter().map(|q| q.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2) + (w[1][2] - w[0][2]).powi(2)).sqrt()).sum::<f64>()).sum()
+    }
+
+    #[test]
+    fn five_axis_roughing_leans_the_tool_away_from_walls() {
+        use crate::gcode::interp::rot_apply;
+        let mut j = block_job();
+        // upright, as on any machine
+        let op = Op { lean: 20.0, ..Op::new(OpKind::Rough) };
+        let upright = plan_oriented(&op, &j, None);
+        assert!(upright.note.is_none() && upright.paths5.is_empty() && !upright.paths3.is_empty(), "{:?}", upright.note);
+        // on a 5-axis machine the same passes, each place with the tool's direction
+        j.rotary = RotaryAxes::Five;
+        let p = plan_oriented(&op, &j, None);
+        assert!(p.note.is_none() && p.paths3.is_empty() && p.on_part, "{:?}", p.note);
+        assert_eq!(p.paths5.len(), upright.paths3.len());
+        let r = op.diameter / 2.0;
+        let (mut leaning, mut most) = (0usize, 0.0f64);
+        for (a, b) in upright.paths3.iter().zip(&p.paths5) {
+            assert_eq!(a.len(), b.len());
+            for (q, t) in a.iter().zip(b) {
+                // never more than asked for
+                assert!(t[3] >= 0.0 && t[3] <= 20.0 + 1e-9, "{t:?}");
+                most = most.max(t[3]);
+                if t[3] > 1.0 {
+                    leaning += 1;
+                }
+                // an end mill turns about the middle of its end, which stays over the same place, lifted so that its
+                // lower edge comes no deeper than the upright pass: never lower, and by no more than that
+                assert!((t[0] - q[0]).abs() < 1e-9 && (t[1] - q[1]).abs() < 1e-9);
+                let lift = t[2] - q[2];
+                assert!(lift >= -1e-9 && (lift - r * t[3].to_radians().sin()).abs() < 1e-9, "{lift}");
+                let axis = rot_apply([t[3], 0.0, t[4]], [0.0, 0.0, 1.0]);
+                assert!(axis[2] > 0.0);
+                // its lowest edge: the middle of the end, down the slope of the tilted end by a radius
+                let flat = axis[0].hypot(axis[1]);
+                let lowest = t[2] - r * flat;
+                assert!(lowest >= q[2] - 1e-9, "{lowest} {}", q[2]);
+            }
+        }
+        // beside the pyramid the tool does lean, as far as asked; out in the open it stands upright
+        assert!(leaning > 20 && most > 15.0, "{leaning} {most}");
+        assert!(p.paths5.iter().flatten().any(|t| t[3] < 0.5));
+        // and it leans away from the model: the top of the tool is further from the model's middle than its tip is
+        let (lo, hi) = j.geometry.model.as_ref().unwrap().bounds().unwrap();
+        let mid = [(lo[0] + hi[0]) as f64 / 2.0, (lo[1] + hi[1]) as f64 / 2.0];
+        let (mut away, mut toward) = (0, 0);
+        for t in p.paths5.iter().flatten().filter(|t| t[3] > 10.0) {
+            let axis = rot_apply([t[3], 0.0, t[4]], [0.0, 0.0, 1.0]);
+            let out = [t[0] - mid[0], t[1] - mid[1]];
+            if axis[0] * out[0] + axis[1] * out[1] > 0.0 { away += 1 } else { toward += 1 }
+        }
+        assert!(away > 3 * toward.max(1), "{away} {toward}");
+        // a ball tool turns about the middle of its ball instead: that point does not move
+        let ball = Op { lean: 20.0, tool_kind: ToolKind::Ball, ..Op::new(OpKind::Rough) };
+        let j3 = Job { rotary: RotaryAxes::None, ..j.clone() };
+        let (flat, tilted) = (plan_oriented(&ball, &j3, None), plan_oriented(&ball, &j, None));
+        for (q, t) in flat.paths3.iter().flatten().zip(tilted.paths5.iter().flatten()) {
+            let axis = rot_apply([t[3], 0.0, t[4]], [0.0, 0.0, 1.0]);
+            let centre = [t[0] + r * axis[0], t[1] + r * axis[1], t[2] + r * axis[2]];
+            assert!((centre[0] - q[0]).abs() < 1e-9 && (centre[1] - q[1]).abs() < 1e-9 && (centre[2] - q[2] - r).abs() < 1e-9);
+        }
+        // with no lean asked for it is the upright toolpath as before, 5-axis machine or not
+        let plain = plan_oriented(&Op::new(OpKind::Rough), &j, None);
+        assert!(plain.paths5.is_empty() && plain.paths3 == plan_oriented(&Op::new(OpKind::Rough), &j3, None).paths3);
+        // and the program for it is written with the tool's angles, and runs clean
+        j.ops = vec![op];
+        let posted = post(&j);
+        assert!(posted.text.contains("G43.4") && posted.text.contains(" A") && posted.text.contains(" C"), "{}", posted.text.lines().take(20).collect::<Vec<_>>().join("\n"));
+        let a = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.iter().all(|d| d.severity != crate::gcode::Severity::Error), "{:?}", a.diagnostics.iter().take(5).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_picked_face_becomes_outlines_for_a_toolpath() {
+        let mut j = block_job();
+        let model = j.geometry.model.clone().unwrap();
+        let down = |p: [f32; 3]| [p[0], p[1]];
+        let (lo, _) = model.bounds().unwrap();
+        // the top of the plate, picked from above at a place clear of the pyramid and the hole
+        let tri = model.pick([lo[0] as f32 + 50.0, lo[1] as f32 + 8.0], [0.0, 0.0, 1.0], down).unwrap();
+        let chains_before = j.geometry.chains.len();
+        let (made, level, edge) = j.outline_face(tri).unwrap();
+        // its rectangle and the hole through it (and the pyramid's foot, where that is joined to it)
+        assert!(made.len() >= 2 && j.geometry.chains.len() == chains_before + made.len(), "{made:?}");
+        assert!(made.iter().all(|k| j.geometry.chains[*k].closed));
+        let widest = made.iter().map(|k| { let (a, b) = bounds_of(j.geometry.chains[*k].pts.iter().copied()).unwrap(); b[0] - a[0] }).fold(0.0, f64::max);
+        assert!((widest - 60.0).abs() < 1e-3, "{widest}");
+        // level, at the plate's top; its edge comes back as points in space for showing
+        let z = level.expect("the plate's top is level");
+        assert!(edge.iter().flatten().all(|p| (p[2] - z).abs() < 1e-3) && !edge.is_empty());
+        // a 3D toolpath given those outlines is kept inside the biggest of them
+        let big = *made.iter().max_by(|a, b| j.geometry.chains[**a].area().abs().total_cmp(&j.geometry.chains[**b].area().abs())).unwrap();
+        let p = plan(&Op { chains: vec![big], ..Op::new(OpKind::Surface) }, &j.geometry);
+        assert!(p.note.is_none() && !p.paths3.is_empty(), "{:?}", p.note);
+        // a side of the pyramid: sloping, so no level, but an outline all the same (a triangle, seen from above)
+        let slope = model.pick([lo[0] as f32 + 12.0, lo[1] as f32 + 16.0], [0.0, 0.0, 1.0], down).unwrap();
+        let (made2, level2, _) = j.outline_face(slope).unwrap();
+        assert!(made2.len() == 1 && level2.is_none() && j.geometry.chains[made2[0]].pts.len() == 3);
+        // an upright wall is only a line from above: refused, and nothing is added (on the sample STEP block)
+        let step = step::load(include_str!("../../samples/cube.step")).unwrap().mesh;
+        let mut k = Job { geometry: mesh::geometry(step), ..Default::default() };
+        k.place();
+        let m = k.geometry.model.clone().unwrap();
+        let (a, b) = m.bounds().unwrap();
+        let wall = m.pick([(a[0] + 0.12 * (b[0] - a[0])) as f32, (a[2] + 0.5 * (b[2] - a[2])) as f32], [0.0, -1.0, 0.0], |p| [p[0], p[2]]).unwrap();
+        let count = k.geometry.chains.len();
+        assert!(k.outline_face(wall).is_err_and(|e| e.contains("stands upright")));
+        assert_eq!(k.geometry.chains.len(), count);
+        // its top, one of the file's own faces, is level and comes out as one square outline
+        let top = m.pick([(a[0] + 0.12 * (b[0] - a[0])) as f32, (a[1] + 0.5 * (b[1] - a[1])) as f32], [0.0, 0.0, 1.0], |p| [p[0], p[1]]).unwrap();
+        let (made, level, _) = k.outline_face(top).unwrap();
+        assert!(made.len() == 1 && k.geometry.chains[made[0]].pts.len() == 4 && level.is_some(), "{made:?}");
+        // no model, no face
+        let mut flat = Job::default();
+        assert!(flat.outline_face(0).is_err());
+    }
+
+    #[test]
+    fn a_models_holes_can_be_closed_and_its_faces_taken_out() {
+        let mut j = block_job();
+        let model = j.geometry.model.clone().unwrap();
+        let down = |p: [f32; 3]| [p[0], p[1]];
+        let (lo, hi) = model.bounds().unwrap();
+        // the hole goes right through the plate at its middle: looking down it there is nothing there
+        let hole = [lo[0] as f32 + 30.0, lo[1] as f32 + 20.0];
+        assert!(model.pick(hole, [0.0, 0.0, 1.0], down).is_none());
+        let height_at = |j: &Job, x: f64, y: f64| {
+            let hm = mesh::HeightMap::new(j.geometry.model.as_ref().unwrap(), 200, 1.0).unwrap();
+            hm.drop_cutter(x, y, &mesh::Cutter { radius: 0.5, corner: 0.0, taper: 0.0 })
+        };
+        let plate_top = height_at(&j, lo[0] + 50.0, lo[1] + 8.0);
+        assert!(height_at(&j, lo[0] + 30.0, lo[1] + 20.0) < plate_top - 5.0);
+        // close the holes in the plate's top face
+        let top = model.pick([lo[0] as f32 + 50.0, lo[1] as f32 + 8.0], [0.0, 0.0, 1.0], down).unwrap();
+        let before = model.tris.len();
+        let closed = j.fill_face_holes(top).unwrap();
+        assert!(closed >= 1, "{closed}");
+        let after = j.geometry.model.clone().unwrap();
+        assert!(after.tris.len() > before);
+        // the model is no bigger for it, and now the top is whole: something is there under the pointer, level with the plate
+        let (lo2, hi2) = after.bounds().unwrap();
+        assert!((0..3).all(|k| (lo2[k] - lo[k]).abs() < 1e-6 && (hi2[k] - hi[k]).abs() < 1e-6));
+        let cap = after.pick(hole, [0.0, 0.0, 1.0], down).expect("the hole is covered");
+        assert!(after.tris[cap].iter().all(|p| (p[2] as f64 - plate_top).abs() < 1e-3));
+        assert!((height_at(&j, lo[0] + 30.0, lo[1] + 20.0) - plate_top).abs() < 1e-3);
+        // a surface pass used to dip into the hole; now nothing near it goes below the plate's top
+        let dips = |j: &Job| {
+            let p = plan(&Op { step_over: 0.5, ..Op::new(OpKind::Surface) }, &j.geometry);
+            p.paths3.iter().flatten().filter(|q| (q[0] - lo[0] - 30.0).hypot(q[1] - lo[1] - 20.0) < 4.5 && q[2] < plate_top - 0.5).count()
+        };
+        assert!(dips(&block_job()) > 0);
+        assert_eq!(dips(&j), 0);
+        // done twice, there is nothing left to close
+        let again = j.geometry.model.as_ref().unwrap().pick([lo[0] as f32 + 50.0, lo[1] as f32 + 8.0], [0.0, 0.0, 1.0], down).unwrap();
+        assert!(j.fill_face_holes(again).is_err_and(|e| e.contains("no holes")));
+        // ---- a face taken out: one side of the pyramid
+        let m = j.geometry.model.clone().unwrap();
+        let slope = m.pick([lo[0] as f32 + 12.0, lo[1] as f32 + 16.0], [0.0, 0.0, 1.0], down).unwrap();
+        let gone = j.delete_face(slope).unwrap();
+        assert_eq!((gone, j.geometry.model.as_ref().unwrap().tris.len()), (1, m.tris.len() - 1));
+        // through the gap the plate's top is what is seen now, where the slope was
+        let seen = j.geometry.model.as_ref().unwrap().pick([lo[0] as f32 + 12.0, lo[1] as f32 + 16.0], [0.0, 0.0, 1.0], down).unwrap();
+        assert!(j.geometry.model.as_ref().unwrap().tris[seen].iter().all(|p| (p[2] as f64) < plate_top + 1e-3));
+        // the whole of a one-face model cannot be taken out
+        let mut flat = Job { geometry: Geometry { model: Some(mesh::Mesh { tris: vec![[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 0.0]]], face: Vec::new() }), ..Default::default() }, ..Default::default() };
+        assert!(flat.delete_face(0).is_err_and(|e| e.contains("whole model")));
+        assert!(Job::default().fill_face_holes(0).is_err());
+    }
+
+    /// Roughing the test block (a plate with a pyramid on it and a hole
+    /// through it) out of stock a little bigger all round.
+    #[test]
+    fn roughing_clears_the_stock_and_keeps_off_the_model() {
+        let j = block_job();
+        let op = Op::new(OpKind::Rough);
+        let p = plan(&op, &j.geometry);
+        assert!(p.note.is_none(), "{:?}", p.note);
+        assert!(p.paths3.len() > 10);
+        let hm = mesh::HeightMap::new(j.geometry.model.as_ref().unwrap(), 320, 11.0).unwrap();
+        let (mut top, mut low) = (f64::MIN, f64::MAX);
+        for path in &p.paths3 {
+            for w in path.windows(2) {
+                // along each move, the flat end of the tool stays above the model
+                for s in 0..=4 {
+                    let f = s as f64 / 4.0;
+                    let q = [w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f, w[0][2] + (w[1][2] - w[0][2]) * f];
+                    let touch = hm.drop(q[0], q[1], 3.0, false);
+                    assert!(q[2] >= touch - 0.05 || touch <= 0.0, "{q:?} below {touch}");
+                    top = top.max(q[2]);
+                    low = low.min(q[2]);
+                }
+            }
+        }
+        // from the first level under the stock's top, down to the foot of the model
+        assert!(top <= 17.0 + 1e-9 && top > 14.0, "{top}");
+        assert!(low.abs() < 1e-9, "{low}");
+        // nothing is cut on the plate itself at the levels the pyramid stands in: the
+        // tool is over the plate (z 10) only above it
+        assert!(p.paths3.iter().flatten().filter(|q| q[0] > 5.0 && q[0] < 55.0 && q[1] > 5.0 && q[1] < 35.0 && (q[0] - 30.0).hypot(q[1] - 20.0) > 6.0).all(|q| q[2] >= 10.0 + 0.5 - 1e-6));
+        // (except down the hole through the plate, which the tool fits into)
+        assert!(p.paths3.iter().flatten().any(|q| (q[0] - 30.0).hypot(q[1] - 20.0) < 2.5 && q[2] < 5.0));
+        // a depth limit stops it short
+        let shallow = plan(&Op { depth: 5.0, ..op.clone() }, &j.geometry);
+        assert!(shallow.paths3.iter().flatten().all(|q| q[2] >= 12.0 - 1e-9));
+    }
+
+    #[test]
+    fn rest_roughing_cuts_only_what_the_bigger_tool_left() {
+        let j = block_job();
+        let all = plan(&Op { diameter: 4.0, ..Op::new(OpKind::Rough) }, &j.geometry);
+        let rest = plan(&Op { diameter: 4.0, rest_tool: 16.0, ..Op::new(OpKind::Rough) }, &j.geometry);
+        assert!(rest.note.is_none(), "{:?}", rest.note);
+        let (a, b) = (length(&all), length(&rest));
+        // some work, far less than doing it all again: the 10 mm hole, which a 16 mm tool cannot enter, and the corners
+        assert!(b > 20.0 && b < a * 0.5, "{b} of {a}");
+        // down the hole in the middle of the plate, where the big tool could not go
+        assert!(rest.paths3.iter().flatten().any(|q| (q[0] - 30.0).hypot(q[1] - 20.0) < 3.0 && q[2] < 9.0));
+        // a rest tool no bigger than this one means no rest roughing at all
+        assert_eq!(length(&plan(&Op { diameter: 4.0, rest_tool: 4.0, ..Op::new(OpKind::Rough) }, &j.geometry)), a);
+    }
+
+    #[test]
+    fn the_roughing_program_checks_clean() {
+        let mut j = block_job();
+        j.ops = vec![Op::new(OpKind::Rough), Op { tool: 2, ..Op::new(OpKind::Surface) }];
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        assert!(posted.summary.iter().all(|s| s.is_some()));
+        let a = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics.iter().take(5).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        assert!(plan(&Op::new(OpKind::Rough), &Geometry::default()).note.is_some());
+
+        // run the program against the stock: no rapid move may pass through material
+        let (lo, hi) = j.stock_box.unwrap();
+        let mut stock = crate::stock::Stock::new([lo[0], lo[1]], [hi[0], hi[1]], hi[2], lo[2], 240);
+        let first_cut = a.segments.iter().position(|s| s.kind != crate::gcode::interp::MoveKind::Rapid).unwrap();
+        for (k, s) in a.segments.iter().enumerate() {
+            let rapid = s.kind == crate::gcode::interp::MoveKind::Rapid;
+            if rapid && k < first_cut {
+                continue;
+            }
+            let tool = if s.tool == 2 { crate::stock::ToolShape::new(6.0, ToolKind::Ball) } else { crate::stock::ToolShape::flat(6.0) };
+            stock.cut(s.from, s.to, tool, rapid);
+        }
+        assert_eq!(stock.rapid_hits, 0);
+        // and what is left is the model with a little on it, not less: nowhere is the
+        // stock lower than the model stands
+        let hm = mesh::HeightMap::new(j.geometry.model.as_ref().unwrap(), 240, 0.0).unwrap();
+        let mut worst = 0.0f64;
+        for jj in 0..hm.ny {
+            for ii in 0..hm.nx {
+                if !hm.covered(ii, jj) {
+                    continue;
+                }
+                let (x, y) = (hm.origin[0] + (ii as f64 + 0.5) * hm.cell, hm.origin[1] + (jj as f64 + 0.5) * hm.cell);
+                let (si, sj) = (((x - stock.origin[0]) / stock.cell) as usize, ((y - stock.origin[1]) / stock.cell) as usize);
+                if si < stock.nx && sj < stock.ny {
+                    worst = worst.max(hm.height(ii, jj) as f64 - stock.height(si, sj) as f64);
+                }
+            }
+        }
+        // (the two grids do not line up cell for cell, so a steep wall can read a little out)
+        assert!(worst < 0.6, "the stock was cut {worst} mm below the model");
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+
+    fn block() -> Geometry {
+        let mut j = Job { geometry: mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap()), ..Default::default() };
+        j.place();
+        j.geometry
+    }
+
+    fn length(p: &Plan) -> f64 {
+        p.paths3.iter().map(|q| q.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2) + (w[1][2] - w[0][2]).powi(2)).sqrt()).sum::<f64>()).sum()
+    }
+
+    /// The test block: a 60 x 40 plate 10 high, a hole through it, a pyramid on top to z 16.
+    #[test]
+    fn waterline_goes_round_the_walls_at_each_height() {
+        let g = block();
+        let op = Op::new(OpKind::Waterline);
+        let p = plan(&op, &g);
+        assert!(p.note.is_none(), "{:?}", p.note);
+        // every path is level, and the tool never sits lower than it can
+        let f = Finish::new(&op, &g, "").unwrap();
+        for path in &p.paths3 {
+            assert!(path.iter().all(|q| (q[2] - path[0][2]).abs() < 1e-9));
+            for q in path {
+                assert!(q[2] >= f.hm.drop_cutter(q[0], q[1], &f.tool) - 0.02, "{q:?} {}", f.hm.drop_cutter(q[0], q[1], &f.tool));
+            }
+        }
+        // round the outside of the plate, a ball's radius away, part of the way down
+        assert!(p.paths3.iter().any(|path| path[0][2] < 8.0 && path[0][2] > 2.0 && path.iter().all(|q| q[0] < -2.0 || q[0] > 62.0 || q[1] < -2.0 || q[1] > 42.0)));
+        // and round the pyramid above the plate
+        assert!(p.paths3.iter().any(|path| path[0][2] > 11.0 && path.iter().all(|q| (q[0] - 12.0).abs() < 10.0 && (q[1] - 20.0).abs() < 10.0)));
+        // steep walls only: the pyramid's sides (45 degrees) are left out at 60, the plate's upright sides are not
+        let steep = plan(&Op { slope: 60.0, ..op.clone() }, &g);
+        assert!(length(&steep) < length(&p));
+        assert!(steep.paths3.iter().all(|path| path[0][2] <= 10.0 + 1e-6 || !path.iter().all(|q| (q[0] - 12.0).abs() < 9.0 && (q[1] - 20.0).abs() < 9.0)));
+        assert!(!steep.paths3.is_empty());
+    }
+
+    #[test]
+    fn flats_are_found_and_finished_at_their_own_height() {
+        let g = block();
+        let op = Op::new(OpKind::Flats);
+        let p = plan(&op, &g);
+        assert!(p.note.is_none(), "{:?}", p.note);
+        // the one flat of the model is the top of the plate, at z 10
+        assert!(p.paths3.iter().flatten().all(|q| (q[2] - 10.0).abs() < 1e-6), "{:?}", p.paths3.iter().flatten().map(|q| q[2]).fold(f64::MAX, f64::min));
+        // it keeps a tool's radius off the pyramid standing on the plate, whose foot is 6 mm from its middle
+        assert!(p.paths3.iter().flatten().all(|q| (q[0] - 12.0).abs() > 8.5 || (q[1] - 20.0).abs() > 8.5));
+        // and covers the far end of the plate
+        assert!(p.paths3.iter().flatten().any(|q| q[0] > 50.0));
+        // a ball has no flat end to finish a flat with, but still runs; a model with no flats says so
+        let dome = Geometry { model: Some(mesh::Mesh { tris: vec![[[0.0, 0.0, 0.0], [10.0, 0.0, 5.0], [0.0, 10.0, 2.0]]], face: Vec::new() }), ..Default::default() };
+        assert!(plan(&op, &dome).note.is_some());
+    }
+
+    #[test]
+    fn surface_limits() {
+        let g = block();
+        let all = plan(&Op { step_over: 0.3, ..Op::new(OpKind::Surface) }, &g);
+        // flatter than 30 degrees: the top of the plate, not the pyramid's sides or the plate's walls
+        let shallow = plan(&Op { step_over: 0.3, slope: 30.0, ..Op::new(OpKind::Surface) }, &g);
+        assert!(length(&shallow) < length(&all) && length(&shallow) > 0.3 * length(&all), "{} {}", length(&shallow), length(&all));
+        // inside a boundary: the model's own outline here, so nothing beyond the plate's edge
+        let inside = plan(&Op { step_over: 0.3, chains: vec![0], ..Op::new(OpKind::Surface) }, &g);
+        assert!(inside.paths3.iter().flatten().all(|q| q[0] > -0.6 && q[0] < 60.6 && q[1] > -0.6 && q[1] < 40.6));
+        assert!(length(&inside) < length(&all));
+        // corners only, after a 20 mm ball: round the foot of the pyramid and down the hole, far less than everything
+        let corners = plan(&Op { step_over: 0.3, rest_tool: 20.0, ..Op::new(OpKind::Surface) }, &g);
+        assert!(corners.note.is_none(), "{:?}", corners.note);
+        // (it also follows the plate's foot all round, where a big ball cannot get close to the wall)
+        assert!(length(&corners) < 0.8 * length(&all), "{} {}", length(&corners), length(&all));
+        assert!(corners.paths3.iter().flatten().any(|q| (q[0] - 12.0).abs() < 10.0 && (q[1] - 20.0).abs() < 10.0));
+        // out on the open flat of the plate, where the big ball reached, there is nothing
+        assert!(!corners.paths3.iter().flatten().any(|q| (q[0] - 45.0).abs() < 4.0 && (q[1] - 8.0).abs() < 3.0));
+    }
+
+    #[test]
+    fn tool_shapes_for_3d_toolpaths() {
+        let flat = Op::new(OpKind::Rough).cutter();
+        assert_eq!((flat.radius, flat.corner), (3.0, 0.0));
+        assert_eq!(Op::new(OpKind::Surface).cutter().corner, 3.0);
+        assert_eq!(Op { corner_radius: 1.0, ..Op::new(OpKind::Rough) }.cutter().corner, 1.0);
+        let taper = Op { taper: 5.0, diameter: 2.0, ..Op::new(OpKind::Surface) }.cutter();
+        assert!(taper.radius > 2.5 && taper.corner == 1.0 && taper.taper > 0.08);
+        // a bull-nose surface pass over the block stays on or above the model
+        let g = block();
+        let op = Op { tool_kind: ToolKind::Flat, corner_radius: 1.0, step_over: 0.4, ..Op::new(OpKind::Surface) };
+        let p = plan(&op, &g);
+        let hm = mesh::HeightMap::new(g.model.as_ref().unwrap(), 360, 4.0).unwrap();
+        assert!(p.paths3.iter().flatten().all(|q| q[2] >= hm.drop_cutter(q[0], q[1], &op.cutter()) - 0.3));
+    }
+
+    #[test]
+    fn the_finishing_program_checks_clean() {
+        let mut j = Job { geometry: block(), ..Default::default() };
+        j.place();
+        j.ops = vec![Op::new(OpKind::Flats), Op { tool: 2, slope: 35.0, ..Op::new(OpKind::Surface) }, Op { tool: 2, slope: 35.0, ..Op::new(OpKind::Waterline) }];
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        assert!(posted.summary.iter().all(|s| s.is_some()));
+        let a = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics.iter().take(5).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        for kind in [OpKind::Waterline, OpKind::Flats] {
+            assert!(plan(&Op::new(kind), &Geometry::default()).note.is_some());
+        }
+        // run against the stock, with a ball where the program uses one: no rapid may touch material
+        let (lo, hi) = j.stock_box.unwrap();
+        let mut stock = crate::stock::Stock::new([lo[0], lo[1]], [hi[0], hi[1]], hi[2], lo[2], 240);
+        let first_cut = a.segments.iter().position(|s| s.kind != crate::gcode::interp::MoveKind::Rapid).unwrap();
+        for (k, s) in a.segments.iter().enumerate() {
+            let rapid = s.kind == crate::gcode::interp::MoveKind::Rapid;
+            if rapid && k < first_cut {
+                continue;
+            }
+            let tool = if s.tool == 2 { crate::stock::ToolShape::new(6.0, ToolKind::Ball) } else { crate::stock::ToolShape::flat(6.0) };
+            stock.cut(s.from, s.to, tool, rapid);
+        }
+        assert_eq!(stock.rapid_hits, 0);
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use crate::gcode::interp::MoveKind;
+
+    fn check(text: &str) -> crate::gcode::Analysis {
+        let a = crate::gcode::analyze(text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics.iter().take(5).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        a
+    }
+
+    fn plate() -> Job {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]], closed: true });
+        g.chains.push(Chain { pts: vec![[15.0, 10.0], [45.0, 10.0], [45.0, 30.0], [15.0, 30.0]], closed: true });
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.place();
+        j
+    }
+
+    #[test]
+    fn curves_are_found_in_a_run_of_points() {
+        // a straight, a quarter circle of radius 5, a straight
+        let mut pts = vec![[0.0, 0.0], [10.0, 0.0]];
+        for k in 1..=20 {
+            let a = -std::f64::consts::FRAC_PI_2 + k as f64 / 20.0 * std::f64::consts::FRAC_PI_2;
+            pts.push([10.0 + 5.0 * a.cos(), 5.0 + 5.0 * a.sin()]);
+        }
+        pts.push([15.0, 20.0]);
+        let m = fit_arcs(&pts, 0.01);
+        assert_eq!(m.len(), 3, "{m:?}");
+        assert_eq!(m[0], Move::Line([10.0, 0.0]));
+        match m[1] {
+            Move::Arc { to, centre, ccw } => {
+                assert!(ccw && (to[0] - 15.0).abs() < 1e-9 && (to[1] - 5.0).abs() < 1e-9);
+                assert!((centre[0] - 10.0).abs() < 1e-6 && (centre[1] - 5.0).abs() < 1e-6);
+            }
+            other => panic!("{other:?}"),
+        }
+        // corners and wobbles are left as lines
+        assert!(fit_arcs(&[[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0], [0.0, 0.0]], 0.01).iter().all(|m| matches!(m, Move::Line(_))));
+    }
+
+    #[test]
+    fn a_contour_posts_its_corners_as_arcs() {
+        let mut j = plate();
+        j.ops = vec![Op { chains: vec![0], ..Op::new(OpKind::Contour) }];
+        let with = post(&j).text;
+        j.arcs = false;
+        let without = post(&j).text;
+        // round each of the four corners the tool rolls on an arc, clockwise; twice, for two depths
+        // (one more each time if the path happens to start part way round a corner)
+        let n = with.lines().filter(|l| l.starts_with("G2 ")).count();
+        assert!((8..=10).contains(&n), "{n}");
+        assert!(with.lines().count() < without.lines().count() / 2);
+        // the two programs cut the same shape
+        let (a, b) = (check(&with), check(&without));
+        let (ba, bb) = (a.stats.cut_bounds.unwrap(), b.stats.cut_bounds.unwrap());
+        for k in 0..3 {
+            assert!((ba.0[k] - bb.0[k]).abs() < 0.03 && (ba.1[k] - bb.1[k]).abs() < 0.03);
+        }
+    }
+
+    #[test]
+    fn a_contour_is_entered_and_left_on_arcs() {
+        let mut j = plate();
+        j.ops = vec![Op { chains: vec![0], lead: 4.0, ..Op::new(OpKind::Contour) }];
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        let a = check(&posted.text);
+        // every plunge is well off the part: 3 for the tool and 4 for the lead from its edge
+        let plunges: Vec<[f64; 3]> = a.segments.iter().filter(|s| s.kind != MoveKind::Rapid && (s.from[0] - s.to[0]).abs() < 1e-9 && (s.from[1] - s.to[1]).abs() < 1e-9 && s.to[2] < s.from[2]).map(|s| s.to).collect();
+        assert_eq!(plunges.len(), 2);
+        for p in &plunges {
+            assert!(j.geometry.chains[0].distance([p[0], p[1]]) > 6.5, "{p:?}");
+        }
+        assert_eq!(posted.text.lines().filter(|l| l.starts_with("G3 ")).count(), 4);
+        // inside a pocket too small for it, the lead is given up with a note
+        j.ops = vec![Op { chains: vec![1], side: Side::Inside, lead: 40.0, diameter: 16.0, ..Op::new(OpKind::Contour) }];
+        let posted = post(&j);
+        assert!(posted.notes.iter().any(|n| n.contains("No room for the lead")), "{:?}", posted.notes);
+        check(&posted.text);
+    }
+
+    #[test]
+    fn ramping_goes_down_along_the_path() {
+        let mut j = plate();
+        j.ops = vec![Op { chains: vec![1], ramp: true, ..Op::new(OpKind::Pocket) }, Op { tool: 1, chains: vec![0], ramp: true, ..Op::new(OpKind::Contour) }];
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        let a = check(&posted.text);
+        // nothing goes straight down into the work: every feed move that descends also travels,
+        // at no more than about three degrees
+        // (coming back down to a place the tool has already been is through clear air)
+        let mut been: std::collections::HashSet<[i64; 3]> = std::collections::HashSet::new();
+        let key = |p: [f64; 3]| p.map(|v| (v * 1000.0).round() as i64);
+        for s in a.segments.iter().filter(|s| s.kind != MoveKind::Rapid) {
+            if s.to[2] < s.from[2] - 1e-6 && s.to[2] < -1e-6 && !been.contains(&key(s.to)) {
+                let run = (s.to[0] - s.from[0]).hypot(s.to[1] - s.from[1]);
+                assert!(run > 0.0 && (s.from[2] - s.to[2]) / run < 3.1f64.to_radians().tan() + 1e-3, "{:?} -> {:?}", s.from, s.to);
+            }
+            been.insert(key(s.to));
+        }
+        assert!((a.stats.cut_bounds.unwrap().0[2] + 5.0).abs() < 1e-6);
+        // the same depth and outline as when plunging
+        j.ops[0].ramp = false;
+        j.ops[1].ramp = false;
+        let plain = check(&post(&j).text);
+        let (ba, bb) = (a.stats.cut_bounds.unwrap(), plain.stats.cut_bounds.unwrap());
+        for k in 0..3 {
+            assert!((ba.0[k] - bb.0[k]).abs() < 0.03 && (ba.1[k] - bb.1[k]).abs() < 0.03);
+        }
+    }
+
+    fn block_job() -> Job {
+        let g = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.stock = StockDef { side: 4.0, top: 1.0, ..Default::default() };
+        j.place();
+        j
+    }
+
+    fn rapid_crashes(j: &Job, text: &str) -> (usize, f64) {
+        let a = check(text);
+        let (lo, hi) = j.stock_box.unwrap();
+        let mut stock = crate::stock::Stock::new([lo[0], lo[1]], [hi[0], hi[1]], hi[2], lo[2], 240);
+        let first_cut = a.segments.iter().position(|s| s.kind != MoveKind::Rapid).unwrap();
+        for (k, s) in a.segments.iter().enumerate() {
+            let rapid = s.kind == MoveKind::Rapid;
+            if rapid && k < first_cut {
+                continue;
+            }
+            let tool = if s.tool == 2 { crate::stock::ToolShape::new(6.0, ToolKind::Ball) } else { crate::stock::ToolShape::flat(6.0) };
+            stock.cut(s.from, s.to, tool, rapid);
+        }
+        (stock.rapid_hits, a.stats.time)
+    }
+
+    #[test]
+    fn low_links_save_time_and_stay_clear() {
+        let mut j = block_job();
+        j.ops = vec![Op::new(OpKind::Rough), Op { tool: 2, step_over: 0.3, slope: 40.0, low_links: true, ..Op::new(OpKind::Surface) }, Op { tool: 2, slope: 40.0, low_links: true, ..Op::new(OpKind::Waterline) }];
+        let low = post(&j);
+        assert!(low.notes.is_empty(), "{:?}", low.notes);
+        let (hits, quick) = rapid_crashes(&j, &low.text);
+        assert_eq!(hits, 0);
+        // the same job going right up between every pass takes longer
+        j.ops[1].low_links = false;
+        j.ops[2].low_links = false;
+        let (hits, slow) = rapid_crashes(&j, &post(&j).text);
+        assert_eq!(hits, 0);
+        assert!(quick < slow, "{quick} {slow}");
+    }
+
+    #[test]
+    fn the_holder_is_kept_off_the_model() {
+        let mut j = block_job();
+        // a short tool in a fat holder: beside the pyramid (6 mm above the plate) the holder would touch it
+        let op = Op { step_over: 0.4, stickout: 4.0, holder_dia: 30.0, ..Op::new(OpKind::Surface) };
+        let p = plan(&op, &j.geometry);
+        assert!(p.warnings.iter().any(|w| w.contains("holder")), "{:?}", p.warnings);
+        // on the plate next to the pyramid the tip is no lower than the pyramid's top less the stick-out
+        assert!(p.paths3.iter().flatten().filter(|q| (q[0] - 22.0).abs() < 2.0 && (q[1] - 20.0).abs() < 2.0).all(|q| q[2] >= 16.0 + 0.5 - 4.0 - 1e-6));
+        // far from it the tool is down on the plate as usual
+        assert!(p.paths3.iter().flatten().any(|q| q[0] > 52.0 && (q[2] - 10.0).abs() < 1e-6));
+        // with a long enough tool there is nothing to say
+        assert!(plan(&Op { stickout: 40.0, ..op.clone() }, &j.geometry).warnings.is_empty());
+        // roughing leaves the same places alone, and says so
+        j.ops = vec![Op { stickout: 4.0, holder_dia: 30.0, ..Op::new(OpKind::Rough) }];
+        assert!(post(&j).notes.iter().any(|n| n.contains("holder")));
+    }
+
+    #[test]
+    fn cutting_into_the_model_is_reported() {
+        let mut j = block_job();
+        // a pocket 5 deep over the whole plate, which the model says is solid there
+        j.ops = vec![Op { chains: vec![0], ..Op::new(OpKind::Pocket) }];
+        let notes = post(&j).notes;
+        assert!(notes.iter().any(|n| n.starts_with("Pocket: cuts") && n.contains("into the model")), "{notes:?}");
+        // round the outside of the plate there is nothing to hit
+        j.ops = vec![Op { chains: vec![0], depth: 10.0, ..Op::new(OpKind::Contour) }];
+        assert!(post(&j).notes.is_empty(), "{:?}", post(&j).notes);
+        // a tool too short for the cut
+        j.ops[0].flute_len = 6.0;
+        assert!(post(&j).notes.iter().any(|n| n.contains("cutting length")));
+    }
+}
+
+#[cfg(test)]
+mod rest_stock_tests {
+    use super::*;
+
+    fn length(text: &str) -> f64 {
+        let a = crate::gcode::analyze(text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics.iter().take(4).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        a.stats.feed_len
+    }
+
+    /// A second roughing toolpath that works from what the first really left
+    /// has little to do; one that knows nothing of the first does it all again.
+    #[test]
+    fn rest_from_the_simulated_stock() {
+        let g = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.stock = StockDef { side: 4.0, top: 1.0, ..Default::default() };
+        j.place();
+        let big = Op { diameter: 12.0, tool_name: "12 mm end mill".into(), ..Op::new(OpKind::Rough) };
+        let small = Op { tool: 2, diameter: 4.0, tool_name: "4 mm end mill".into(), ..Op::new(OpKind::Rough) };
+        j.ops = vec![big.clone()];
+        let first = length(&post(&j).text);
+        j.ops = vec![big.clone(), small.clone()];
+        let both = length(&post(&j).text);
+        j.ops = vec![big.clone(), Op { rest_stock: true, ..small.clone() }];
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        let rest = length(&posted.text);
+        assert!(rest > first + 20.0 && rest - first < 0.5 * (both - first), "first {first}, with rest {rest}, with all again {both}");
+        // it goes where the 12 mm tool could not: down the 10 mm hole through the plate
+        let a = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.segments.iter().any(|s| s.tool == 2 && s.to[2] < 9.0 && (s.to[0] - 30.0).hypot(s.to[1] - 20.0) < 3.5));
+        // asked for with nothing before it, everything is still to do
+        j.ops = vec![Op { rest_stock: true, ..small.clone() }];
+        let alone = length(&post(&j).text);
+        j.ops = vec![small];
+        let plain = length(&post(&j).text);
+        // (a little less travel: it does not run on past the edges of the stock, where nothing is left)
+        assert!(alone > 0.7 * plain && alone < 1.05 * plain, "{alone} {plain}");
+        // a finishing pass over a model already finished has nothing left to take
+        j.ops = vec![Op::new(OpKind::Surface), Op { rest_stock: true, ..Op::new(OpKind::Surface) }];
+        assert!(post(&j).notes.iter().any(|n| n.contains("left nothing")), "{:?}", post(&j).notes);
+    }
+}
+
+#[cfg(test)]
+mod machine_tests {
+    use super::*;
+
+    #[test]
+    fn a_job_is_checked_against_the_machines_travel() {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]], closed: true });
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.place();
+        j.ops = vec![Op { chains: vec![0], ..Op::new(OpKind::Contour) }];
+        // no machine: nothing to say, and no envelope
+        assert!(j.envelope().is_none() && post(&j).notes.is_empty());
+        // a machine with room to spare, the stock in the middle of its table
+        j.machine = Machine { on: true, travel: [500.0, 300.0, 300.0], stock_at: [150.0, 100.0], raise: 40.0, ..Default::default() };
+        let (lo, hi) = j.envelope().unwrap();
+        assert_eq!((lo, hi), ([-150.0, -100.0, -50.0], [350.0, 200.0, 250.0]));
+        assert!(post(&j).notes.is_empty(), "{:?}", post(&j).notes);
+        // the stock hard against the left end: the tool, going round the outside, runs off the travel
+        j.machine.stock_at = [0.0, 100.0];
+        let notes = post(&j).notes;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("past the low end of the X travel") && notes[0].contains("3.0 mm"), "{notes:?}");
+        // too little Z for the clearance height
+        j.machine = Machine { on: true, travel: [500.0, 300.0, 55.0], stock_at: [150.0, 100.0], raise: 40.0, ..Default::default() };
+        assert!(post(&j).notes.iter().any(|n| n.contains("above the top of the Z travel")));
+    }
+
+    /// A 200 x 100 plate, 10 thick, with one contour round it and a machine with room to spare.
+    fn on_a_machine() -> Job {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]], closed: true });
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.place();
+        j.ops = vec![Op { chains: vec![0], ..Op::new(OpKind::Contour) }];
+        j.machine = Machine { on: true, head_on: true, travel: [500.0, 300.0, 300.0], stock_at: [150.0, 100.0], raise: 40.0, ..Default::default() };
+        j
+    }
+
+    #[test]
+    fn the_spindle_head_is_checked_against_clamps_and_its_own_travel() {
+        let mut j = on_a_machine();
+        // a tool of the assumed length, nothing in the way: nothing to say
+        assert!(post(&j).notes.is_empty(), "{:?}", post(&j).notes);
+        // the same job says the same with the head not modelled
+        let mut plain = j.clone();
+        plain.machine.head_on = false;
+        assert_eq!(post(&plain).text, post(&j).text);
+        let depth = j.ops[0].depth;
+        let (top, table) = (j.top, j.envelope().unwrap().0[2]);
+        // a stubby tool: 20 mm out of a 30 mm long, 50 mm wide holder. The nose is 50 above the tip,
+        // and cannot come nearer the table than 100: the cut is lower than that
+        j.ops[0].stickout = 20.0;
+        j.ops[0].holder_dia = 50.0;
+        j.ops[0].holder_len = 30.0;
+        assert_eq!(j.held(j.ops[0].tool), machine::Held { gauge: 50.0, holder: Some((20.0, 25.0)), known: true, tool_r: 3.0 });
+        let notes = post(&j).notes;
+        let want = (table + 100.0) - (top - depth + 50.0);
+        assert!(want > 0.0);
+        assert!(notes.iter().any(|n| n.contains("is too short to reach") && n.contains(&format!("{:.1} mm lower", want))), "{notes:?} {want}");
+        // raise the work and it reaches
+        j.machine.raise += want + 1.0;
+        assert!(post(&j).notes.is_empty(), "{:?}", post(&j).notes);
+        // a tall clamp beside the path: the tool passes it, the 50 mm holder does not
+        j.clamps.push(Clamp { name: "Strap".into(), at: [-40.0, 40.0], size: [22.0, 20.0], height: 30.0, ..Default::default() });
+        let notes = post(&j).notes;
+        assert!(notes.iter().any(|n| n.contains("the tool holder runs into Strap")), "{notes:?}");
+        // a slimmer holder that clears it, then one so short that the nose itself is down among the clamps
+        j.ops[0].holder_dia = 16.0;
+        let notes = post(&j).notes;
+        assert!(!notes.iter().any(|n| n.contains("runs into")), "{notes:?}");
+        j.ops[0].holder_len = 5.0;
+        j.machine.nose_min = 0.0;
+        let notes = post(&j).notes;
+        assert!(notes.iter().any(|n| n.contains("the spindle nose runs into Strap")), "{notes:?}");
+        // a low clamp the nose passes over, but a long way off: nothing
+        j.clamps[0] = Clamp { name: "Strap".into(), at: [-400.0, 40.0], size: [22.0, 20.0], height: 30.0, ..Default::default() };
+        assert!(!post(&j).notes.iter().any(|n| n.contains("runs into")));
+        // a tool too long for the Z travel there is
+        let mut k = on_a_machine();
+        k.machine.travel[2] = 60.0;
+        let notes = post(&k).notes;
+        assert!(notes.iter().any(|n| n.contains("too long to lift to the clearance height") && n.contains("taken as 120 mm")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_vice_is_kept_out_of_and_tools_must_clear_the_work_to_change() {
+        let mut j = on_a_machine();
+        assert!(j.vice_boxes().is_empty());
+        // the plate in a vice whose jaws come right up its sides
+        j.machine.vice = true;
+        let (lo, hi) = j.stock_box.unwrap();
+        j.machine.grip = hi[2] - lo[2];
+        let boxes = j.vice_boxes();
+        assert_eq!(boxes.len(), 3);
+        // a jaw in front of the stock and one behind, centred on it, their tops level with its top
+        let mid = (lo[0] + hi[0]) / 2.0;
+        assert_eq!((boxes[0].1[0], boxes[0].2[0], boxes[0].2[1], boxes[0].2[2]), (mid - 75.0, mid + 75.0, lo[1], hi[2]));
+        assert_eq!((boxes[1].1[1], boxes[1].2[1]), (hi[1], hi[1] + 25.0));
+        // the contour runs round the outside of the plate below its top: straight through both jaws
+        let notes = post(&j).notes;
+        assert!(notes.iter().any(|n| n.contains("the tool runs into the vice's front jaw")) && notes.iter().any(|n| n.contains("the vice's back jaw")), "{notes:?}");
+        // the vice is kept out of whether or not the head is modelled
+        let mut bare = j.clone();
+        bare.machine.head_on = false;
+        let notes = post(&bare).notes;
+        assert!(notes.iter().any(|n| n.contains("the tool runs into the vice's front jaw")) && !notes.iter().any(|n| n.contains("spindle") || n.contains("too short") || n.contains("too long")), "{notes:?}");
+        // gripped lower than the cut goes, the tool passes over them
+        j.machine.grip = (hi[2] - lo[2] - j.ops[0].depth - 1.0).max(0.5);
+        let notes = post(&j).notes;
+        assert!(!notes.iter().any(|n| n.contains("jaw")), "{notes:?}");
+        // ---- changing tools: a long tool, and a changer that wants 80 mm of room under it
+        let mut k = on_a_machine();
+        k.machine.travel[2] = 200.0;
+        k.machine.change_gap = 80.0;
+        assert!(post(&k).notes.is_empty(), "{:?}", post(&k).notes);
+        // 185 mm from tip to nose: with Z at the top of its travel the tip is 65 mm above the stock
+        k.ops[0].stickout = 100.0;
+        k.ops[0].holder_len = 85.0;
+        let notes = post(&k).notes;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("T1 cannot be changed over the work") && notes[0].contains("65.0 mm above the stock") && notes[0].contains("less than the 80 mm"), "{notes:?}");
+        // a tall clamp is nearer still, and is what is named
+        k.clamps.push(Clamp { name: "Tower".into(), at: [300.0, 300.0], size: [20.0, 20.0], height: 30.0, ..Default::default() });
+        assert!(post(&k).notes.iter().any(|n| n.contains("35.0 mm above Tower")), "{:?}", post(&k).notes);
+        // a changer that needs less room is content
+        k.clamps.clear();
+        k.machine.change_gap = 50.0;
+        assert!(post(&k).notes.is_empty(), "{:?}", post(&k).notes);
+        // the table can be bigger than the travel
+        assert_eq!(k.table_box().map(|t| (t.1[0] - t.0[0], t.1[1] - t.0[1])), Some((500.0, 300.0)));
+        k.machine.table = [700.0, 320.0];
+        let (tlo, thi) = k.table_box().unwrap();
+        let (elo, ehi) = k.envelope().unwrap();
+        assert_eq!((thi[0] - tlo[0], thi[1] - tlo[1]), (700.0, 320.0));
+        assert!((tlo[0] + thi[0] - elo[0] - ehi[0]).abs() < 1e-9 && (tlo[1] + thi[1] - elo[1] - ehi[1]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_head_touches_only_what_it_overlaps() {
+        let m = Machine::default();
+        let held = machine::Held { gauge: 80.0, holder: Some((30.0, 20.0)), known: true, tool_r: 3.0 };
+        let things = vec![machine::Obstacle { name: "block".into(), lo: [100.0, 0.0], hi: [140.0, 40.0], top: 50.0, tool_too: false, bottom: 0.0 }];
+        // well clear above
+        assert_eq!(m.touching([120.0, 20.0, 60.0], &held, &things), None);
+        // the tool is down beside it: the holder starts at Z40, below the block's top, 15 mm from its side
+        assert_eq!(m.touching([85.0, 20.0, 10.0], &held, &things), Some((machine::Part::Holder, 0)));
+        // 25 mm from its side the 20 mm holder misses; the nose (45 radius) is above the top at Z90
+        assert_eq!(m.touching([75.0, 20.0, 10.0], &held, &things), None);
+        // lower still, the nose comes down beside it
+        assert_eq!(m.touching([60.0, 20.0, -35.0], &held, &things), Some((machine::Part::Nose, 0)));
+        // the head casting reaches back over a block behind the spindle
+        let behind = vec![machine::Obstacle { name: "post".into(), lo: [-10.0, 150.0], hi: [10.0, 170.0], top: 200.0, tool_too: false, bottom: 0.0 }];
+        assert_eq!(m.touching([0.0, 0.0, 10.0], &held, &behind), Some((machine::Part::Head, 0)));
+        assert_eq!(m.touching([0.0, 0.0, 70.0], &held, &behind), None);
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::output::*;
+    use super::*;
+    use crate::gcode::reference::Dialect;
+
+    fn job() -> Job {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]], closed: true });
+        g.holes.push(Hole { at: [10.0, 10.0], diameter: 5.0, chain: None });
+        g.holes.push(Hole { at: [50.0, 30.0], diameter: 5.0, chain: None });
+        let mut j = Job { geometry: g, name: "Bracket <A>".into(), ..Default::default() };
+        j.place();
+        j.ops = vec![Op { chains: vec![0], ..Op::new(OpKind::Contour) }, Op { tool: 2, ..Op::new(OpKind::Drill) }];
+        j
+    }
+
+    fn check(text: &str, dialect: Dialect) -> crate::gcode::Analysis {
+        let a = crate::gcode::analyze(text, &crate::gcode::interp::Options { dialect, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.iter().all(|d| d.severity != crate::gcode::Severity::Error), "{:?}\n{}", a.diagnostics.iter().map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>(), text);
+        a
+    }
+
+    #[test]
+    fn the_default_post_is_unchanged() {
+        let j = job();
+        let text = post(&j).text;
+        assert!(text.starts_with("%\nO1000 (BRACKET <A>)\n"));
+        assert!(text.contains("T2 M6") && text.contains("G43 H2") && text.contains("G98 G83") && text.contains("G91 G28 Z0.") && text.ends_with("M30\n%\n"));
+    }
+
+    #[test]
+    fn each_control_gets_its_own_program() {
+        let mut j = job();
+        let fanuc = check(&post(&j).text, Dialect::Fanuc);
+        // LinuxCNC: no O word (that is a subroutine there), home through G53
+        j.post = PostConfig::preset(Control::LinuxCnc);
+        let text = post(&j).text;
+        assert!(!text.contains('%') && !text.lines().any(|l| l.starts_with('O')) && text.contains("( PROGRAM 1000 BRACKET <A> )"));
+        assert!(text.contains("G53 G0 Z0.") && !text.contains("G28") && text.contains("G98 G83"));
+        let linux = check(&text, Dialect::LinuxCnc);
+        // Grbl: no tool changer, no stored lengths, no drilling cycles
+        j.post = PostConfig::preset(Control::Grbl);
+        let text = post(&j).text;
+        assert!(!text.contains("M6") && !text.contains("G43") && !text.contains("G83") && !text.contains("G81") && !text.contains("G80\n"), "{text}");
+        assert!(text.contains("M0 ( CHANGE TO TOOL 2 )") && text.contains("G53 G0 Z0."));
+        let grbl = check(&text, Dialect::Grbl);
+        // the same cuts, whichever way they are written
+        for other in [&linux, &grbl] {
+            let (a, b) = (fanuc.stats.cut_bounds.unwrap(), other.stats.cut_bounds.unwrap());
+            for k in 0..3 {
+                assert!((a.0[k] - b.0[k]).abs() < 1e-6 && (a.1[k] - b.1[k]).abs() < 1e-6, "{a:?} {b:?}");
+            }
+        }
+        // the pecks are written out: down in steps of 2.5 to 10, clear between each
+        // (two plunges for the contour's two depths, four pecks in each of two holes)
+        assert_eq!(text.lines().filter(|l| l.starts_with("G1 Z-")).count(), 2 + 2 * 4);
+    }
+
+    /// With Next tool on, each tool change is followed by a call for the tool that comes after it, and the
+    /// last by a call for the first, so that the changer is never waited for.
+    #[test]
+    fn the_next_tool_is_called_up_after_each_change() {
+        let mut j = Job::default();
+        j.geometry.chains.push(Chain { pts: vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]], closed: true, ..Default::default() });
+        j.geometry.holes.push(Hole { at: [30.0, 20.0], diameter: 5.0, chain: None });
+        j.place();
+        j.ops.push(Op { tool: 1, ..Op::new(OpKind::Contour) });
+        j.ops.push(Op { tool: 1, name: "Again".into(), ..Op::new(OpKind::Contour) });
+        j.ops.push(Op { tool: 2, diameter: 5.0, ..Op::new(OpKind::Drill) });
+        j.ops.push(Op { tool: 3, diameter: 8.0, name: "Pocket".into(), ..Op::new(OpKind::Pocket) });
+        // off, as it is to begin with: no tool is called by itself
+        let plain = post(&j).text;
+        assert!(!plain.lines().any(|l| l.starts_with('T') && !l.contains("M6")), "{plain}");
+        j.post.next_tool = true;
+        let text = post(&j).text;
+        let calls: Vec<&str> = text.lines().filter(|l| l.starts_with('T')).map(|l| l.split(" (").next().unwrap()).collect();
+        // T1 goes in and T2 is made ready; T2 goes in and T3 is made ready; T3 goes in and T1 is made ready for the next part
+        assert_eq!(calls, vec!["T1 M6", "T2", "T2 M6", "T3", "T3 M6", "T1"], "{text}");
+        assert!(text.contains("T2 ( NEXT TOOL, MADE READY )"));
+        // the checker has nothing to say of it
+        let a = crate::gcode::analyze(&text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.iter().all(|d| d.severity != crate::gcode::Severity::Error && !d.message.contains("tool")), "{:?}", a.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>());
+        // one tool only: there is no next tool to call
+        j.ops.truncate(2);
+        assert!(!post(&j).text.lines().any(|l| l.starts_with('T') && !l.contains("M6")));
+        // and with no changer there is nothing to make ready
+        j.ops.push(Op { tool: 2, diameter: 5.0, ..Op::new(OpKind::Drill) });
+        j.post.tool_changer = false;
+        assert!(!post(&j).text.lines().any(|l| l.starts_with('T')));
+    }
+
+    #[test]
+    fn options_change_the_writing_not_the_cut() {
+        let mut j = job();
+        let plain = check(&post(&j).text, Dialect::Fanuc);
+        j.post.line_numbers = true;
+        j.post.comments = false;
+        let text = post(&j).text;
+        assert!(!text.contains('(') || text.lines().all(|l| !l.starts_with('(')));
+        assert!(text.lines().filter(|l| l.starts_with('N')).count() > 20 && text.contains("N10 "));
+        // in inches: G20, everything 25.4 times smaller
+        j.post = PostConfig { inch: true, ..PostConfig::default() };
+        let text = post(&j).text;
+        assert!(text.contains("G20") && !text.contains("G21"));
+        assert!(text.contains("TOOL DIA. - 0.2362"));
+        let inch = check(&text, Dialect::Fanuc);
+        let (a, b) = (plain.stats.cut_bounds.unwrap(), inch.stats.cut_bounds.unwrap());
+        for k in 0..3 {
+            // (the checker reports in millimetres whatever the program is in)
+            assert!((a.0[k] - b.0[k]).abs() < 0.02 && (a.1[k] - b.1[k]).abs() < 0.02, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn feeds_and_speeds_follow_the_material_and_the_tool() {
+        let alu = &MATERIALS[0];
+        let steel = MATERIALS.iter().find(|m| m.name == "Mild steel").unwrap();
+        let op = Op::new(OpKind::Contour);
+        // 6 mm carbide in aluminium wants 15900 rpm: the spindle's 10000 is the limit
+        let (rpm, feed, plunge) = suggest(&op, alu, 10000.0);
+        assert_eq!(rpm, 10000.0);
+        assert!((feed - 10000.0 * 2.0 * 0.06 * 0.6).abs() < 10.0 && (plunge - feed * 0.3).abs() < 1.0, "{feed} {plunge}");
+        // a faster spindle is used
+        assert_eq!(suggest(&op, alu, 24000.0).0, 15900.0);
+        // steel is slower in every way; so is a high-speed steel tool; more flutes feed faster
+        let (srpm, sfeed, _) = suggest(&op, steel, 10000.0);
+        assert!(srpm < rpm && sfeed < feed);
+        assert!(suggest(&Op { carbide: false, ..op.clone() }, steel, 10000.0).0 < srpm);
+        assert!(suggest(&Op { flutes: 4, ..op.clone() }, steel, 10000.0).1 > sfeed * 1.9);
+        // a drill is fed by the turn
+        let (drpm, dfeed, _) = suggest(&Op::new(OpKind::Drill), steel, 10000.0);
+        assert!(drpm < srpm && (dfeed / drpm - 5.0 * 0.02 * 0.8).abs() < 0.01, "{drpm} {dfeed}");
+    }
+
+    #[test]
+    fn the_setup_sheet_lists_what_the_machinist_needs() {
+        let mut j = job();
+        j.material = 3;
+        j.clamps.push(Clamp { name: "Left clamp".into(), at: [-35.0, 10.0], size: [20.0, 20.0], height: 15.0, ..Default::default() });
+        j.ops[0].flute_len = 3.0;
+        j.add_setup();
+        j.ops = vec![Op::new(OpKind::Face)];
+        j.activate(0);
+        let before = j.clone();
+        let html = setup_sheet(&j);
+        // nothing about the job is changed by writing its sheet
+        assert_eq!(j.setup_name, before.setup_name);
+        assert_eq!(j.ops, before.ops);
+        // the name is made safe for the page, both setups are there, each with its program
+        assert!(html.contains("Bracket &lt;A&gt;") && !html.contains("Bracket <A>"));
+        assert!(html.contains("Setup 1 &middot; program O1000") && html.contains("Setup 2 &middot; program O1001"));
+        // tools, with the one that is too short flagged; toolpaths; the clamp; the material
+        assert!(html.contains("<td>T1</td><td>6 mm end mill</td>") && html.contains("<td>T2</td><td>5 mm drill</td>"));
+        assert!(html.contains("&#9888;"));
+        assert!(html.contains("Left clamp") && html.contains("Mild steel") && html.contains("G55"));
+        assert!(html.contains("cutting length"), "the warning from the post is carried onto the sheet");
+        assert!(html.matches("<svg").count() == 2 && html.contains("X0 Y0"));
+        // each tool's offsets, its kind, how long it cuts for, and how far it has to reach
+        assert!(html.contains("<th>Offsets</th>") && html.contains("<td>H1</td>") && html.contains("<td>H2</td>") && html.contains("end mill") && html.contains("Cutting time"));
+        assert!(html.contains("Tool changes") && html.contains("Program lines") && html.contains("Checked by"));
+        // with no tool life given, none is reported; given one, how much of it a part uses and how many parts it lasts
+        assert!(!html.contains("Life used"));
+        let mut long = j.clone();
+        long.tool_life = 30.0;
+        let with_life = setup_sheet(&long);
+        assert!(with_life.contains("Life used") && with_life.contains("% &middot;") && with_life.contains("parts"), "{}", &with_life[with_life.find("<h3>Tools").unwrap()..][..1500]);
+        // a tool that would be worn out before the part is done is flagged
+        long.tool_life = 0.001;
+        assert!(setup_sheet(&long).contains("worn out"));
+        // timed with the machine's acceleration, the job takes longer and the sheet says so
+        let mut slow = j.clone();
+        slow.machine.motion = crate::gcode::timing::Motion { on: true, accel: 300.0, rapid: 5000.0, corner: 0.01 };
+        assert_eq!(slow.motion(), slow.machine.motion);
+        let sheet = setup_sheet(&slow);
+        assert!(sheet.contains("(with acceleration)") && !html.contains("(with acceleration)"));
+        let run = |h: &str| h.split("<b>Run time</b>").nth(1).unwrap().split("</div>").next().unwrap().to_string();
+        assert_ne!(run(&sheet).replace(" (with acceleration)", ""), run(&html));
+        // a tool's own life counts in place of the job's: for that tool only
+        let mut own = j.clone();
+        assert!(own.ops.len() >= 2 && own.ops[0].tool != own.ops[1].tool, "the sample job needs two tools");
+        let (first, second) = (own.ops[0].tool, own.ops[1].tool);
+        own.ops[0].tool_life = 45.0;
+        assert_eq!((own.life_of(first), own.life_of(second)), (45.0, 0.0));
+        let sheet = setup_sheet(&own);
+        assert!(sheet.contains("<th class=\"n\">Tool life</th>") && sheet.contains("<td class=\"n\">45 min 00 s</td>") && sheet.contains("not given"), "{}", &sheet[sheet.find("<h3>Tools").unwrap()..][..2500]);
+        own.tool_life = 90.0;
+        assert_eq!((own.life_of(first), own.life_of(second)), (45.0, 90.0));
+        let sheet = setup_sheet(&own);
+        assert!(sheet.contains("45 min 00 s") && sheet.contains("1 h 30 min") && !sheet.contains("not given"));
+        // a short life on one tool wears out that tool alone
+        own.ops[0].tool_life = 0.001;
+        let sheet = setup_sheet(&own);
+        assert_eq!(sheet.matches("would be worn out").count(), 1);
+        assert!(sheet.contains(&format!("T{first} would be worn out")));
+        // a toolpath switched off does not speak for its tool
+        own.ops[0].enabled = false;
+        assert_eq!(own.life_of(first), 90.0);
+        // a contour left to the control's compensation needs its D offset set as well
+        let mut comp = j.clone();
+        comp.ops[0].comp = CutComp::Control;
+        comp.ops[0].side = Side::Outside;
+        if comp.ops[0].kind == OpKind::Contour {
+            assert!(setup_sheet(&comp).contains("H1, D1"));
+        }
+        // every tag opened is closed
+        for tag in ["table", "svg", "div", "h2", "h3"] {
+            assert_eq!(html.matches(&format!("<{}", tag)).count(), html.matches(&format!("</{}>", tag)).count(), "{tag}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rotary_tests {
+    use super::*;
+    use crate::gcode::interp::rot_apply;
+
+    fn check(text: &str) -> crate::gcode::Analysis {
+        let a = crate::gcode::analyze(text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.iter().all(|d| d.severity != crate::gcode::Severity::Error), "{:?}", a.diagnostics.iter().take(5).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        a
+    }
+
+    /// A square bar 20 x 20, 40 long, lying along X with the axis through its middle.
+    fn bar() -> Job {
+        let v = |x: f32, y: f32, z: f32| [x * 40.0, y * 20.0 - 10.0, z * 20.0 - 10.0];
+        let c = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(1.0, 1.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0), v(1.0, 0.0, 1.0), v(1.0, 1.0, 1.0), v(0.0, 1.0, 1.0)];
+        let mut m = mesh::Mesh::default();
+        for q in [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+            m.tris.push([c[q[0]], c[q[1]], c[q[2]]]);
+            m.tris.push([c[q[0]], c[q[2]], c[q[3]]]);
+        }
+        let mut j = Job { geometry: mesh::geometry(m), ..Default::default() };
+        j.place();
+        j
+    }
+
+    #[test]
+    fn the_leaning_head_is_checked_against_the_part_and_its_clamps() {
+        use super::machine::{Held, Obstacle, Part};
+        let m = Machine::default();
+        // a tool 100 mm from tip to nose, its holder the last 70 of that and 20 mm in radius
+        let held = Held { gauge: 100.0, holder: Some((30.0, 20.0)), known: true, tool_r: 3.0 };
+        // a post standing beside the work, from 90 to 110 mm away along Y, 60 tall
+        let post_ = vec![Obstacle { name: "post".into(), lo: [-10.0, 90.0], hi: [10.0, 110.0], top: 60.0, tool_too: false, bottom: 0.0 }];
+        // upright over the origin: nothing of the head is near it
+        assert_eq!(m.touching_tilted([0.0, 0.0, 10.0], [0.0, 0.0, 1.0], &held, &post_, None), None);
+        // leant right over towards it, the tool's axis along Y at 40 mm up: the holder reaches from Y30 to Y100, into the post
+        assert_eq!(m.touching_tilted([0.0, 0.0, 40.0], [0.0, 1.0, 0.0], &held, &post_, None), Some((Part::Holder, Some(0))));
+        // at 90 mm up the holder passes over the post, but the nose behind it, 45 mm in radius, comes down onto it
+        assert_eq!(m.touching_tilted([0.0, 0.0, 90.0], [0.0, 1.0, 0.0], &held, &post_, None), Some((Part::Nose, Some(0))));
+        // from well above everything, nothing does
+        assert_eq!(m.touching_tilted([0.0, 0.0, 260.0], [0.0, 1.0, 0.0], &held, &post_, None), None);
+        // leant the other way it is nowhere near
+        assert_eq!(m.touching_tilted([0.0, 0.0, 40.0], [0.0, -1.0, 0.0], &held, &post_, None), None);
+        // with no holder given it is the nose that gets there
+        let stub = Held { gauge: 60.0, holder: None, known: true, tool_r: 3.0 };
+        assert_eq!(m.touching_tilted([0.0, 0.0, 40.0], [0.0, 1.0, 0.0], &stub, &post_, None), Some((Part::Nose, Some(0))));
+        // a thin pin that would slip between the places looked at is still found, inside the head
+        let pin = vec![Obstacle { name: "pin".into(), lo: [-1.0, 199.0], hi: [1.0, 201.0], top: 41.0, tool_too: false, bottom: 39.0 }];
+        assert_eq!(m.touching_tilted([0.0, 0.0, 40.0], [0.0, 1.0, 0.0], &held, &pin, None), Some((Part::Head, Some(0))));
+        // ---- on a 5-axis job: a tool leant at 60 degrees over the square bar, with a holder that is all too fat
+        let mut j = bar();
+        j.rotary = RotaryAxes::Five;
+        j.machine = Machine { on: true, head_on: true, travel: [600.0, 500.0, 500.0], stock_at: [250.0, 200.0], raise: 150.0, ..Default::default() };
+        // (the toolpath is given no holder to keep off the model itself: this is the machine's check alone)
+        j.ops = vec![Op { tilt_a: 60.0, step_over: 0.5, ..Op::new(OpKind::Surface) }];
+        // the tool comes at the bar from the -Y side, leaning 60 degrees; a strap stands on that side of it.
+        // With a tool taken as only 15 mm long, the spindle nose, 90 mm across, is in the strap
+        j.clamps.push(Clamp { name: "Strap".into(), at: [10.0, -60.0], size: [20.0, 30.0], height: 20.0, ..Default::default() });
+        j.machine.tool_len = 15.0;
+        let p = post(&j);
+        check(&p.text);
+        assert!(p.notes.iter().any(|n| n.contains("with T1 leaning (A60 C0) the spindle nose runs into Strap") && n.contains("taken as 15 mm")), "{:?}", p.notes);
+        // and where so short a tool reaches over the bar's far edge, the nose is down on the bar itself
+        assert!(p.notes.iter().any(|n| n.contains("the spindle nose runs into the part")), "{:?}", p.notes);
+        // one 200 mm long holds the nose well clear
+        j.machine.tool_len = 200.0;
+        let p = post(&j);
+        assert!(!p.notes.iter().any(|n| n.contains("leaning")), "{:?}", p.notes);
+        // and with the head not modelled nothing is said of it either way
+        j.machine.tool_len = 15.0;
+        j.machine.head_on = false;
+        assert!(!post(&j).notes.iter().any(|n| n.contains("leaning")));
+    }
+
+    #[test]
+    fn the_tool_frame_agrees_with_the_way_programs_are_read() {
+        // the tool's own up, carried onto the part, is the direction the viewer gives the tool
+        for (a, c) in [(0.0, 0.0), (90.0, 0.0), (30.0, 120.0), (-45.0, 270.0)] {
+            let (mine, theirs) = (onto_part(a, c, [0.0, 0.0, 1.0]), rot_apply([a, 0.0, c], [0.0, 0.0, 1.0]));
+            for k in 0..3 {
+                assert!((mine[k] - theirs[k]).abs() < 1e-12, "{a} {c}: {mine:?} {theirs:?}");
+            }
+            // and there and back again is where it started
+            let r = tool_frame(a, c);
+            let p = [3.0, -2.0, 5.0];
+            let t = [0, 1, 2].map(|k| r[k][0] * p[0] + r[k][1] * p[1] + r[k][2] * p[2]);
+            let back = onto_part(a, c, t);
+            assert!((0..3).all(|k| (back[k] - p[k]).abs() < 1e-12));
+        }
+    }
+
+    #[test]
+    fn a_toolpath_from_the_side_on_a_four_axis_machine() {
+        let mut j = bar();
+        // (the program as it is without the remarks that say what it was made from: this is about its own lines)
+        j.post.info = false;
+        j.rotary = RotaryAxes::Four;
+        j.ops = vec![Op { step_over: 0.4, tilt_a: 90.0, ..Op::new(OpKind::Surface) }];
+        let p = plan_oriented(&j.ops[0], &j, None);
+        assert!(p.note.is_none() && p.paths3.is_empty() && !p.paths5.is_empty(), "{:?}", p.note);
+        // in the tool's frame the bar is the same square: its top is 10 above the axis
+        assert!(p.paths5.iter().flatten().all(|q| q[3] == 90.0 && q[4] == 0.0));
+        // (a straight pass is kept as its two ends: look at the moves that cross the bar)
+        let over_bar: Vec<&[[f64; 5]]> = p.paths5.iter().flat_map(|path| path.windows(2)).filter(|w| w[0][1].abs() < 5.0 && w[0][1] == w[1][1] && w[0][0].min(w[1][0]) < 5.0 && w[0][0].max(w[1][0]) > 35.0).collect();
+        assert!(!over_bar.is_empty() && over_bar.iter().all(|w| (w[0][2] - 10.0).abs() < 0.02 && (w[1][2] - 10.0).abs() < 0.02), "{:?}", over_bar.first());
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        // the part is turned once, up where it has room (it swings 14.1 mm), and squared up at the end
+        assert!(posted.text.contains("G0 A90.\n") && posted.text.contains("G0 A0.\n") && !posted.text.contains("G43.4") && !posted.text.lines().any(|l| !l.starts_with('(') && l.contains(" C")));
+        let a = check(&posted.text);
+        assert!(a.stats.rotary_used[0] && !a.stats.tcp);
+        // without rotary axes the tilt is ignored: an ordinary pass from above
+        j.rotary = RotaryAxes::None;
+        assert!(plan_oriented(&j.ops[0], &j, None).paths5.is_empty());
+        assert!(!post(&j).text.contains(" A"));
+    }
+
+    #[test]
+    fn a_toolpath_from_any_side_on_a_five_axis_machine() {
+        let mut j = bar();
+        j.rotary = RotaryAxes::Five;
+        j.ops = vec![Op { step_over: 0.4, tilt_a: 90.0, turn_c: 180.0, ..Op::new(OpKind::Surface) }];
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        assert!(posted.text.contains("G43.4 H1") && posted.text.contains("G0 A90. C180."), "{}", posted.text.lines().take(14).collect::<Vec<_>>().join("\n"));
+        let a = check(&posted.text);
+        assert!(a.stats.tcp);
+        // the tool comes from +Y: on the part, its cutting moves over the bar are on the face at Y = 10
+        let dir = rot_apply([90.0, 0.0, 180.0], [0.0, 0.0, 1.0]);
+        assert!((dir[1] - 1.0).abs() < 1e-9);
+        let cuts: Vec<([f64; 3], [f64; 3])> = a.segments.iter().filter(|s| s.kind != crate::gcode::interp::MoveKind::Rapid && s.from[2].abs() < 5.0 && (s.from[2] - s.to[2]).abs() < 1e-6 && s.from[0].min(s.to[0]) < 5.0 && s.from[0].max(s.to[0]) > 35.0).map(|s| (s.from, s.to)).collect();
+        assert!(!cuts.is_empty() && cuts.iter().all(|(p, q)| (p[1] - 10.0).abs() < 0.02 && (q[1] - 10.0).abs() < 0.02), "{:?}", cuts.first());
+    }
+
+    #[test]
+    fn a_rotary_toolpath_follows_the_bar_round() {
+        let mut j = bar();
+        j.rotary = RotaryAxes::Four;
+        let op = Op::new(OpKind::Rotary);
+        let p = plan_oriented(&op, &j, None);
+        assert!(p.note.is_none(), "{:?}", p.note);
+        // rings: the tool always over the axis, going once round at each station
+        assert!(p.paths5.iter().flatten().all(|q| q[1] == 0.0));
+        let ring = &p.paths5[p.paths5.len() / 2];
+        assert!((ring[0][3] - ring[ring.len() - 1][3]).abs() == 360.0);
+        // over a flat of the bar the tip is 10 out; at a corner, where the ball rolls over the edge, 14.1
+        let (near, far) = (ring.iter().map(|q| q[2]).fold(f64::MAX, f64::min), ring.iter().map(|q| q[2]).fold(f64::MIN, f64::max));
+        assert!((near - 10.0).abs() < 0.05 && (far - 200f64.sqrt()).abs() < 0.2, "{near} {far}");
+        // travel between rings is outside the swing of the bar
+        assert!(p.retract5 > 14.2);
+        // in lines along the axis instead: one for each step round
+        let lines = plan_oriented(&Op { along_axis: true, ..op.clone() }, &j, None);
+        assert!(lines.paths5.len() > 20 && lines.paths5.iter().all(|l| l.iter().all(|q| q[3] == l[0][3])));
+        // posted for either kind of machine, the program reads clean
+        j.ops = vec![op.clone()];
+        let four = post(&j);
+        assert!(four.notes.is_empty(), "{:?}", four.notes);
+        let a = check(&four.text);
+        assert!(a.stats.rotary_used[0] && a.stats.rotary_range[0].1 >= 359.0);
+        j.rotary = RotaryAxes::Five;
+        assert!(check(&post(&j).text).stats.tcp);
+        // and it needs both a model and rotary axes
+        j.rotary = RotaryAxes::None;
+        assert!(plan_oriented(&op, &j, None).note.is_some());
+    }
+
+    #[test]
+    fn a_leaning_surface_toolpath_can_be_trochoidal() {
+        let g = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.place();
+        j.rotary = RotaryAxes::Five;
+        let plain = plan_oriented(&Op { step_over: 0.15, ..Op::new(OpKind::Surface) }, &j, None);
+        let op = Op { step_over: 0.15, trochoidal: true, ..Op::new(OpKind::Surface) };
+        let upright = plan_oriented(&op, &j, None);
+        let leaning = plan_oriented(&Op { lean: 20.0, ..op.clone() }, &j, None);
+        assert!(upright.note.is_none() && leaning.note.is_none() && leaning.on_part && leaning.paths3.is_empty());
+        // in circles: across and along in the same move, most of the way
+        let (both, all) = upright.paths3.iter().flat_map(|q| q.windows(2)).fold((0, 0), |n, w| (n.0 + ((w[1][0] - w[0][0]).abs() > 0.02 && (w[1][1] - w[0][1]).abs() > 0.02) as usize, n.1 + 1));
+        assert!(both * 3 > all * 2, "{both} of {all}");
+        // the ball sits on the model at every point, as on a straight pass: never below where it may be
+        let model = j.geometry.model.as_ref().unwrap();
+        let hm = mesh::HeightMap::new(model, 300, 4.0).unwrap();
+        let cutter = op.cutter();
+        // (beside an upright wall a hair to one side is the whole height of the wall, and the two
+        // grids do not line up: so against the lowest it may be within half a millimetre)
+        let may_be = |q: &[f64; 3]| (0..9).map(|o| hm.drop_cutter(q[0] + (o % 3) as f64 * 0.5 - 0.5, q[1] + (o / 3) as f64 * 0.5 - 0.5, &cutter)).fold(f64::MAX, f64::min);
+        assert!(upright.paths3.iter().flatten().all(|q| q[2] >= may_be(q) - 0.3));
+        // and everywhere a straight pass goes, a circle has been close by, at much the same height
+        let pts: Vec<[f64; 3]> = upright.paths3.iter().flatten().copied().collect();
+        for q in plain.paths3.iter().flatten().step_by(7) {
+            assert!(pts.iter().any(|t| (t[0] - q[0]).hypot(t[1] - q[1]) < 1.0), "nothing near {q:?}");
+        }
+        // several times the travel
+        let length = |p: &Vec<Vec<[f64; 3]>>| p.iter().map(|q| q.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>()).sum::<f64>();
+        assert!(length(&upright.paths3) > 2.0 * length(&plain.paths3), "{} {}", length(&upright.paths3), length(&plain.paths3));
+        // leaned: point for point the middle of the ball is where the upright tool put it
+        let (a, b): (Vec<[f64; 3]>, Vec<[f64; 5]>) = (pts, leaning.paths5.into_iter().flatten().collect());
+        assert_eq!(a.len(), b.len());
+        let mut most = 0.0f64;
+        for (u, l) in a.iter().zip(&b) {
+            let d = rot_apply([l[3], 0.0, l[4]], [0.0, 0.0, 1.0]);
+            let centre = [l[0] + 3.0 * d[0], l[1] + 3.0 * d[1], l[2] + 3.0 * d[2]];
+            assert!((centre[0] - u[0]).abs() < 1e-9 && (centre[1] - u[1]).abs() < 1e-9 && (centre[2] - u[2] - 3.0).abs() < 1e-9, "{u:?} {l:?}");
+            most = most.max(l[3]);
+        }
+        assert!((most - 20.0).abs() < 1e-6, "{most}");
+        // and it posts for a 5-axis machine under tool-centre-point control
+        j.ops = vec![Op { lean: 20.0, ..op.clone() }];
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        assert!(check(&posted.text).stats.tcp);
+    }
+
+    #[test]
+    fn rotary_and_tilted_toolpaths_can_be_trochoidal() {
+        // a 20 mm square bar along X, from 0 to 40
+        let mut j = bar();
+        j.rotary = RotaryAxes::Four;
+        let plain = Op::new(OpKind::Rotary);
+        let r = plain.diameter / 2.0;
+        let length = |p: &Plan| p.paths5.iter().map(|q| q.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][2] - w[0][2]).powi(2) + ((w[1][3] - w[0][3]).to_radians() * w[1][2]).powi(2)).sqrt()).sum::<f64>()).sum::<f64>();
+        // how far the middle of the ball is from the bar, with the tool at an angle round it
+        let off_bar = |q: &[f64; 5]| {
+            let (a, c) = (q[3].to_radians(), q[2] + r);
+            let (y, z) = (c * a.sin(), c * a.cos());
+            let (dy, dz) = ((y.abs() - 10.0).max(0.0), (z.abs() - 10.0).max(0.0));
+            if q[0] < 0.0 || q[0] > 40.0 { f64::MAX } else if dy == 0.0 && dz == 0.0 { -(10.0 - y.abs()).min(10.0 - z.abs()) } else { dy.hypot(dz) }
+        };
+        for along_axis in [false, true] {
+            let op = Op { trochoidal: true, step_over: 0.15, along_axis, ..plain.clone() };
+            let p = plan_oriented(&op, &j, None);
+            assert!(p.note.is_none() && !p.paths5.is_empty(), "{:?}", p.note);
+            assert!(p.paths5.iter().flatten().all(|q| q[1] == 0.0 && q[4] == 0.0));
+            // in circles: along the axis and round it in the same move, for most of the way
+            let (both, all) = p.paths5.iter().flat_map(|q| q.windows(2)).fold((0, 0), |n, w| (n.0 + ((w[1][0] - w[0][0]).abs() > 0.02 && (w[1][3] - w[0][3]).abs() > 0.02) as usize, n.1 + 1));
+            assert!(both * 2 > all, "{both} of {all}");
+            // never into the bar: the ball's middle keeps its radius off it
+            let nearest = p.paths5.iter().flatten().map(off_bar).fold(f64::MAX, f64::min);
+            assert!(nearest > r - 0.1, "{nearest}");
+            // and all of it is reached: wherever you look round the bar and along it, the ball has touched nearby
+            let touching: Vec<&[f64; 5]> = p.paths5.iter().flatten().filter(|q| off_bar(q) < r + 0.1).collect();
+            for ix in 0..=8 {
+                for ia in 0..36 {
+                    let (x, a) = (ix as f64 * 5.0, ia as f64 * 10.0);
+                    assert!(touching.iter().any(|q| (q[0] - x).abs() < 1.5 && ((q[3] - a + 180.0).rem_euclid(360.0) - 180.0).abs() < 8.0), "nothing at X{x} A{a} ({along_axis})");
+                }
+            }
+            // several times the travel of plain passes
+            let usual = plan_oriented(&Op { along_axis, ..plain.clone() }, &j, None);
+            assert!(length(&p) > 2.0 * length(&usual), "{} {}", length(&p), length(&usual));
+            // and it posts clean on either kind of machine
+            for rotary in [RotaryAxes::Four, RotaryAxes::Five] {
+                let job = Job { ops: vec![op.clone()], rotary, ..j.clone() };
+                let posted = post(&job);
+                assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+                assert!(check(&posted.text).stats.rotary_used[0]);
+            }
+        }
+        // ---- roughing from the side: the clearing is trochoidal there as it is from above
+        // (from stock 4 mm bigger all round, so there is something to clear)
+        j.stock = StockDef { side: 4.0, top: 4.0, ..Default::default() };
+        j.place();
+        let from_side = |trochoidal: bool| plan_oriented(&Op { trochoidal, step_over: if trochoidal { 0.15 } else { 0.5 }, tilt_a: 90.0, ..Op::new(OpKind::Rough) }, &j, None);
+        let (usual, troch) = (from_side(false), from_side(true));
+        assert!(troch.note.is_none() && troch.paths3.is_empty() && !troch.paths5.is_empty(), "{:?}", troch.note);
+        assert!(troch.paths5.iter().flatten().all(|q| q[3] == 90.0));
+        let flat = |p: &Plan| p.paths5.iter().map(|q| q.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>()).sum::<f64>();
+        assert!(flat(&troch) > 2.0 * flat(&usual), "{} {}", flat(&troch), flat(&usual));
+        // it goes as deep, and no deeper, than the usual passes
+        let low = |p: &Plan| p.paths5.iter().flatten().map(|q| q[2]).fold(f64::MAX, f64::min);
+        assert!((low(&troch) - low(&usual)).abs() < 1e-6, "{} {}", low(&troch), low(&usual));
+    }
+
+    #[test]
+    fn leaning_a_ball_keeps_its_centre_where_it_was() {
+        let g = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.place();
+        j.rotary = RotaryAxes::Five;
+        let upright = plan_oriented(&Op { step_over: 0.3, ..Op::new(OpKind::Surface) }, &j, None);
+        let leaning = plan_oriented(&Op { step_over: 0.3, lean: 20.0, ..Op::new(OpKind::Surface) }, &j, None);
+        assert!(leaning.on_part && leaning.paths3.is_empty());
+        let (a, b): (Vec<[f64; 3]>, Vec<[f64; 5]>) = (upright.paths3.into_iter().flatten().collect(), leaning.paths5.into_iter().flatten().collect());
+        assert_eq!(a.len(), b.len());
+        let mut most = 0.0f64;
+        for (u, l) in a.iter().zip(&b) {
+            // the centre of the ball: 3 mm up the tool from its tip, whichever way the tool points
+            let d = rot_apply([l[3], 0.0, l[4]], [0.0, 0.0, 1.0]);
+            let centre = [l[0] + 3.0 * d[0], l[1] + 3.0 * d[1], l[2] + 3.0 * d[2]];
+            assert!((centre[0] - u[0]).abs() < 1e-9 && (centre[1] - u[1]).abs() < 1e-9 && (centre[2] - u[2] - 3.0).abs() < 1e-9, "{u:?} {l:?}");
+            assert!(l[3] >= 0.0 && l[3] <= 20.0 + 1e-9);
+            most = most.max(l[3]);
+        }
+        // it leans, as far as it is allowed, on the sides of the pyramid, and not at all out on the flat
+        assert!((most - 20.0).abs() < 1e-6);
+        assert!(b.iter().filter(|q| q[0] > 40.0 && q[0] < 55.0 && q[1] > 8.0 && q[1] < 32.0).all(|q| q[3] < 0.5));
+        j.ops = vec![Op { step_over: 0.3, lean: 20.0, ..Op::new(OpKind::Surface) }];
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        assert!(check(&posted.text).stats.tcp);
+        // a flat end mill is not leaned: its end is not a ball
+        assert!(!plan_oriented(&Op { tool_kind: ToolKind::Flat, lean: 20.0, ..Op::new(OpKind::Surface) }, &j, None).on_part);
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+
+    /// How wide a cut the tool takes along a path: walking it in small steps
+    /// over a grid of what is still there, the area newly cleared at each step
+    /// divided by the step is the width of material met. Returns, for every
+    /// step, (length, width).
+    pub(super) fn widths(paths: &[Vec<[f64; 2]>], lo: [f64; 2], hi: [f64; 2], r: f64) -> Vec<(f64, f64)> {
+        let cell = 0.2;
+        let (nx, ny) = (((hi[0] - lo[0]) / cell).ceil() as usize + 1, ((hi[1] - lo[1]) / cell).ceil() as usize + 1);
+        let mut gone = vec![false; nx * ny];
+        let mut out = Vec::new();
+        let take = |c: [f64; 2], gone: &mut Vec<bool>| -> f64 {
+            let mut n = 0;
+            let (i0, i1) = ((((c[0] - r - lo[0]) / cell).floor().max(0.0)) as usize, (((c[0] + r - lo[0]) / cell).ceil() as usize).min(nx - 1));
+            let (j0, j1) = ((((c[1] - r - lo[1]) / cell).floor().max(0.0)) as usize, (((c[1] + r - lo[1]) / cell).ceil() as usize).min(ny - 1));
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    let (x, y) = (lo[0] + i as f64 * cell, lo[1] + j as f64 * cell);
+                    if !gone[j * nx + i] && (x - c[0]).hypot(y - c[1]) <= r {
+                        gone[j * nx + i] = true;
+                        n += 1;
+                    }
+                }
+            }
+            n as f64 * cell * cell
+        };
+        for path in paths {
+            // (the first touch of each path is a plunge, not a cut along)
+            if let Some(start) = path.first() {
+                take(*start, &mut gone);
+            }
+            // every 2 mm of travel: the area cleared in it, over its length. Shorter than that
+            // and the grid's own coarseness shows as width that is not there
+            let (mut run, mut area) = (0.0, 0.0);
+            for w in path.windows(2) {
+                let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                let n = ((len / 0.2).ceil() as usize).max(1);
+                for s in 1..=n {
+                    let t = s as f64 / n as f64;
+                    area += take([w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t], &mut gone);
+                    run += len / n as f64;
+                    if run >= 2.0 {
+                        out.push((run, area / run));
+                        (run, area) = (0.0, 0.0);
+                    }
+                }
+            }
+            if run > 0.5 {
+                out.push((run, area / run));
+            }
+        }
+        out
+    }
+
+    fn pocket_job() -> (Geometry, Op) {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]], closed: true });
+        (g, Op { chains: vec![0], ..Op::new(OpKind::Pocket) })
+    }
+
+    /// The paths of a pocket at its first depth, as flat lines.
+    fn flat(p: &Plan) -> Vec<Vec<[f64; 2]>> {
+        if !p.paths.is_empty() {
+            p.paths.iter().map(|q| { let mut v = q.pts.clone(); if q.closed { v.push(v[0]); } v }).collect()
+        } else {
+            p.paths3.iter().map(|q| q.iter().filter(|c| (c[2] + 2.5).abs() < 1e-6).map(|c| [c[0], c[1]]).collect::<Vec<_>>()).filter(|v: &Vec<[f64; 2]>| v.len() > 1).collect()
+        }
+    }
+
+    /// The share of the travel on which the cut is wider than `times` the stepover.
+    fn share_wider(w: &[(f64, f64)], times: f64, step: f64) -> f64 {
+        w.iter().filter(|x| x.1 > times * step).map(|x| x.0).sum::<f64>() / w.iter().map(|x| x.0).sum::<f64>()
+    }
+
+    #[test]
+    fn a_trochoidal_slot_never_cuts_the_tools_full_width() {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[10.0, 20.0], [40.0, 20.0], [40.0, 35.0]], closed: false });
+        let plain = Op { chains: vec![0], side: Side::On, depth: 2.5, step_down: 2.5, ..Op::new(OpKind::Contour) };
+        let op = Op { slot_width: 10.0, step_over: 0.15, ..plain.clone() };
+        let (a, b) = (plan(&plain, &g), plan(&op, &g));
+        assert!(b.note.is_none() && b.warnings.is_empty() && b.paths.is_empty() && b.paths3.len() == 1, "{:?} {:?}", b.note, b.warnings);
+        let path = &b.paths3[0];
+        // the middle of the tool stays within 2 mm of the line: a 10 mm slot with a 6 mm tool
+        let from_line = |q: &[f64; 3]| seg_dist2([q[0], q[1]], [10.0, 20.0], [40.0, 20.0]).min(seg_dist2([q[0], q[1]], [40.0, 20.0], [40.0, 35.0])).sqrt();
+        assert!(path.iter().all(|q| from_line(q) < 2.0 + 0.05), "{}", path.iter().map(from_line).fold(0.0, f64::max));
+        // down a spiral: going round while losing height, never straight down
+        assert!(path[0][2] == 0.0 && path.windows(2).all(|w| w[1][2] <= w[0][2] && (w[1][2] == w[0][2] || (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 0.1)));
+        assert!(path.iter().any(|q| (q[2] + 2.5).abs() < 1e-9) && path.iter().all(|q| q[2] >= -2.5 - 1e-9));
+        // once down, the cut is a thin crescent, where the plain slot is the tool's width all the way
+        let (wa, wb) = (widths(&flat(&a), [0.0, 10.0], [50.0, 45.0], 3.0), widths(&flat(&b), [0.0, 10.0], [50.0, 45.0], 3.0));
+        let travel = |w: &[(f64, f64)]| w.iter().map(|x| x.0).sum::<f64>();
+        let wide = |w: &[(f64, f64)]| w.iter().filter(|x| x.1 > 2.0).map(|x| x.0).sum::<f64>() / travel(w);
+        assert!(wide(&wa) > 0.9, "{}", wide(&wa));
+        // (the first circle at depth runs in the groove the spiral left, so nothing here is wide)
+        assert!(wide(&wb) < 0.03, "{}", wide(&wb));
+        // and the slot is cleared: everywhere within 5 mm of the line is under the tool at some time
+        let down: Vec<[f64; 2]> = path.iter().filter(|q| q[2] < -2.49).map(|q| [q[0], q[1]]).collect();
+        for j in 0..70 {
+            for i in 0..100 {
+                let q = [i as f64 * 0.5, 10.0 + j as f64 * 0.5, 0.0];
+                if from_line(&q) < 4.9 {
+                    assert!(down.windows(2).any(|w| seg_dist2([q[0], q[1]], w[0], w[1]) <= 9.0), "{q:?} is left standing");
+                }
+            }
+        }
+        // it posts as arcs and runs clean
+        let job = Job { geometry: g.clone(), ops: vec![op.clone()], arcs: true, ..Default::default() };
+        let posted = post(&job);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        let an = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(an.diagnostics.is_empty(), "{:?}", an.diagnostics.iter().take(4).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        assert!(posted.text.lines().filter(|l| l.contains("G3")).count() > 20, "{}", posted.text.lines().count());
+        // too wide for the tool: cut as wide as it can be, and said so
+        let p = plan(&Op { slot_width: 20.0, ..op.clone() }, &g);
+        assert!(p.warnings.len() == 1 && p.paths3[0].iter().all(|q| from_line(q) < 2.7 + 0.05), "{:?}", p.warnings);
+        // a closed line gets a wall pass on both sides
+        g.chains.push(Chain { pts: vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]], closed: true });
+        let p = plan(&Op { chains: vec![1], ..op.clone() }, &g);
+        let xs = |x: f64| p.paths3[0].iter().filter(|q| (q[0] - x).abs() < 0.06 && q[2] < -2.4).count();
+        assert!(xs(-2.0) > 1 && xs(2.0) > 1, "{} {}", xs(-2.0), xs(2.0));
+    }
+
+    #[test]
+    fn a_trochoidal_pocket_takes_only_thin_cuts() {
+        let (g, op) = pocket_job();
+        let offset = plan(&op, &g);
+        let adaptive = plan(&Op { adaptive: true, ..op.clone() }, &g);
+        let troch = plan(&Op { trochoidal: true, step_over: 0.15, ..op.clone() }, &g);
+        assert!(troch.note.is_none() && troch.paths.is_empty(), "{:?}", troch.note);
+        assert!(troch.paths3.iter().flatten().all(|q| q[0] > 2.9 && q[0] < 57.1 && q[1] > 2.9 && q[1] < 37.1));
+        let (wo, wa, wt) = (widths(&flat(&offset), [-1.0, -1.0], [61.0, 41.0], 3.0), widths(&flat(&adaptive), [-1.0, -1.0], [61.0, 41.0], 3.0), widths(&flat(&troch), [-1.0, -1.0], [61.0, 41.0], 3.0));
+        let cleared = |w: &[(f64, f64)]| w.iter().map(|x| x.0 * x.1).sum::<f64>();
+        let travel = |w: &[(f64, f64)]| w.iter().map(|x| x.0).sum::<f64>();
+        // a cut wider than 2 mm, with 0.9 mm a circle: most of the way for the others, hardly ever here
+        assert!(share_wider(&wt, 2.0, 1.0) < 0.03 && share_wider(&wa, 2.0, 1.0) > 0.5 && share_wider(&wo, 2.0, 1.0) > 0.9, "{} {} {}", share_wider(&wt, 2.0, 1.0), share_wider(&wa, 2.0, 1.0), share_wider(&wo, 2.0, 1.0));
+        // at the price of several times the travel, without lifting more than once a depth
+        assert!(travel(&wt) > 5.0 * travel(&wa) && troch.paths3.len() <= 4, "{} {}", travel(&wt), troch.paths3.len());
+        assert!(cleared(&wt) > cleared(&wo) * 0.99, "{} {}", cleared(&wt), cleared(&wo));
+    }
+
+    #[test]
+    fn rest_roughing_can_clear_adaptively_and_trochoidally() {
+        let g = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.stock = StockDef { side: 4.0, top: 1.0, ..Default::default() };
+        j.place();
+        let (lo, hi) = j.stock_box.unwrap();
+        let cut = |stock: &mut crate::stock::Stock, p: &Plan, d: f64| {
+            for path in &p.paths3 {
+                for w in path.windows(2) {
+                    stock.cut(w[0], w[1], crate::stock::ToolShape::flat(d), false);
+                }
+            }
+        };
+        // a 16 mm tool first, which cannot get into the 10 mm hole; then a 4 mm one for what it left
+        let big = plan(&Op { diameter: 16.0, ..Op::new(OpKind::Rough) }, &j.geometry);
+        let run = |adaptive: bool, trochoidal: bool| {
+            let p = plan(&Op { diameter: 4.0, rest_tool: 16.0, adaptive, trochoidal, step_over: if trochoidal { 0.15 } else { 0.5 }, ..Op::new(OpKind::Rough) }, &j.geometry);
+            assert!(p.note.is_none(), "{:?}", p.note);
+            let mut stock = crate::stock::Stock::new([lo[0], lo[1]], [hi[0], hi[1]], hi[2], lo[2], 240);
+            cut(&mut stock, &big, 16.0);
+            let before = stock.removed_volume();
+            cut(&mut stock, &p, 4.0);
+            let length: f64 = p.paths3.iter().map(|q| q.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>()).sum();
+            (stock.removed_volume() - before, stock, length, p.paths3.len())
+        };
+        let (usual, _, usual_len, usual_n) = run(false, false);
+        assert!(usual > 300.0, "{usual}");
+        for (adaptive, trochoidal) in [(true, false), (false, true)] {
+            let (took, stock, len, n) = run(adaptive, trochoidal);
+            // as much comes off as with the usual passes, near enough
+            assert!(took > 0.93 * usual, "{took} {usual}");
+            // with fewer lifts; adaptive in less travel than the usual passes, trochoidal in more
+            assert!(n < usual_n && (len < usual_len) == adaptive, "{n} {usual_n} {len} {usual_len}");
+            // and never into the model
+            let hm = mesh::HeightMap::on_grid(j.geometry.model.as_ref().unwrap(), stock.origin, stock.cell, stock.nx, stock.ny);
+            let deepest = (0..stock.nx * stock.ny).filter(|k| hm.z[*k] > f32::NEG_INFINITY).map(|k| (hm.z[k] - stock.h[k]) as f64).fold(0.0, f64::max);
+            assert!(deepest < 0.6, "cut {deepest} mm below the model");
+        }
+    }
+
+    #[test]
+    fn an_adaptive_pocket_keeps_the_cut_narrow() {
+        let (g, op) = pocket_job();
+        let offset = plan(&op, &g);
+        let adaptive = plan(&Op { adaptive: true, ..op.clone() }, &g);
+        assert!(adaptive.note.is_none() && adaptive.paths.is_empty(), "{:?}", adaptive.note);
+        // the middle of the tool never nearer a wall than its radius
+        assert!(adaptive.paths3.iter().flatten().all(|q| q[0] > 2.9 && q[0] < 57.1 && q[1] > 2.9 && q[1] < 37.1));
+        // down a spiral, not straight in: the first path loses height while going round
+        let entry = &adaptive.paths3[0];
+        assert!(entry[0][2] == 0.0 && entry.windows(2).take(20).all(|w| w[1][2] <= w[0][2] && (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 0.1));
+        // to both depths
+        assert!(adaptive.paths3.iter().flatten().any(|q| (q[2] + 2.5).abs() < 1e-9) && adaptive.paths3.iter().flatten().any(|q| (q[2] + 5.0).abs() < 1e-9));
+        let (wo, wa) = (widths(&flat(&offset), [-1.0, -1.0], [61.0, 41.0], 3.0), widths(&flat(&adaptive), [-1.0, -1.0], [61.0, 41.0], 3.0));
+        // it clears all that the offset passes clear
+        let cleared = |w: &[(f64, f64)]| w.iter().map(|x| x.0 * x.1).sum::<f64>();
+        assert!(cleared(&wa) > cleared(&wo) * 0.99, "{} {}", cleared(&wa), cleared(&wo));
+        // with far less of the travel in a cut much wider than the stepover: under 4% in a
+        // near slot, against the offset passes' 7%, and about half as much over 1.3 times
+        let (slot_a, slot_o) = (share_wider(&wa, 1.7, 3.0), share_wider(&wo, 1.7, 3.0));
+        assert!(slot_a < 0.04 && slot_a < slot_o * 0.6, "{slot_a} {slot_o}");
+        assert!(share_wider(&wa, 1.3, 3.0) < share_wider(&wo, 1.3, 3.0) * 0.7, "{} {}", share_wider(&wa, 1.3, 3.0), share_wider(&wo, 1.3, 3.0));
+        // and staying down: at most three paths a depth, where the offset passes lift six times
+        assert!(adaptive.paths3.len() <= 6 && offset.paths.len() >= 6, "{} {}", adaptive.paths3.len(), offset.paths.len());
+    }
+
+    #[test]
+    fn an_adaptive_pocket_goes_round_an_island_and_into_every_part() {
+        // a pocket with a round island in it, and a second pocket apart from the first
+        let (mut g, mut op) = pocket_job();
+        g.chains.push(Chain { pts: (0..48).map(|k| k as f64 / 48.0 * std::f64::consts::TAU).map(|a| [30.0 + 6.0 * a.cos(), 20.0 + 6.0 * a.sin()]).collect(), closed: true });
+        g.chains.push(Chain { pts: vec![[70.0, 0.0], [90.0, 0.0], [90.0, 20.0], [70.0, 20.0]], closed: true });
+        op.chains = vec![0, 1, 2];
+        op.adaptive = true;
+        let p = plan(&op, &g);
+        assert!(p.note.is_none(), "{:?}", p.note);
+        // never into the island, nor through the wall between the two pockets
+        assert!(p.paths3.iter().flatten().all(|q| (q[0] - 30.0).hypot(q[1] - 20.0) > 8.9 && !(q[0] > 57.1 && q[0] < 72.9)), "{:?}", p.paths3.iter().flatten().map(|q| (q[0] - 30.0).hypot(q[1] - 20.0)).fold(f64::MAX, f64::min));
+        // both pockets are cleared, each from its own spiral
+        assert!(p.paths3.iter().flatten().any(|q| q[0] > 75.0) && p.paths3.iter().flatten().any(|q| q[0] < 20.0));
+        // all round the island, at the last depth
+        for a in 0..8 {
+            let t = a as f64 * std::f64::consts::FRAC_PI_4;
+            let want = [30.0 + 9.0 * t.cos(), 20.0 + 9.0 * t.sin()];
+            assert!(p.paths3.iter().flatten().any(|q| (q[2] + 5.0).abs() < 1e-9 && (q[0] - want[0]).hypot(q[1] - want[1]) < 0.6), "{want:?}");
+        }
+        // too big a tool is told so, as before
+        assert!(plan(&Op { diameter: 50.0, ..op.clone() }, &g).note.is_some());
+        // the posted program reads clean
+        let mut j = Job { geometry: g, ops: vec![op], ..Default::default() };
+        j.place();
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        let a = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics.iter().take(4).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn adaptive_roughing_works_in_from_the_open() {
+        let g = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.stock = StockDef { side: 4.0, top: 1.0, ..Default::default() };
+        j.place();
+        let run = |adaptive: bool, trochoidal: bool| {
+            let mut job = j.clone();
+            job.ops = vec![Op { adaptive, trochoidal, step_over: if trochoidal { 0.15 } else { 0.5 }, ..Op::new(OpKind::Rough) }];
+            let posted = post(&job);
+            assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+            let a = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+            assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics.iter().take(4).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+            let (lo, hi) = job.stock_box.unwrap();
+            let mut stock = crate::stock::Stock::new([lo[0], lo[1]], [hi[0], hi[1]], hi[2], lo[2], 240);
+            let first = a.segments.iter().position(|s| s.kind != crate::gcode::interp::MoveKind::Rapid).unwrap();
+            for (k, s) in a.segments.iter().enumerate() {
+                let rapid = s.kind == crate::gcode::interp::MoveKind::Rapid;
+                if !(rapid && k < first) {
+                    stock.cut(s.from, s.to, crate::stock::ToolShape::flat(6.0), rapid);
+                }
+            }
+            (stock, a.stats.rapid_moves)
+        };
+        let (straight, lifts_straight) = run(false, false);
+        let (adaptive, lifts_adaptive) = run(true, false);
+        let (troch, _) = run(false, true);
+        // nothing cut on a rapid, and the model is left with stock on it as before
+        assert_eq!((straight.rapid_hits, adaptive.rapid_hits, troch.rapid_hits), (0, 0, 0));
+        let hm = mesh::HeightMap::on_grid(j.geometry.model.as_ref().unwrap(), adaptive.origin, adaptive.cell, adaptive.nx, adaptive.ny);
+        let mut worst = 0.0f64;
+        for k in 0..adaptive.nx * adaptive.ny {
+            if hm.z[k] > f32::NEG_INFINITY {
+                worst = worst.max((hm.z[k] - adaptive.h[k]) as f64);
+            }
+        }
+        assert!(worst < 0.6, "the stock was cut {worst} mm below the model");
+        // it takes away as much as the straight passes do, to within a few parts in a hundred
+        let (a, b) = (adaptive.removed_volume(), straight.removed_volume());
+        assert!((a - b).abs() < 0.04 * b, "{a} {b}");
+        // trochoidal roughing likewise, and it does not cut into the model either
+        let t = troch.removed_volume();
+        assert!((t - b).abs() < 0.04 * b, "{t} {b}");
+        let deepest = (0..troch.nx * troch.ny).filter(|k| hm.z[*k] > f32::NEG_INFINITY).map(|k| (hm.z[k] - troch.h[k]) as f64).fold(0.0, f64::max);
+        assert!(deepest < 0.6, "the stock was cut {deepest} mm below the model");
+        // with fewer lifts between passes
+        assert!(lifts_adaptive < lifts_straight, "{lifts_adaptive} {lifts_straight}");
+    }
+}
+
+#[cfg(test)]
+mod more_toolpath_tests {
+    use super::*;
+    use crate::gcode::interp::rot_apply;
+
+    /// A 60 x 40 plate with a 10 mm circle in the middle and a 30 mm one beside it.
+    fn plate() -> Geometry {
+        let ring = |c: [f64; 2], d: f64| Chain { pts: (0..48).map(|k| { let a = k as f64 / 48.0 * std::f64::consts::TAU; [c[0] + d / 2.0 * a.cos(), c[1] + d / 2.0 * a.sin()] }).collect(), closed: true };
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]], closed: true });
+        g.chains.push(ring([30.0, 20.0], 10.0));
+        g.holes.push(Hole { at: [30.0, 20.0], diameter: 10.0, chain: Some(1) });
+        g
+    }
+
+    fn check(text: &str) -> crate::gcode::Analysis {
+        let a = crate::gcode::analyze(text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        assert!(a.diagnostics.iter().all(|d| d.severity != crate::gcode::Severity::Error), "{:?}", a.diagnostics.iter().take(5).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        a
+    }
+
+    #[test]
+    fn holes_can_be_spotted_reamed_bored_and_seated() {
+        let g = plate();
+        for (cycle, word) in [(HoleCycle::Spot, "G82"), (HoleCycle::Counterbore, "G82"), (HoleCycle::Ream, "G85"), (HoleCycle::Bore, "G86")] {
+            let mut job = Job { geometry: g.clone(), ops: vec![Op { cycle, peck: 0.0, ..Op::new(OpKind::Drill) }], ..Default::default() };
+            let posted = post(&job);
+            assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+            let line = posted.text.lines().find(|l| l.contains(word)).unwrap_or_else(|| panic!("no {word}"));
+            // a dwell of half a second for a spot or a seat, and none for the others
+            assert_eq!(line.contains("P500"), word == "G82", "{line}");
+            check(&posted.text);
+            // on a control with no cycles it is written out: a reamer feeds out, the others dwell or rapid
+            job.post.cycles = false;
+            let long = post(&job).text;
+            assert!(!long.contains(word) && long.contains("G1 Z-10."), "{long}");
+            assert_eq!(long.contains("G4 P500"), word == "G82");
+            check(&long);
+        }
+    }
+
+    #[test]
+    fn a_hole_is_opened_to_size_or_threaded_with_a_mill() {
+        let g = plate();
+        // ---- the 10 mm circle with a 6 mm end mill: the middle of the tool goes round 2 mm out
+        let op = Op { cycle: HoleCycle::CircleMill, tool_kind: ToolKind::Flat, diameter: 6.0, depth: 8.0, ..Op::new(OpKind::Drill) };
+        let p = plan(&op, &g);
+        assert!(p.note.is_none() && p.holes.is_empty() && p.paths3.len() == 1, "{:?}", p.note);
+        let out = |q: &[f64; 3]| (q[0] - 30.0).hypot(q[1] - 20.0);
+        let path = &p.paths3[0];
+        assert!(path.iter().all(|q| out(q) <= 2.0 + 1e-9 && q[2] <= 1e-9 && q[2] >= -8.0 - 1e-9));
+        // down a spiral, never straight down, then once right round at depth
+        assert!(path.windows(2).all(|w| w[1][2] <= w[0][2] + 1e-12 && (w[1][2] == w[0][2] || (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 0.1)));
+        assert!(path.iter().filter(|q| (q[2] + 8.0).abs() < 1e-9 && (out(q) - 2.0).abs() < 1e-9).count() >= 33);
+        // made bigger than drawn: out in steps to 12 mm, with nothing left standing in the middle
+        let big = plan(&Op { hole_dia: 30.0, ..op.clone() }, &g);
+        let reach = big.paths3[0].iter().map(out).fold(0.0, f64::max);
+        assert!((reach - 12.0).abs() < 1e-9, "{reach}");
+        let mut rounds: Vec<i64> = big.paths3[0].iter().filter(|q| (q[2] + 8.0).abs() < 1e-9).map(|q| (out(q) * 100.0).round() as i64).collect();
+        rounds.sort();
+        rounds.dedup();
+        assert!(rounds.windows(2).all(|w| w[1] - w[0] <= 300 + 1) && rounds[1] <= 270 + 1, "{rounds:?}");
+        // a tool as big as the hole cannot
+        assert!(plan(&Op { diameter: 10.0, ..op.clone() }, &g).note.is_some());
+        // ---- an M10 x 1.5 thread, 9 deep, with a 6 mm thread mill
+        let thread = Op { cycle: HoleCycle::ThreadMill, tool_kind: ToolKind::ThreadMill, diameter: 6.0, depth: 9.0, pitch: 1.5, ..Op::new(OpKind::Drill) };
+        let t = plan(&thread, &g);
+        assert!(t.note.is_none() && t.paths3.len() == 1, "{:?}", t.note);
+        let path = &t.paths3[0];
+        // down the middle, out to the wall, then round and up a pitch a turn to the top
+        assert!(out(&path[1]) < 1e-9 && (path[1][2] + 9.0).abs() < 1e-9 && (out(&path[2]) - 2.0).abs() < 1e-9);
+        let helix: Vec<&[f64; 3]> = path.iter().skip(2).filter(|q| (out(q) - 2.0).abs() < 1e-9).collect();
+        assert!(helix.windows(2).all(|w| w[1][2] >= w[0][2]) && helix.last().unwrap()[2].abs() < 1e-9);
+        assert!((helix[48][2] - helix[0][2] - 1.5).abs() < 1e-9 && helix.len() == 6 * 48 + 1, "{}", helix.len());
+        // which way round: the angle about the hole's middle grows, so counter-clockwise, which climb mills inside a hole
+        let angle = |q: &[f64; 3]| (q[1] - 20.0).atan2(q[0] - 30.0);
+        let turns = |h: &[&[f64; 3]]| h.windows(2).map(|w| { let d = angle(w[1]) - angle(w[0]); (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI }).sum::<f64>() / std::f64::consts::TAU;
+        assert!((turns(&helix) - 6.0).abs() < 1e-6, "{}", turns(&helix));
+        // ---- a left-hand thread: still counter-clockwise, to climb mill, so it is cut downwards from the top
+        let left = plan(&Op { thread_left: true, ..thread.clone() }, &g);
+        let path = &left.paths3[0];
+        assert!(out(&path[1]) < 1e-9 && path[1][2].abs() < 1e-9, "{:?}", path[1]);
+        let helix: Vec<&[f64; 3]> = path.iter().skip(2).filter(|q| (out(q) - 2.0).abs() < 1e-9).collect();
+        assert!(helix.windows(2).all(|w| w[1][2] <= w[0][2]) && (helix.last().unwrap()[2] + 9.0).abs() < 1e-9 && helix[0][2].abs() < 1e-9);
+        assert!((turns(&helix) - 6.0).abs() < 1e-6 && (helix[0][2] - helix[48][2] - 1.5).abs() < 1e-9);
+        // back to the middle at the bottom, then straight up out of the hole
+        let n = path.len();
+        assert!(out(&path[n - 2]) < 1e-9 && (path[n - 2][2] + 9.0).abs() < 1e-9 && out(&path[n - 1]) < 1e-9 && path[n - 1][2].abs() < 1e-9);
+        // ---- on and off round half circles: the tool never leaves the hole, and meets the thread going its own way
+        let arcs = plan(&Op { thread_arc: true, ..thread.clone() }, &g);
+        let path = &arcs.paths3[0];
+        assert!(path.iter().all(|q| out(q) <= 2.0 + 1e-9));
+        let first = path.iter().position(|q| (out(q) - 2.0).abs() < 1e-9).unwrap();
+        // 16 steps of half circle before it, from the middle: each a millimetre across at most, none straight at the wall
+        assert!(first == 17 && out(&path[1]) < 1e-9, "{first}");
+        let heading = |a: &[f64; 3], b: &[f64; 3]| (b[1] - a[1]).atan2(b[0] - a[0]);
+        let bend = (heading(&path[first], &path[first + 1]) - heading(&path[first - 1], &path[first])).abs();
+        assert!(bend < 0.25, "{bend}");
+        // the same thread is cut: six turns, a pitch a turn
+        let helix: Vec<&[f64; 3]> = path.iter().skip(first).filter(|q| (out(q) - 2.0).abs() < 1e-9 ).collect();
+        assert!((turns(&helix[..helix.len().min(6 * 48 + 1)]) - 6.0).abs() < 1e-6);
+        // ---- an outside thread, M10 x 1.5 on a boss: the teeth go in to the minor diameter, clockwise, down from the top
+        let boss = plan(&Op { thread_out: true, ..thread.clone() }, &g);
+        let path = &boss.paths3[0];
+        let round = (10.0 - 1.2269 * 1.5) / 2.0 + 3.0;
+        // it comes down outside the boss, never over it
+        assert!(path.iter().all(|q| out(q) >= round - 1e-9), "{:?}", path.iter().map(out).fold(f64::MAX, f64::min));
+        assert!(out(&path[0]) > round + 3.0 && out(&path[1]) > round + 3.0 && path[1][2].abs() < 1e-9);
+        let helix: Vec<&[f64; 3]> = path.iter().filter(|q| (out(q) - round).abs() < 1e-9).collect();
+        assert!(helix.windows(2).all(|w| w[1][2] <= w[0][2]) && (helix.last().unwrap()[2] + 9.0).abs() < 1e-9);
+        assert!((turns(&helix) + 6.0).abs() < 1e-6, "{}", turns(&helix));
+        // a left-hand one is cut clockwise too, but upwards
+        let boss_left = plan(&Op { thread_out: true, thread_left: true, thread_arc: true, ..thread.clone() }, &g);
+        let helix: Vec<&[f64; 3]> = boss_left.paths3[0].iter().filter(|q| (out(q) - round).abs() < 1e-9).collect();
+        assert!(helix.windows(2).all(|w| w[1][2] >= w[0][2]) && turns(&helix) < -5.9);
+        assert!(boss_left.paths3[0].iter().all(|q| out(q) >= round - 1e-9));
+        // and the program for it runs clean
+        let mut j = Job { geometry: g.clone(), ..Default::default() };
+        j.ops = vec![Op { thread_out: true, thread_arc: true, ..thread.clone() }];
+        let posted = post(&j);
+        check(&posted.text);
+        for o in [op, thread] {
+            let posted = post(&Job { geometry: g.clone(), ops: vec![o], ..Default::default() });
+            assert!(posted.notes.is_empty() && !posted.text.contains("G81") && !posted.text.contains("G83"), "{:?}", posted.notes);
+            check(&posted.text);
+        }
+    }
+
+    #[test]
+    fn dog_bones_reach_into_sharp_inside_corners() {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]], closed: true });
+        let corners = [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]];
+        let nearest = |p: &Plan, c: [f64; 2]| p.paths.iter().flat_map(|q| q.pts.iter()).map(|q| (q[0] - c[0]).hypot(q[1] - c[1])).fold(f64::MAX, f64::min);
+        for kind in [OpKind::Pocket, OpKind::Contour] {
+            // a 6 mm tool inside a square-cornered opening: its middle gets no nearer a corner than 4.24 mm
+            let op = Op { chains: vec![0], side: Side::Inside, ..Op::new(kind) };
+            let plain = plan(&op, &g);
+            assert!(plain.note.is_none(), "{:?}", plain.note);
+            for c in corners {
+                assert!((nearest(&plain, c) - 3.0 * 2f64.sqrt()).abs() < 0.05, "{kind:?} {}", nearest(&plain, c));
+            }
+            // with dog-bones it steps in until its edge is on the corner's point: its middle 3 mm from it
+            let bones = plan(&Op { dogbone: true, ..op.clone() }, &g);
+            assert!(bones.warnings.is_empty(), "{:?}", bones.warnings);
+            for c in corners {
+                assert!((nearest(&bones, c) - 3.0).abs() < 0.02, "{kind:?} {}", nearest(&bones, c));
+            }
+            // in and back out: three points more a corner, and nothing else moved
+            let count = |p: &Plan| p.paths.iter().map(|q| q.pts.len()).sum::<usize>();
+            assert_eq!(count(&bones), count(&plain) + 12);
+        }
+        // round the outside of the same shape there is no inside corner: nothing is added
+        let out = Op { chains: vec![0], side: Side::Outside, ..Op::new(OpKind::Contour) };
+        assert_eq!(plan(&Op { dogbone: true, ..out.clone() }, &g).paths, plan(&out, &g).paths);
+        // left to the control's compensation, the control would not follow them
+        let by_control = plan(&Op { dogbone: true, comp: CutComp::Wear, chains: vec![0], side: Side::Inside, ..Op::new(OpKind::Contour) }, &g);
+        assert!(by_control.warnings.iter().any(|w| w.contains("Dog-bone corners need")), "{:?}", by_control.warnings);
+        // and the program with them runs clean
+        let j = Job { geometry: g, ops: vec![Op { chains: vec![0], dogbone: true, ..Op::new(OpKind::Pocket) }], ..Default::default() };
+        check(&post(&j).text);
+    }
+
+    #[test]
+    fn tabs_hold_the_part_and_toolpaths_repeat() {
+        let g = plate();
+        // ---- the plate cut out 6 deep in two passes, held by four tabs 6 wide and 1.5 high
+        let op = Op { chains: vec![0], side: Side::Outside, depth: 6.0, step_down: 3.0, tabs: 4, ..Op::new(OpKind::Contour) };
+        let p = plan(&op, &g);
+        assert!(p.note.is_none() && p.paths.is_empty() && p.paths3.len() == 2, "{:?}", p.note);
+        // the first pass, above the tabs, goes straight round; the second lifts to 4.5 down over each of them
+        assert!(p.paths3[0].iter().all(|q| (q[2] + 3.0).abs() < 1e-9));
+        let low = &p.paths3[1];
+        assert!(low.iter().all(|q| (q[2] + 6.0).abs() < 1e-9 || (q[2] + 4.5).abs() < 1e-9));
+        // four stretches up on the tabs, each 6 mm and the tool's width long, and the lifts straight up and down
+        let up: f64 = low.windows(2).filter(|w| (w[0][2] + 4.5).abs() < 1e-9 && (w[1][2] + 4.5).abs() < 1e-9).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+        assert!((up - 4.0 * 12.0).abs() < 0.5, "{up}");
+        let lifts = low.windows(2).filter(|w| (w[0][2] - w[1][2]).abs() > 1e-9).collect::<Vec<_>>();
+        assert!(lifts.len() == 8 && lifts.iter().all(|w| (w[0][0] - w[1][0]).abs() < 1e-9 && (w[0][1] - w[1][1]).abs() < 1e-9), "{}", lifts.len());
+        check(&post(&Job { geometry: g.clone(), ops: vec![op.clone()], ..Default::default() }).text);
+        // with no tabs it is the ordinary contour
+        assert!(plan(&Op { tabs: 0, ..op.clone() }, &g).paths3.is_empty());
+        // ---- a chamfer with a 60 degree cutter goes deeper for the same width than a 90 degree one
+        let v = |chamfer_angle: f64| plan(&Op { chains: vec![0], side: Side::Outside, chamfer: 1.0, chamfer_angle, ..Op::new(OpKind::Contour) }, &g).depths[0];
+        assert!((v(90.0) - 1.5).abs() < 1e-9 && (v(60.0) - 1.5 / 30f64.to_radians().tan()).abs() < 1e-9);
+        // ---- the hole drilled three across and two up, 20 and 15 apart: six holes
+        let drill = Op { rep_x: 3, rep_y: 2, rep_dx: 20.0, rep_dy: 15.0, ..Op::new(OpKind::Drill) };
+        let d = plan(&drill, &g);
+        let mut at: Vec<(i64, i64)> = d.holes.iter().map(|h| (h[0].round() as i64, h[1].round() as i64)).collect();
+        at.sort();
+        assert_eq!(at, vec![(30, 20), (30, 35), (50, 20), (50, 35), (70, 20), (70, 35)]);
+        // ---- and round a point: four times about X50 Y50, a quarter turn apart
+        let round = plan(&Op { rep_round: 4, rep_cx: 50.0, rep_cy: 50.0, ..Op::new(OpKind::Drill) }, &g);
+        let mut at: Vec<(i64, i64)> = round.holes.iter().map(|h| (h[0].round() as i64, h[1].round() as i64)).collect();
+        at.sort();
+        assert_eq!(at, vec![(20, 70), (30, 20), (70, 80), (80, 30)]);
+        // a contour repeated keeps its paths, depths and lead arcs in step
+        let twice = plan(&Op { chains: vec![0], side: Side::Outside, lead: 3.0, rep_x: 2, rep_dx: 100.0, ..Op::new(OpKind::Contour) }, &g);
+        assert!(twice.paths.len() == 2 && twice.leads.len() == 2 && twice.leads[1].is_some());
+        assert!((twice.paths[1].pts[0][0] - twice.paths[0].pts[0][0] - 100.0).abs() < 1e-9 && (twice.leads[1].unwrap().from[0] - twice.leads[0].unwrap().from[0] - 100.0).abs() < 1e-9);
+        check(&post(&Job { geometry: g.clone(), ops: vec![drill], ..Default::default() }).text);
+        // a 3D toolpath is not repeated: there is only the one model
+        let block = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        assert_eq!(plan(&Op { rep_x: 2, step_over: 0.5, ..Op::new(OpKind::Surface) }, &block).paths3.len(), plan(&Op { step_over: 0.5, ..Op::new(OpKind::Surface) }, &block).paths3.len());
+    }
+
+    #[test]
+    fn the_post_can_be_edited() {
+        use output::{NumberStyle, PostEdit};
+        let g = plate();
+        let ops = vec![Op { chains: vec![1], side: Side::Inside, depth: 2.0, step_down: 2.0, ..Op::new(OpKind::Contour) }, Op { tool: 2, ..Op::new(OpKind::Drill) }];
+        let mut job = Job { geometry: g, ops, ..Default::default() };
+        let plain = post(&job).text;
+        // left alone, the edit changes nothing
+        assert_eq!(PostEdit::default().apply(&plain), plain);
+        assert!(plain.contains("T1 M6\n") && plain.contains(" M8") && plain.contains("M30\n") && plain.lines().any(|l| l.starts_with("G3 ") && l.contains(" I")));
+        // ---- a start and an end of the user's own, a tool change written their way, other codes
+        job.post_edit = PostEdit {
+            start: "G17 G40 G49 G80\nG54".into(),
+            end: "G53 G0 Y0.\n".into(),
+            tool_change: "M5\nT{t}\nM6\nG4 P1.".into(),
+            coolant_on: "M7".into(),
+            coolant_off: String::new(),
+            end_code: "M2".into(),
+            ..Default::default()
+        };
+        let text = post(&job).text;
+        let lines: Vec<&str> = text.lines().collect();
+        // the start block before the first line of program proper, the end block just before the end
+        let first = lines.iter().position(|l| !l.starts_with('%') && !l.starts_with('O') && !l.starts_with('(')).unwrap();
+        assert_eq!(&lines[first..first + 2], &["G17 G40 G49 G80", "G54"]);
+        let end = lines.iter().position(|l| *l == "M2").unwrap();
+        assert!(lines[end - 1] == "G53 G0 Y0." && !text.contains("M30"));
+        assert!(text.contains("M5\nT1\nM6\nG4 P1.\n") && text.contains("M5\nT2\nM6\nG4 P1.\n") && !text.contains("T1 M6"));
+        assert!(text.contains(" M7") && !text.contains("M8") && !text.contains("M9"));
+        check(&text);
+        // ---- how it is written: numbers, codes, spaces, comments, line numbers
+        job.post_edit = PostEdit { decimals: 3, number: NumberStyle::Zero, two_digit: true, semicolons: true, n_start: 100, n_step: 5, ..Default::default() };
+        job.post.line_numbers = true;
+        let text = post(&job).text;
+        assert!(text.contains("G00 ") && text.contains("G01 ") && text.contains("M03") && text.contains("Z-2.0") && !text.contains("Z-2. ") && !text.contains("G0 "), "{text}");
+        // (codes that are not single figures are left as they are: G43, G54, G81)
+        assert!(text.contains("G43 H") && text.contains("G83 "));
+        assert!(text.lines().any(|l| l.contains("; ")) && !text.lines().any(|l| l.contains('(') && !l.starts_with('O')), "{text}");
+        let numbered: Vec<&str> = text.lines().filter(|l| l.starts_with('N')).collect();
+        assert!(numbered[0].starts_with("N100 ") && numbered[1].starts_with("N105 "), "{:?}", &numbered[..2]);
+        check(&text);
+        assert_eq!((job.post_edit.number(2.0), job.post_edit.number(-0.12345), PostEdit { number: NumberStyle::Bare, ..Default::default() }.number(2.0), PostEdit::default().number(2.5)), ("2.0".into(), "-0.123".into(), "2".into(), "2.5".into()));
+        // with no spaces it still reads the same
+        job.post.line_numbers = false;
+        job.post_edit = PostEdit { no_spaces: true, ..Default::default() };
+        let tight = post(&job).text;
+        assert!(tight.lines().any(|l| l.starts_with("G1X") || l.starts_with("G1Z")) && !tight.lines().any(|l| !l.starts_with('(') && !l.starts_with('O') && l.split('(').next().unwrap().trim().contains(' ')));
+        let (a, b) = (check(&plain), check(&tight));
+        assert!(a.segments.len() == b.segments.len() && a.segments.iter().zip(&b.segments).all(|(p, q)| (0..3).all(|k| (p.to[k] - q.to[k]).abs() < 1e-6)));
+        // ---- arcs by their radius: the same moves, with R where I and J were
+        job.post_edit = PostEdit { arcs_as_r: true, ..Default::default() };
+        let round = post(&job).text;
+        assert!(round.lines().any(|l| l.starts_with("G3 ") && l.contains(" R")) && !round.lines().any(|l| l.starts_with("G3 ") && l.contains(" I")), "{round}");
+        let c = check(&round);
+        let cut_length = |a: &crate::gcode::Analysis| a.segments.iter().filter(|s| s.kind != crate::gcode::interp::MoveKind::Rapid).map(|s| (0..3).map(|k| (s.to[k] - s.from[k]).powi(2)).sum::<f64>().sqrt()).sum::<f64>();
+        assert!((cut_length(&a) - cut_length(&c)).abs() < 0.05, "{} {}", cut_length(&a), cut_length(&c));
+        // ---- and anything else by find and replace
+        job.post_edit = PostEdit { replace: vec![("G91 G28 Z0.".into(), "G53 G0 Z0. ( HOME )".into()), (String::new(), "ignored".into())], ..Default::default() };
+        let text = post(&job).text;
+        assert!(text.contains("G53 G0 Z0. ( HOME )") && !text.contains("G91 G28 Z0.") && !text.contains("ignored"));
+        // a post kept in a job file comes back as it was, and a job saved before posts could be edited still opens
+        job.post_edit = PostEdit { start: "G54".into(), replace: vec![("A".into(), "B".into())], ..Default::default() };
+        let back: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(back.post_edit, job.post_edit);
+        let mut old = serde_json::to_value(&job).unwrap();
+        old.as_object_mut().unwrap().remove("post_edit");
+        assert_eq!(serde_json::from_value::<Job>(old).unwrap().post_edit, PostEdit::default());
+    }
+
+    #[test]
+    fn a_part_can_be_drawn_from_nothing() {
+        // a job with no drawing at all: a plate 80 x 50 with rounded corners, a pocket, a slot, four holes
+        let mut job = Job::default();
+        job.place();
+        let mut made = (0, 0, 0);
+        job.draw(|g| {
+            made.0 = g.add_rect([0.0, 0.0], [80.0, 50.0], 5.0);
+            made.1 = g.add_rect([20.0, 15.0], [40.0, 20.0], 0.0);
+            made.2 = g.add_slot([10.0, 40.0], [30.0, 40.0], 6.0);
+            g.add_bolt_circle([40.0, 25.0], 60.0, 4, 5.0, 45.0);
+            g.add_point([40.0, 25.0]);
+        });
+        assert_eq!(made, (0, 1, 2));
+        let g = &job.geometry;
+        assert!(g.chains.len() == 7 && g.holes.len() == 5 && g.chains.iter().all(|c| c.closed));
+        // the plate is the size asked, its corners rounded: no point in the square corner, and all within 5 microns of the true shape
+        let (lo, size) = g.chain_box(0).unwrap();
+        assert!(lo[0].abs() < 1e-9 && lo[1].abs() < 1e-9 && (size[0] - 80.0).abs() < 1e-9 && (size[1] - 50.0).abs() < 1e-9);
+        assert!(g.chains[0].pts.iter().all(|q| (q[0] - 0.0).hypot(q[1] - 0.0) > 2.0) && (g.chains[0].area().abs() - (80.0 * 50.0 - (4.0 - std::f64::consts::PI) * 25.0)).abs() < 0.5);
+        // the slot is 26 long over its round ends and 6 wide; the holes are on their circle
+        let (_, slot) = g.chain_box(2).unwrap();
+        assert!((slot[0] - 26.0).abs() < 1e-6 && (slot[1] - 6.0).abs() < 1e-6);
+        assert!(g.holes.iter().take(4).all(|h| ((h.at[0] - 40.0).hypot(h.at[1] - 25.0) - 30.0).abs() < 1e-9 && h.diameter == 5.0 && h.chain.is_some()) && g.holes[4].diameter == 0.0);
+        // it can be cut like any imported drawing
+        job.ops = vec![Op { chains: vec![1], ..Op::new(OpKind::Pocket) }, Op { chains: vec![2], side: Side::Inside, tool: 2, diameter: 4.0, ..Op::new(OpKind::Contour) }, Op { tool: 3, ..Op::new(OpKind::Drill) }, Op { chains: vec![0], side: Side::Outside, ..Op::new(OpKind::Contour) }];
+        let posted = post(&job);
+        assert!(posted.notes.is_empty() && posted.summary.iter().all(|s| s.is_some()), "{:?}", posted.notes);
+        check(&posted.text);
+        // ---- changing it: the slot moved 5 up, turned, mirrored, scaled
+        job.draw(|g| g.transform_chain(2, |q| [q[0], q[1] + 5.0], 1.0, false));
+        assert!((job.geometry.chain_box(2).unwrap().0[1] - 42.0).abs() < 1e-6);
+        let before = job.geometry.chains[1].area();
+        job.draw(|g| g.transform_chain(1, |q| [80.0 - q[0], q[1]], 1.0, true));
+        // (mirrored, it still goes the same way round, and is the same size)
+        assert!((job.geometry.chains[1].area() - before).abs() < 1e-6);
+        // a hole moved and scaled takes its drilling point and size with it
+        let h = job.geometry.holes[0].chain.unwrap();
+        job.draw(|g| g.transform_chain(h, |q| [q[0] * 2.0, q[1] * 2.0], 2.0, false));
+        assert!(job.geometry.holes[0].diameter == 10.0 && (job.geometry.chain_box(h).unwrap().1[0] - 10.0).abs() < 1e-6);
+        // ---- an outline 2 mm bigger all round, as a new one
+        let mut grown = Vec::new();
+        job.draw(|g| grown = g.offset_chain(1, 2.0));
+        assert_eq!(grown.len(), 1);
+        let size = job.geometry.chain_box(grown[0]).unwrap().1;
+        assert!((size[0] - 44.0).abs() < 0.1 && (size[1] - 24.0).abs() < 0.1, "{size:?}");
+        // ---- taken away: the toolpaths that were given it lose it, the rest follow their outlines to their new numbers
+        job.erase_chain(1);
+        assert_eq!((job.ops[0].chains.clone(), job.ops[1].chains.clone(), job.ops[3].chains.clone()), (vec![], vec![1], vec![0]));
+        assert!(job.geometry.holes.iter().filter_map(|h| h.chain).all(|c| c < job.geometry.chains.len()) && job.geometry.holes.len() == 5);
+        // a hole's outline taken away takes the hole with it
+        let h = job.geometry.holes[0].chain.unwrap();
+        job.erase_chain(h);
+        assert_eq!(job.geometry.holes.len(), 4);
+        // ---- a place on the placed part and the same place on the drawing as drawn: there and back,
+        // however the part has been turned and wherever its origin was put
+        for (turn, origin) in [(0.0, OriginXY::AsDrawn), (90.0, OriginXY::PartCentre), (37.0, OriginXY::StockCorner)] {
+            job.placement.turn = turn;
+            job.placement.origin = origin;
+            job.place();
+            let drawn = job.source.as_ref().unwrap().chains[0].pts[3];
+            let placed = job.geometry.chains[0].pts[3];
+            let (there, back) = (job.to_placed(drawn), job.to_drawn(placed));
+            assert!((there[0] - placed[0]).abs() < 1e-9 && (there[1] - placed[1]).abs() < 1e-9 && (back[0] - drawn[0]).abs() < 1e-9 && (back[1] - drawn[1]).abs() < 1e-9, "{turn}: {there:?} {placed:?}");
+        }
+        // the drawing as drawn is what is kept, so a job file brings it all back
+        let back: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(back.geometry.chains.len(), job.geometry.chains.len());
+    }
+
+    #[test]
+    fn a_contour_can_leave_the_radius_to_the_control() {
+        let g = plate();
+        let base = Op { chains: vec![0], side: Side::Outside, depth: 4.0, step_down: 2.0, tool: 3, ..Op::new(OpKind::Contour) };
+        let usual = plan(&base, &g);
+        // ---- by the control: the path is the plate's own outline, begun in the middle of a long side
+        let op = Op { comp: CutComp::Control, ..base.clone() };
+        let p = plan(&op, &g);
+        assert!(p.note.is_none() && p.warnings.is_empty() && p.paths.len() == 1 && p.comp_leads.len() == 1, "{:?} {:?}", p.note, p.warnings);
+        assert!(p.paths[0].pts.iter().all(|q| ((q[0] - q[0].clamp(0.0, 60.0)).hypot(q[1] - q[1].clamp(0.0, 40.0))) < 0.08 && q[0] > -0.08 && q[0] < 60.08 && q[1] > -0.08 && q[1] < 40.08));
+        let (start, (from, to)) = (p.paths[0].pts[0], p.comp_leads[0].unwrap());
+        assert!((start[0] - 30.0).abs() < 0.1 && ((start[1] - 0.0).abs() < 0.1 || (start[1] - 40.0).abs() < 0.1), "{start:?}");
+        // on from 6 mm off the part and 6 mm back along it, off 6 mm ahead: a tool's width of room
+        let off = |q: [f64; 2]| (q[0] - q[0].clamp(0.0, 60.0)).hypot(q[1] - q[1].clamp(0.0, 40.0));
+        assert!((off(from) - 6.0).abs() < 0.1 && (off(to) - 6.0).abs() < 0.1 && ((from[0] - to[0]).abs() - 12.0).abs() < 0.1, "{from:?} {to:?}");
+        // clockwise round the outside: the tool, to the left, is off the part
+        assert!(Chain { pts: p.paths[0].pts.clone(), closed: true }.area() < 0.0);
+        let posted = post(&Job { geometry: g.clone(), ops: vec![op.clone()], ..Default::default() });
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        let text = &posted.text;
+        // compensation on with the tool's own offset number on the move in, off on the move away, once a depth
+        let on: Vec<&str> = text.lines().filter(|l| l.starts_with("G41 D3 G1 X")).collect();
+        let off_lines: Vec<&str> = text.lines().filter(|l| l.starts_with("G40 G1 X")).collect();
+        assert!(on.len() == 2 && off_lines.len() == 2 && !text.contains("G42"), "{text}");
+        let a = check(text);
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics.iter().take(4).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        // it goes down clear of the part, before the compensation comes on
+        let lines: Vec<&str> = text.lines().collect();
+        for (k, l) in lines.iter().enumerate().filter(|(_, l)| l.starts_with("G41")) {
+            assert!(lines[k - 1].starts_with("G1 Z"), "{} / {l}", lines[k - 1]);
+        }
+        // ---- wear only: the path is the middle of the tool as usual, with the control's compensation on for a correction
+        let wear = Op { comp: CutComp::Wear, ..base.clone() };
+        let w = plan(&wear, &g);
+        let length = |p: &Plan| Chain { pts: p.paths[0].pts.clone(), closed: true }.area().abs();
+        assert!((length(&w) - length(&usual)).abs() < 1.0 && length(&w) > length(&p) + 300.0 && w.comp_leads[0].is_some());
+        assert!(post(&Job { geometry: g.clone(), ops: vec![wear], ..Default::default() }).text.contains("G41 D3 G1 X"));
+        // inside a pocket it is the same code, the other way round
+        let inside = plan(&Op { chains: vec![1], side: Side::Inside, comp: CutComp::Control, lead: 2.0, diameter: 4.0, ..base.clone() }, &g);
+        assert!(inside.note.is_none() && inside.comp_leads[0].is_some() && inside.leads.iter().all(|l| l.is_none()) && Chain { pts: inside.paths[0].pts.clone(), closed: true }.area() > 0.0);
+        // in the program as usual there is none of it, and Grbl is told it has none
+        assert!(!post(&Job { geometry: g.clone(), ops: vec![base.clone()], ..Default::default() }).text.contains("G41"));
+        let mut grbl = Job { geometry: g.clone(), ops: vec![op.clone()], ..Default::default() };
+        grbl.post = output::PostConfig::preset(output::Control::Grbl);
+        assert!(post(&grbl).notes.iter().any(|n| n.contains("Grbl")));
+        // tabs are cut in the program's own compensation, and say so
+        let tabbed = plan(&Op { tabs: 3, ..op.clone() }, &g);
+        assert!(tabbed.comp_leads.is_empty() && tabbed.warnings.iter().any(|w| w.contains("Tabs")) && !tabbed.paths3.is_empty());
+        // repeated, each copy has its own way on and off
+        let twice = plan(&Op { rep_x: 2, rep_dx: 100.0, ..op.clone() }, &g);
+        assert!(twice.comp_leads.len() == 2 && (twice.comp_leads[1].unwrap().0[0] - from[0] - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn feeds_follow_what_each_move_cuts() {
+        let mut g = plate();
+        g.stock_xy = None;
+        // a pocket in rings (the first a full-width slot, the rest half a tool wide), then the same pocket again: all air
+        let pocket = Op { chains: vec![0], depth: 3.0, step_down: 3.0, feed: 400.0, ..Op::new(OpKind::Pocket) };
+        let again = Op { tool: 2, name: "Again".into(), ..pocket.clone() };
+        let mut job = Job { geometry: g, ops: vec![pocket, again], ..Default::default() };
+        job.stock.thickness = 10.0;
+        job.place();
+        let plain = post(&job);
+        assert!(plain.notes.is_empty(), "{:?}", plain.notes);
+        job.feed_opt.on = true;
+        let fast = post(&job);
+        assert!(fast.notes.is_empty(), "{:?}", fast.notes);
+        // the same moves in the same order: only feeds differ
+        let (a, b) = (check(&plain.text), check(&fast.text));
+        assert!(a.segments.len() == b.segments.len() && a.segments.iter().zip(&b.segments).all(|(p, q)| p.kind == q.kind && (0..3).all(|k| (p.to[k] - q.to[k]).abs() < 1e-9)));
+        assert_eq!(plain.text.lines().count(), fast.text.lines().count());
+        for (p, q) in plain.text.lines().zip(fast.text.lines()) {
+            let strip = |l: &str| l.split(' ').filter(|w| !(w.starts_with('F') && w[1..].parse::<f64>().is_ok())).collect::<Vec<_>>().join(" ");
+            assert_eq!(strip(p), strip(q));
+        }
+        // plunges keep the plunge feed
+        assert!(fast.text.lines().filter(|l| l.starts_with("G1 Z")).all(|l| l.ends_with("F120.")), "{}", fast.text);
+        // the feed in force on each cutting move across, by tool
+        let feed_of = |text: &str| {
+            let (mut f, mut tool) = (0.0, 0u32);
+            let mut seen: Vec<(u32, f64)> = Vec::new();
+            for l in text.lines() {
+                if let Some(t) = l.strip_prefix('T').and_then(|r| r.strip_suffix(" M6")) {
+                    tool = t.parse().unwrap();
+                }
+                if let Some(v) = l.split(' ').find_map(|w| w.strip_prefix('F').and_then(|v| v.parse::<f64>().ok())) {
+                    f = v;
+                }
+                if (l.starts_with("G1 X") || l.starts_with("G1 Y") || l.starts_with("G2 ") || l.starts_with("G3 ")) && !l.contains('Z') {
+                    seen.push((tool, f));
+                }
+            }
+            seen
+        };
+        let (before, after) = (feed_of(&plain.text), feed_of(&fast.text));
+        assert!(before.iter().all(|c| c.1 == 400.0));
+        // the second time round there is nothing left to cut: flat out, twice the feed asked for
+        assert!(after.iter().filter(|c| c.0 == 2).all(|c| c.1 == 800.0), "{:?}", after.iter().filter(|c| c.0 == 2).map(|c| c.1).fold(f64::MAX, f64::min));
+        // the first time, the heaviest cuts are at the feed asked for or below, never under half; lighter ones faster
+        let first: Vec<f64> = after.iter().filter(|c| c.0 == 1).map(|c| c.1).collect();
+        let (least, most) = (first.iter().copied().fold(f64::MAX, f64::min), first.iter().copied().fold(0.0, f64::max));
+        assert!(least >= 200.0 && least <= 400.0 && most > 400.0 && most <= 800.0, "{least} {most}");
+        // it says how much time that saves
+        let (_, gain) = feeds::optimise(&plain.text, &job).unwrap();
+        assert!(gain.after < 0.8 * gain.before && gain.changed > 5, "{gain:?}");
+        // the limits are the user's: no faster than a quarter more
+        job.feed_opt.fastest = 1.25;
+        assert!(feed_of(&post(&job).text).iter().all(|c| c.1 <= 500.0));
+        // a program that turns the part is left alone, and says why
+        let mut round = Job { geometry: mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap()), ..Default::default() };
+        round.place();
+        round.rotary = RotaryAxes::Four;
+        round.ops = vec![Op::new(OpKind::Rotary)];
+        let usual = post(&round).text;
+        round.feed_opt.on = true;
+        let p = post(&round);
+        assert!(p.text == usual && p.notes.iter().any(|n| n.contains("not optimised")));
+    }
+
+    #[test]
+    fn outlines_can_be_filleted_trimmed_and_joined() {
+        let mut g = Geometry::default();
+        // ---- every corner of a 40 x 20 rectangle rounded to 4 mm
+        let k = g.add_rect([0.0, 0.0], [40.0, 20.0], 0.0);
+        assert_eq!(g.fillet_chain(k, 4.0, false, None), (4, 0));
+        let area = g.chains[k].area().abs();
+        // (the rounds are drawn as short lines just inside the true curve)
+        assert!((area - (800.0 - (4.0 - std::f64::consts::PI) * 16.0)).abs() < 0.15, "{area}");
+        // no point left in a square corner, and every point of the rounds 4 mm from its centre
+        assert!(g.chains[k].pts.iter().all(|q| !(q[0] < 1.0 && q[1] < 1.0)));
+        assert!(g.chains[k].pts.iter().filter(|q| q[0] < 4.0 - 1e-9 && q[1] < 4.0 - 1e-9).all(|q| ((q[0] - 4.0).hypot(q[1] - 4.0) - 4.0).abs() < 1e-9));
+        // the rounds are curves, not corners: asking again finds none to do
+        assert_eq!(g.fillet_chain(k, 1.0, false, None), (0, 0));
+        // a radius the sides have no room for is refused corner by corner
+        let small = g.add_rect([50.0, 0.0], [6.0, 30.0], 0.0);
+        assert_eq!(g.fillet_chain(small, 4.0, false, None), (0, 4));
+        // one corner only, by the place nearest it; and a chamfer cuts it off straight
+        let (chain, corner) = g.nearest_corner([56.5, 30.5]).unwrap();
+        assert_eq!(chain, small);
+        assert_eq!(g.fillet_chain(small, 2.0, true, Some(corner)), (1, 0));
+        assert!(g.chains[small].pts.len() == 5 && (g.chains[small].area().abs() - (180.0 - 2.0)).abs() < 1e-9);
+        // ---- trimming: two lines crossing a third; the middle of it, between them, cut out
+        let mut g = Geometry::default();
+        let long = g.add_line(vec![[0.0, 0.0], [30.0, 0.0]], false).unwrap();
+        g.add_line(vec![[10.0, -5.0], [10.0, 5.0]], false);
+        g.add_line(vec![[20.0, -5.0], [20.0, 5.0]], false);
+        assert!(g.trim_chain(long, [14.0, 0.3]));
+        assert!(g.chains.len() == 4 && g.chains[long].pts == vec![[0.0, 0.0], [10.0, 0.0]] && g.chains[3].pts == vec![[20.0, 0.0], [30.0, 0.0]]);
+        // an end cut back to the crossing; and nothing to cut where nothing crosses
+        assert!(g.trim_chain(1, [10.0, 4.0]) && g.chains[1].pts == vec![[10.0, -5.0], [10.0, 0.0]]);
+        assert!(!g.trim_chain(2, [20.0, 30.0]) || g.chains[2].pts.len() == 2);
+        let lone = g.add_line(vec![[100.0, 0.0], [110.0, 0.0]], false).unwrap();
+        assert!(!g.trim_chain(lone, [105.0, 0.0]));
+        // ---- two overlapping circles: the part of each inside the other trimmed away, the rest joined into one outline
+        let mut job = Job::default();
+        job.place();
+        job.draw(|g| {
+            g.add_circle([0.0, 0.0], 20.0);
+            g.add_circle([12.0, 0.0], 20.0);
+        });
+        job.ops = vec![Op { chains: vec![0], ..Op::new(OpKind::Pocket) }, Op { chains: vec![1], side: Side::Outside, ..Op::new(OpKind::Contour) }];
+        job.draw(|g| {
+            assert!(g.trim_chain(0, [10.0, 0.0]));
+            assert!(g.trim_chain(1, [2.0, 0.0]));
+        });
+        assert!(job.geometry.chains.iter().all(|c| !c.closed) && job.geometry.holes.is_empty());
+        assert_eq!(job.join_lines(0.01), 1);
+        let g = &job.geometry;
+        assert!(g.chains.len() == 1 && g.chains[0].closed);
+        // a lens-less figure of eight: two circles less their overlap
+        let d = 6.0f64;
+        let lens = 2.0 * (100.0 * (d / 10.0).acos() - d * (100.0 - d * d).sqrt());
+        assert!((g.chains[0].area().abs() - (2.0 * std::f64::consts::PI * 100.0 - lens)).abs() < 0.3, "{}", g.chains[0].area().abs());
+        // the toolpaths that had either circle now have the joined outline, once
+        assert_eq!((job.ops[0].chains.clone(), job.ops[1].chains.clone()), (vec![0], vec![0]));
+        assert!(plan(&job.ops[0], &job.geometry).note.is_none());
+        // lines drawn end to end, in any direction, join into a closed triangle
+        let mut g = Geometry::default();
+        g.add_line(vec![[0.0, 0.0], [10.0, 0.0]], false);
+        g.add_line(vec![[5.0, 8.0], [10.0, 0.0]], false);
+        g.add_line(vec![[5.0, 8.0], [0.0, 0.0]], false);
+        let map = g.join_lines(0.01);
+        assert!(g.chains.len() == 1 && g.chains[0].closed && g.chains[0].pts.len() == 3 && (g.chains[0].area().abs() - 40.0).abs() < 1e-9, "{:?}", g.chains);
+        assert_eq!(map, vec![Some(0), Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn a_table_of_your_own_speeds_and_feeds() {
+        use output::{suggest, suggest_with, FeedRule, ToolGroup, MATERIALS};
+        let (alu, steel) = (&MATERIALS[0], MATERIALS.iter().find(|m| m.name == "Mild steel").unwrap());
+        let op = Op { diameter: 10.0, flutes: 3, ..Op::new(OpKind::Pocket) };
+        // with no table, or no line that fits, it is the built-in rule
+        let plain = suggest(&op, alu, 12000.0);
+        assert_eq!(suggest_with(&op, alu, 12000.0, &[]), (plain.0, plain.1, plain.2, None));
+        let rules = vec![
+            FeedRule { material: "Aluminium".into(), tool: ToolGroup::EndMill, carbide: true, dia_from: 0.0, dia_to: 0.0, speed: 250.0, chip: 0.05, note: "any size".into() },
+            FeedRule { material: "aluminium".into(), tool: ToolGroup::EndMill, carbide: true, dia_from: 8.0, dia_to: 12.0, speed: 377.0, chip: 0.08, note: "the 3-flute roughers".into() },
+            FeedRule { material: "Mild steel".into(), tool: ToolGroup::Drill, carbide: true, dia_from: 0.0, dia_to: 0.0, speed: 60.0, chip: 0.12, note: String::new() },
+        ];
+        // the line for 8 to 12 mm is the narrower fit: 377 m/min on 10 mm is 12 000 rpm, and 0.08 a tooth with three teeth is 2880 mm/min
+        let (rpm, feed, plunge, which) = suggest_with(&op, alu, 20000.0, &rules);
+        assert_eq!((rpm, feed, which), (12000.0, 2880.0, Some(1)));
+        assert!((plunge - 864.0).abs() < 1.0);
+        // a 6 mm one falls to the any-size line; the spindle's limit still holds, and the feed follows the speed it can reach
+        let small = Op { diameter: 6.0, flutes: 2, ..Op::new(OpKind::Pocket) };
+        let (rpm, feed, _, which) = suggest_with(&small, alu, 10000.0, &rules);
+        assert_eq!((rpm, feed, which), (10000.0, 1000.0, Some(0)));
+        // not for another material, a ball mill, or a high-speed steel cutter: those have no line
+        assert_eq!(suggest_with(&op, steel, 12000.0, &rules).3, None);
+        assert_eq!(suggest_with(&Op { tool_kind: ToolKind::Ball, ..op.clone() }, alu, 12000.0, &rules).3, None);
+        assert_eq!(suggest_with(&Op { carbide: false, ..op.clone() }, alu, 12000.0, &rules).3, None);
+        // a bull nose is an end mill for this; a drill is fed by the turn
+        assert_eq!(suggest_with(&Op { tool_kind: ToolKind::BullNose, ..op.clone() }, alu, 20000.0, &rules).3, Some(1));
+        let drill = Op { diameter: 8.0, ..Op::new(OpKind::Drill) };
+        let (rpm, feed, _, which) = suggest_with(&drill, steel, 10000.0, &rules);
+        assert_eq!((rpm, feed, which), (2400.0, 290.0, Some(2)));
+        // the table is kept as it is written
+        assert_eq!(serde_json::from_str::<Vec<FeedRule>>(&serde_json::to_string(&rules).unwrap()).unwrap(), rules);
+        assert_eq!(ToolGroup::of(ToolKind::SpotDrill), ToolGroup::Drill);
+    }
+
+    #[test]
+    fn lettering_is_drawn_in_single_strokes_and_engraved() {
+        let mut g = Geometry::default();
+        // "AB 12" 6 mm high from X10 Y20: five places of 6 mm each, the last without its gap
+        let (made, missing) = g.add_text("Ab 12", [10.0, 20.0], 6.0, 0.0);
+        assert!(missing == 0 && made.len() == g.chains.len() && made.len() >= 7);
+        let (lo, hi) = bounds_of(g.chains.iter().flat_map(|c| c.pts.iter().copied())).unwrap();
+        assert!((lo[0] - 10.0).abs() < 1e-9 && (lo[1] - 20.0).abs() < 1e-9 && (hi[1] - 26.0).abs() < 1e-9 && (hi[0] - 10.0 - text::width("AB 12", 6.0)).abs() < 1.01, "{lo:?} {hi:?}");
+        assert_eq!(text::width("AB 12", 6.0), 28.0);
+        // small letters are drawn as capitals: the same strokes
+        let mut caps = Geometry::default();
+        caps.add_text("AB 12", [10.0, 20.0], 6.0, 0.0);
+        assert_eq!(caps.chains, g.chains);
+        // lines to follow, never outlines: nothing a pocket would pick up by itself, no holes
+        assert!(g.chains.iter().all(|c| !c.closed) && g.holes.is_empty());
+        // every character on the keys a machinist uses has a letter; one that has none is left as a space, and counted
+        assert!("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,-+/:#()_=!?*%&'\"<>".chars().all(text::known));
+        let mut odd = Geometry::default();
+        let (lines, missing) = odd.add_text("A~B", [0.0, 0.0], 6.0, 0.0);
+        assert!(missing == 1 && !lines.is_empty() && odd.chains.iter().flat_map(|c| c.pts.iter()).any(|q| q[0] > 12.0));
+        // twice the height is twice the size; turned a quarter turn it runs up the page
+        let mut big = Geometry::default();
+        big.add_text("H", [0.0, 0.0], 12.0, 90.0);
+        let (lo, hi) = bounds_of(big.chains.iter().flat_map(|c| c.pts.iter().copied())).unwrap();
+        assert!((lo[0] + 12.0).abs() < 1e-9 && hi[0].abs() < 1e-9 && lo[1].abs() < 1e-9 && (hi[1] - 8.0).abs() < 1e-9, "{lo:?} {hi:?}");
+        // a second line goes below the first
+        let mut two = Geometry::default();
+        two.add_text("A\nB", [0.0, 0.0], 6.0, 0.0);
+        assert!(bounds_of(two.chains.iter().flat_map(|c| c.pts.iter().copied())).unwrap().0[1] < -9.0);
+        // ---- engraved: a Contour on the line follows every stroke, 0.2 deep
+        let mut job = Job { geometry: g.clone(), ..Default::default() };
+        job.place();
+        job.ops = vec![Op { chains: made.clone(), side: Side::On, depth: 0.2, step_down: 0.2, tool_kind: ToolKind::Engraver, diameter: 0.5, ..Op::new(OpKind::Contour) }];
+        let p = plan(&job.ops[0], &job.geometry);
+        assert!(p.note.is_none() && p.paths.len() == made.len(), "{:?}", p.note);
+        let posted = post(&job);
+        assert!(posted.notes.is_empty() && posted.text.contains("Z-0.2"), "{:?}", posted.notes);
+        check(&posted.text);
+    }
+
+    #[test]
+    fn changes_to_a_job_can_be_undone_and_redone() {
+        let mut job = Job { geometry: plate(), ..Default::default() };
+        job.place();
+        let mut h = History::default();
+        // the first look only takes note of how the job is
+        assert!(!h.note(&mut job) && !h.can_undo());
+        // ---- a toolpath added, then changed, then another: three steps
+        job.ops.push(Op::new(OpKind::Pocket));
+        assert!(h.note(&mut job));
+        job.ops[0].depth = 7.0;
+        assert!(h.note(&mut job));
+        // looked at again with nothing changed, there is no new step
+        assert!(!h.note(&mut job));
+        job.ops.push(Op::new(OpKind::Drill));
+        job.post_edit.start = "G54".into();
+        // (not looked at yet: undo counts it all the same)
+        assert!(h.undo(&mut job));
+        assert!(job.ops.len() == 1 && job.ops[0].depth == 7.0 && job.post_edit.start.is_empty());
+        assert!(h.undo(&mut job));
+        assert_eq!(job.ops[0].depth, Op::new(OpKind::Pocket).depth);
+        assert!(h.undo(&mut job) && job.ops.is_empty());
+        assert!(!h.undo(&mut job) && !h.can_undo());
+        // and forward again, all the way
+        assert!(h.redo(&mut job) && job.ops.len() == 1);
+        assert!(h.redo(&mut job) && job.ops[0].depth == 7.0);
+        assert!(h.redo(&mut job) && job.ops.len() == 2 && job.post_edit.start == "G54");
+        assert!(!h.redo(&mut job));
+        // a new change after going back drops what was ahead
+        h.undo(&mut job);
+        job.name = "OTHER".into();
+        assert!(h.note(&mut job) && !h.can_redo());
+        // ---- the drawing: a shape drawn, an outline deleted, the part turned: each comes back
+        let outlines = job.geometry.chains.len();
+        job.draw(|g| { g.add_rect([5.0, 5.0], [10.0, 10.0], 0.0); });
+        h.note(&mut job);
+        job.erase_chain(0);
+        h.note(&mut job);
+        job.placement.turn = 90.0;
+        job.place();
+        h.note(&mut job);
+        let turned = job.geometry.chains[0].pts[0];
+        assert!(h.undo(&mut job) && job.placement.turn == 0.0 && job.geometry.chains[0].pts[0] != turned);
+        assert!(h.undo(&mut job) && job.geometry.chains.len() == outlines + 1);
+        assert!(h.undo(&mut job) && job.geometry.chains.len() == outlines);
+        // the program is the one it was
+        let before = post(&job).text;
+        job.ops[0].depth = 3.0;
+        h.note(&mut job);
+        assert_ne!(post(&job).text, before);
+        h.undo(&mut job);
+        assert_eq!(post(&job).text, before);
+        // ---- a job from a 3D model keeps its model through undo, without a copy of it in every step
+        let mut solid = Job { geometry: mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap()), ..Default::default() };
+        solid.place();
+        let tris = solid.geometry.model.as_ref().unwrap().tris.len();
+        let mut h = History::default();
+        h.note(&mut solid);
+        solid.ops.push(Op::new(OpKind::Rough));
+        h.note(&mut solid);
+        solid.placement.up = Up::Bottom;
+        solid.place();
+        h.note(&mut solid);
+        assert!(h.past.iter().all(|j| j.geometry.model.is_none() && j.source.as_ref().is_none_or(|s| s.model.is_none())));
+        assert!(h.undo(&mut solid) && solid.placement.up == Up::Top && solid.ops.len() == 1);
+        assert!(solid.geometry.model.as_ref().is_some_and(|m| m.tris.len() == tris) && solid.source.as_ref().unwrap().model.is_some());
+        assert!(plan(&solid.ops[0], &solid.geometry).note.is_none());
+        assert!(h.undo(&mut solid) && solid.ops.is_empty() && solid.geometry.model.is_some());
+        // no more than a hundred steps are kept
+        let mut h = History::default();
+        let mut job = Job::default();
+        h.note(&mut job);
+        for k in 0..130 {
+            job.program = 2000 + k;
+            h.note(&mut job);
+        }
+        assert_eq!(h.past.len(), 100);
+    }
+
+    #[test]
+    fn a_changed_drawing_is_taken_in_and_the_toolpaths_follow() {
+        // a plate with a pocket and two holes, as a DXF would give it
+        let drawing = |pocket: [f64; 4], holes: &[[f64; 2]], extra: bool| {
+            let mut g = Geometry::default();
+            g.add_rect([0.0, 0.0], [100.0, 60.0], 0.0);
+            // (the new file lists things in another order)
+            if extra {
+                g.add_circle([50.0, 50.0], 4.0);
+            }
+            for h in holes {
+                g.add_circle(*h, 6.0);
+            }
+            g.add_rect([pocket[0], pocket[1]], [pocket[2], pocket[3]], 0.0);
+            g
+        };
+        let first = drawing([30.0, 20.0, 40.0, 20.0], &[[10.0, 10.0], [90.0, 10.0]], false);
+        let mut job = Job { geometry: first.clone(), ..Default::default() };
+        job.place();
+        job.came_from("plate.dxf", b"first");
+        assert!(job.source_mark != 0 && job.source_chains == 4 && job.source_mark != mark_of(b"second"));
+        // toolpaths on the pocket (outline 3), one hole (outline 1), and the plate's outside (outline 0)
+        job.ops = vec![
+            Op { chains: vec![3], name: "Pocket".into(), depth: 4.0, ..Op::new(OpKind::Pocket) },
+            Op { chains: vec![1], name: "Drill".into(), ..Op::new(OpKind::Drill) },
+            Op { chains: vec![0], side: Side::Outside, name: "Outside".into(), ..Op::new(OpKind::Contour) },
+        ];
+        // and something drawn here since: a slot
+        let mut slot = 0;
+        job.draw(|g| slot = g.add_slot([20.0, 50.0], [40.0, 50.0], 6.0));
+        job.ops.push(Op { chains: vec![slot], side: Side::Inside, diameter: 4.0, name: "Slot".into(), ..Op::new(OpKind::Contour) });
+        // ---- the drawing is changed in CAD: the pocket is longer and has moved, a hole has moved 3 mm, another hole is new
+        let second = drawing([28.0, 20.0, 50.0, 22.0], &[[10.0, 13.0], [90.0, 10.0]], true);
+        let report = job.reload(second, 0.0);
+        assert!(report.lost.is_empty() && report.found == 4, "{report:?}");
+        // each toolpath is on its own feature in the new drawing, wherever that now is in the list
+        let g = &job.geometry;
+        let box_of = |op: &Op| g.chain_box(op.chains[0]).unwrap();
+        assert_eq!(box_of(&job.ops[0]), ([28.0, 20.0], [50.0, 22.0]));
+        let hole = g.holes.iter().find(|h| h.chain == Some(job.ops[1].chains[0])).unwrap();
+        assert!((hole.at[0] - 10.0).abs() < 1e-9 && (hole.at[1] - 13.0).abs() < 1e-9);
+        assert_eq!(box_of(&job.ops[2]).1, [100.0, 60.0]);
+        // the slot drawn here is still there, after the file's outlines, and its toolpath still on it
+        let (lo, size) = box_of(&job.ops[3]);
+        assert!((lo[0] - 17.0).abs() < 1e-6 && (size[0] - 26.0).abs() < 1e-6 && g.chains.len() == 6);
+        // settings are as they were, and the program is cut from the new shape
+        assert!(job.ops[0].depth == 4.0 && job.source_chains == 5);
+        let posted = post(&job);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        check(&posted.text);
+        let far = plan(&job.ops[0], &job.geometry).paths.iter().flat_map(|p| p.pts.iter()).map(|q| q[0]).fold(0.0, f64::max);
+        assert!(far > 74.0 && far < 75.1, "{far}");
+        // ---- a feature taken out of the drawing: its toolpath loses it, and is named
+        let third = drawing([28.0, 20.0, 50.0, 22.0], &[[90.0, 10.0]], false);
+        let report = job.reload(third, 0.0);
+        assert_eq!(report.lost, vec!["Drill".to_string()]);
+        assert!(job.ops[1].chains.is_empty() && job.ops[0].chains.len() == 1 && job.ops[3].chains.len() == 1);
+        // ---- a model changed for another: the toolpaths that work from the model simply run on the new one
+        let (block, top) = read_file("stl", mesh::tests::block_stl().as_bytes()).unwrap();
+        let mut solid = Job { geometry: block.clone(), top, ..Default::default() };
+        solid.place();
+        solid.ops = vec![Op::new(OpKind::Rough)];
+        let before = solid.geometry.model.as_ref().unwrap().tris.len();
+        let mut smaller = block.clone();
+        smaller.scale(0.5);
+        let report = solid.reload(smaller, top * 0.5);
+        assert!(report.lost.is_empty() && solid.geometry.model.as_ref().unwrap().tris.len() == before);
+        let (lo, hi) = solid.geometry.model.as_ref().unwrap().bounds().unwrap();
+        assert!((hi[0] - lo[0] - 30.0).abs() < 1e-6 && plan(&solid.ops[0], &solid.geometry).note.is_none());
+        // a drawing file reads the same through this as through import
+        assert!(read_file("dxf", b"not a drawing").is_err() || read_file("dxf", b"not a drawing").unwrap().0.chains.is_empty());
+    }
+
+    #[test]
+    fn repeated_passes_become_sub_programs() {
+        // a plate with rounded corners, a pocket in it, and a hole
+        let mut g = Geometry::default();
+        g.add_rect([0.0, 0.0], [60.0, 40.0], 5.0);
+        g.add_rect([15.0, 10.0], [30.0, 20.0], 3.0);
+        g.add_circle([8.0, 8.0], 5.0);
+        // the plate cut out in five passes, and its pocket in four levels of rings
+        let ops = vec![
+            Op { chains: vec![0], side: Side::Outside, depth: 10.0, step_down: 2.0, ..Op::new(OpKind::Contour) },
+            Op { chains: vec![1], depth: 8.0, step_down: 2.0, diameter: 3.0, tool: 2, ..Op::new(OpKind::Pocket) },
+            Op { chains: vec![2], tool: 3, ..Op::new(OpKind::Drill) },
+        ];
+        let mut job = Job { geometry: g, ops, ..Default::default() };
+        let full = post(&job);
+        job.post.subs = true;
+        let short = post(&job);
+        assert!(short.notes.is_empty(), "{:?}", short.notes);
+        let (a, b) = (&full.text, &short.text);
+        // much shorter, with the passes called from the main program and written once after its end
+        assert!((b.lines().count() as f64) < 0.7 * a.lines().count() as f64, "{} {}", b.lines().count(), a.lines().count());
+        let calls: Vec<&str> = b.lines().filter(|l| l.starts_with("M98 P")).collect();
+        let subs: Vec<&str> = b.lines().filter(|l| l.starts_with('O') && *l != b.lines().nth(1).unwrap()).collect();
+        assert!(calls.len() >= 9 && subs.len() >= 2 && calls.iter().filter(|c| **c == "M98 P1001").count() == 5, "{calls:?} {subs:?}");
+        let end = b.lines().position(|l| l == "M30").unwrap();
+        assert!(b.lines().position(|l| l == "O1001").unwrap() > end && b.lines().filter(|l| *l == "M99").count() == subs.len() && b.trim_end().ends_with('%'));
+        // nothing but moves across in a sub-program: no heights, no tool changes
+        let mut inside = false;
+        for l in b.lines().skip(end + 1) {
+            if l.starts_with('O') { inside = true; continue; }
+            if l == "M99" { inside = false; continue; }
+            assert!(!inside || (!l.contains('Z') && !l.contains('T') && !l.contains("G0 ")), "{l}");
+        }
+        // run by the control it is the very same cut: the same moves in the same order
+        let (x, y) = (check(a), check(b));
+        assert!(y.diagnostics.is_empty(), "{:?}", y.diagnostics.iter().take(5).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        assert_eq!(x.segments.len(), y.segments.len());
+        assert!(x.segments.iter().zip(&y.segments).all(|(p, q)| p.kind == q.kind && p.tool == q.tool && (0..3).all(|k| (p.to[k] - q.to[k]).abs() < 1e-9)));
+        // a toolpath cut only once has nothing to call: the drilling is as it was
+        assert!(b.contains("G83") && subs::factor("G1 X1. Y1.\nM30\n%\n", 2000, 6).1 == 0);
+        // with numbers on the lines and a start block of the user's own, it still runs the same
+        job.post.line_numbers = true;
+        job.post_edit.start = "G17 G40 G80".into();
+        let numbered = post(&job).text;
+        let z = check(&numbered);
+        assert!(z.diagnostics.is_empty() && z.segments.len() == x.segments.len(), "{:?}", z.diagnostics.iter().take(5).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        // a control with no sub-programs gets the program in full, and is told
+        job.post = output::PostConfig { subs: true, ..output::PostConfig::preset(output::Control::Grbl) };
+        job.post_edit = Default::default();
+        let grbl = post(&job);
+        assert!(!grbl.text.contains("M98") && grbl.notes.iter().any(|n| n.contains("Sub-programs")));
+    }
+
+    #[test]
+    fn toolpaths_can_be_cut_as_their_mirror_image() {
+        // an L-shaped part, which is not its own mirror image, with a hole near one end
+        let mut g = Geometry::default();
+        g.add_line(vec![[0.0, 0.0], [40.0, 0.0], [40.0, 10.0], [10.0, 10.0], [10.0, 30.0], [0.0, 30.0]], true);
+        g.add_circle([35.0, 5.0], 4.0);
+        let op = Op { chains: vec![0], side: Side::Outside, lead: 3.0, ..Op::new(OpKind::Contour) };
+        let usual = plan(&op, &g);
+        // ---- left for right about X = 50: the foot of the L now points the other way
+        let mirrored = plan(&Op { mirror: 1, mirror_at: 50.0, ..op.clone() }, &g);
+        assert!(mirrored.note.is_none() && mirrored.paths.len() == 1 && mirrored.leads.len() == 1);
+        let (a, b) = (&usual.paths[0], &mirrored.paths[0]);
+        let (lo, hi) = bounds_of(b.pts.iter().copied()).unwrap();
+        assert!((lo[0] - 57.0).abs() < 0.1 && (hi[0] - 103.0).abs() < 0.1 && (lo[1] + 3.0).abs() < 0.1 && (hi[1] - 33.0).abs() < 0.1, "{lo:?} {hi:?}");
+        // every point is the mirror of one of the original's, and it starts at the mirror of the same place
+        assert!(b.pts.iter().all(|q| a.pts.iter().any(|p| (100.0 - p[0] - q[0]).abs() < 1e-9 && (p[1] - q[1]).abs() < 1e-9)));
+        assert!((b.pts[0][0] - (100.0 - a.pts[0][0])).abs() < 1e-9 && (b.pts[0][1] - a.pts[0][1]).abs() < 1e-9);
+        // it still goes clockwise round the outside, which is climb milling: not turned into conventional
+        let way = |c: &Path2| Chain { pts: c.pts.clone(), closed: true }.area();
+        assert!(way(a) < 0.0 && way(b) < 0.0 && (way(a) - way(b)).abs() < 1e-6);
+        // and the arcs on and off are still off the part, with the tool's way on leading into the path
+        let (la, lb) = (usual.leads[0].unwrap(), mirrored.leads[0].unwrap());
+        assert!((lb.from[0] - (100.0 - la.to[0])).abs() < 1e-9 && (lb.to[0] - (100.0 - la.from[0])).abs() < 1e-9 && (lb.centre[0] - (100.0 - la.centre[0])).abs() < 1e-9);
+        let off = |q: [f64; 2], mirror: bool| { let x = if mirror { 100.0 - q[0] } else { q[0] }; !(x > 0.0 && x < 40.0 && q[1] > 0.0 && q[1] < 10.0 || x > 0.0 && x < 10.0 && q[1] > 0.0 && q[1] < 30.0) };
+        assert!(off(lb.from, true) && off(lb.to, true) && off(lb.centre, true));
+        // the same program shape: as many moves, and it reads clean
+        let posted = post(&Job { geometry: g.clone(), ops: vec![Op { mirror: 1, mirror_at: 50.0, ..op.clone() }], ..Default::default() });
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        let an = check(&posted.text);
+        assert!(an.diagnostics.is_empty() && an.segments.iter().all(|s| s.to[0] > 50.0 || s.kind == crate::gcode::interp::MoveKind::Rapid));
+        // ---- top for bottom about Y = 0, keeping the original: both are cut, a matched pair
+        let pair = plan(&Op { mirror: 2, mirror_at: -5.0, mirror_keep: true, ..op.clone() }, &g);
+        assert!(pair.paths.len() == 2 && pair.leads.len() == 2 && pair.paths[0].pts == a.pts);
+        let (lo, hi) = bounds_of(pair.paths[1].pts.iter().copied()).unwrap();
+        assert!((hi[1] + 7.0).abs() < 0.1 && (lo[1] + 43.0).abs() < 0.1, "{lo:?} {hi:?}");
+        // ---- holes mirror too, and a mirror is repeated like anything else
+        let holes = plan(&Op { mirror: 1, mirror_at: 50.0, rep_y: 2, rep_dy: 100.0, ..Op::new(OpKind::Drill) }, &g).holes;
+        assert_eq!(holes.iter().map(|h| (h[0].round() as i64, h[1].round() as i64)).collect::<Vec<_>>(), vec![(65, 5), (65, 105)]);
+        // ---- with the control's compensation the tool is still on the left: the ways on and off change places
+        let comp = plan(&Op { comp: CutComp::Control, lead: 0.0, mirror: 1, mirror_at: 50.0, ..op.clone() }, &g);
+        let (from, to) = comp.comp_leads[0].unwrap();
+        let (start, next) = (comp.paths[0].pts[0], comp.paths[0].pts[1]);
+        let (d, f) = ([next[0] - start[0], next[1] - start[1]], [start[0] - from[0], start[1] - from[1]]);
+        // (coming on from behind and to the left of the way the path sets off)
+        assert!(d[0] * f[0] + d[1] * f[1] > 0.0 && d[0] * f[1] - d[1] * f[0] < 0.0 && (to[0] - from[0]).hypot(to[1] - from[1]) > 1.0, "{from:?} {start:?} {next:?}");
+        // ---- a pocket that spirals down cannot be run backwards: it is mirrored, and says it cuts the other way round
+        let pocket = Op { chains: vec![0], adaptive: true, diameter: 3.0, mirror: 1, mirror_at: 50.0, ..Op::new(OpKind::Pocket) };
+        let p = plan(&pocket, &g);
+        assert!(p.note.is_none() && p.warnings.iter().any(|w| w.contains("other way round")) && p.paths3.iter().flatten().all(|q| q[0] > 60.0 - 1e-6));
+        assert!(p.paths3[0][0][2] > p.paths3[0][p.paths3[0].len() - 1][2]);
+        // a 3D toolpath is not mirrored: there is only the one model
+        let block = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        assert_eq!(plan(&Op { mirror: 1, mirror_at: 100.0, step_over: 0.5, ..Op::new(OpKind::Surface) }, &block).paths3, plan(&Op { step_over: 0.5, ..Op::new(OpKind::Surface) }, &block).paths3);
+    }
+
+    #[test]
+    fn a_t_slot_is_cut_from_the_edge_and_left_the_way_it_came() {
+        use crate::stock::{ToolKind as K, ToolShape, VoxelStock, CUT, SOLID};
+        // a plate 60 x 40 x 20 with a line along its middle from one edge to X40
+        let mut g = Geometry::default();
+        g.add_rect([0.0, 0.0], [60.0, 40.0], 0.0);
+        let line = g.add_line(vec![[0.0, 20.0], [40.0, 20.0]], false).unwrap();
+        let mut job = Job { geometry: g, ..Default::default() };
+        job.stock.thickness = 20.0;
+        job.place();
+        // first the neck of the slot with a 6 mm end mill, 10 deep; then a 16 mm T-slot cutter along its foot
+        let neck = Op { chains: vec![line], side: Side::On, depth: 10.0, step_down: 5.0, ..Op::new(OpKind::Contour) };
+        let tee = Op { chains: vec![line], side: Side::On, depth: 10.0, undercut: true, diameter: 16.0, tool_kind: K::TSlot, tool_name: "16 mm T-slot cutter".into(), flute_len: 4.0, tool: 2, ..Op::new(OpKind::Contour) };
+        let p = plan(&tee, &job.geometry);
+        assert!(p.note.is_none() && p.paths3.len() == 1, "{:?}", p.note);
+        let path = &p.paths3[0];
+        // it comes down off the stock, more than its radius clear of the edge, and is carried there along the line
+        assert!(path[0][0] < -9.0 && (path[0][1] - 20.0).abs() < 1e-9 && p.warnings.iter().any(|w| w.contains("carried on")), "{:?} {:?}", path[0], p.warnings);
+        // at one depth all the way, to the end of the line and back out to where it came in
+        assert!(path.iter().all(|q| (q[2] + 10.0).abs() < 1e-9));
+        assert!(path.iter().any(|q| (q[0] - 40.0).abs() < 1e-9) && (path[path.len() - 1][0] - path[0][0]).abs() < 1e-9);
+        // ---- run on the solid: the slot is a T, its roof standing, and nothing hit on the way in or out
+        job.ops = vec![neck, tee.clone()];
+        let posted = post(&job);
+        assert!(posted.summary.iter().all(|s| s.is_some()), "{:?}", posted.notes);
+        let a = check(&posted.text);
+        let (lo, hi) = job.stock_box.unwrap();
+        let mut solid = VoxelStock::new(lo, hi, 180, None);
+        let up = [0.0, 0.0, 1.0];
+        for s in &a.segments {
+            let (tool, len) = if s.tool == 2 { (ToolShape::new(16.0, K::TSlot), 4.0) } else { (ToolShape::flat(6.0), 30.0) };
+            solid.cut_move_len(s.from, s.to, up, up, tool, len, s.kind == crate::gcode::interp::MoveKind::Rapid);
+        }
+        assert_eq!(solid.rapid_hits, 0);
+        assert_eq!(solid.at_point([20.0, 26.5, -8.0]), CUT);
+        assert_eq!(solid.at_point([20.0, 26.5, -4.0]), SOLID);
+        assert_eq!(solid.at_point([20.0, 22.0, -4.0]), CUT);
+        // (the round end of the slot, 8 mm past the end of the line, and no further)
+        assert_eq!(solid.at_point([46.0, 20.0, -8.0]), CUT);
+        assert_eq!(solid.at_point([50.0, 20.0, -8.0]), SOLID);
+        // ---- a line right across the plate: in at one edge and out at the other, no going back
+        // (drawn onto the placed part as it is: the stock stays the plate)
+        let mut g = job.geometry.clone();
+        let through = g.add_line(vec![[-12.0, 30.0], [72.0, 30.0]], false).unwrap();
+        let across = plan(&Op { chains: vec![through], ..tee.clone() }, &g);
+        assert!(across.warnings.is_empty() && across.paths3[0].len() == 2 && across.paths3[0][1][0] > 70.0);
+        // ---- a dovetail slot wider than the cutter: along one wall and back along the other, in and out at the same end
+        let dove = plan(&Op { slot_width: 24.0, tool_kind: K::Dovetail, ..tee.clone() }, &job.geometry);
+        let path = &dove.paths3[0];
+        // (a straight run is kept as its two ends: so by the moves, not their ends)
+        let run_at = |y: f64| path.windows(2).any(|w| (w[0][1] - y).abs() < 0.05 && (w[1][1] - y).abs() < 0.05 && (w[1][0] - w[0][0]).abs() > 30.0);
+        assert!(dove.note.is_none() && run_at(24.0) && run_at(16.0));
+        assert!(path[0][0] < -9.0 && (path[0][0] - path[path.len() - 1][0]).abs() < 1e-9 && (path[0][1] - path[path.len() - 1][1]).abs() < 1e-9 && path.iter().all(|q| (q[1] - 20.0).abs() < 4.05));
+        // ---- a slot that reaches no edge: down a hole made for the head, and back to it to come up
+        let inner = g.add_line(vec![[15.0, 8.0], [45.0, 8.0]], false).unwrap();
+        let blind = plan(&Op { chains: vec![inner], undercut_hole: true, ..tee.clone() }, &g);
+        let path = &blind.paths3[0];
+        assert!(blind.warnings.is_empty() && (path[0][0] - 15.0).abs() < 1e-9 && (path[path.len() - 1][0] - 15.0).abs() < 1e-9 && path.iter().any(|q| (q[0] - 45.0).abs() < 1e-9));
+        // a closed outline has no end to go in at
+        assert!(plan(&Op { chains: vec![0], ..tee.clone() }, &job.geometry).note.is_some());
+    }
+
+    #[test]
+    fn a_contour_can_break_its_top_edge() {
+        let g = plate();
+        let op = Op { chains: vec![0], side: Side::Outside, chamfer: 1.0, tool_kind: ToolKind::ChamferMill, ..Op::new(OpKind::Contour) };
+        let p = plan(&op, &g);
+        assert!(p.note.is_none(), "{:?}", p.note);
+        // one pass: the point of the cutter half a millimetre outside the edge, 1.5 down
+        assert!(p.depths.len() == 1 && (p.depths[0] - 1.5).abs() < 1e-9, "{:?}", p.depths);
+        for q in p.paths.iter().flat_map(|c| c.pts.iter()) {
+            let away = (q[0] - q[0].clamp(0.0, 60.0)).hypot(q[1] - q[1].clamp(0.0, 40.0));
+            assert!((away - 0.5).abs() < 0.08, "{q:?}");
+        }
+        check(&post(&Job { geometry: g, ops: vec![op], ..Default::default() }).text);
+    }
+
+    #[test]
+    fn a_smaller_tool_cleans_only_the_corners_of_a_pocket() {
+        let g = plate();
+        let op = Op { chains: vec![0], depth: 5.0, step_down: 2.5, ..Op::new(OpKind::Pocket) };
+        // after a 20 mm tool: only near the four corners, which is where its round left material
+        let rest = plan(&Op { rest_tool: 20.0, ..op.clone() }, &g);
+        assert!(rest.note.is_none() && rest.paths.is_empty() && !rest.paths3.is_empty(), "{:?}", rest.note);
+        let corners = [[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]];
+        let to_corner = |q: &[f64; 3]| corners.iter().map(|c| (q[0] - c[0]).hypot(q[1] - c[1])).fold(f64::MAX, f64::min);
+        assert!(rest.paths3.iter().flatten().all(|q| to_corner(q) < 14.5), "{}", rest.paths3.iter().flatten().map(to_corner).fold(0.0, f64::max));
+        // right into each corner, as far as a 6 mm tool goes, at both depths; never nearer a wall than its radius
+        for c in corners {
+            let want = [c[0] + if c[0] < 30.0 { 3.0 } else { -3.0 }, c[1] + if c[1] < 20.0 { 3.0 } else { -3.0 }];
+            for z in [-2.5, -5.0] {
+                assert!(rest.paths3.iter().flatten().any(|q| (q[2] - z).abs() < 1e-9 && (q[0] - want[0]).hypot(q[1] - want[1]) < 0.6), "{want:?} {z}");
+            }
+        }
+        assert!(rest.paths3.iter().flatten().all(|q| q[0] > 2.9 && q[0] < 57.1 && q[1] > 2.9 && q[1] < 37.1));
+        // far less travel than the whole pocket
+        let all = plan(&Op { adaptive: true, ..op.clone() }, &g);
+        let length = |p: &Plan| p.paths3.iter().map(|q| q.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>()).sum::<f64>();
+        assert!(length(&rest) < 0.4 * length(&all), "{} {}", length(&rest), length(&all));
+        check(&post(&Job { geometry: g, ops: vec![Op { rest_tool: 20.0, ..op }], ..Default::default() }).text);
+    }
+
+    #[test]
+    fn a_surface_can_be_covered_in_other_patterns() {
+        // a plate 60 x 40 with a pyramid standing on it and a hole through it
+        let mut g = mesh::geometry(mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap());
+        let (lo, hi) = g.model.as_ref().unwrap().bounds().unwrap();
+        let base = Op { step_over: 0.3, ..Op::new(OpKind::Surface) };
+        let usual = plan(&base, &g);
+        // (a straight stretch is kept as its two ends: so measured to the moves, not their ends)
+        let near = |p: &Plan, x: f64, y: f64, by: f64| p.paths3.iter().flat_map(|q| q.windows(2)).any(|w| seg_dist2([x, y], [w[0][0], w[0][1]], [w[1][0], w[1][1]]).sqrt() < by);
+        for pattern in [Pattern::Spiral, Pattern::Radial, Pattern::Scallop] {
+            let p = plan(&Op { pattern, ..base.clone() }, &g);
+            assert!(p.note.is_none() && !p.paths3.is_empty(), "{pattern:?} {:?}", p.note);
+            // on the model, never under it, and all over it
+            assert!(p.paths3.iter().flatten().all(|q| q[2] >= lo[2] - 1e-6 && q[2] <= hi[2] + 1e-6), "{pattern:?}");
+            for ix in 1..=11 {
+                for iy in 1..=7 {
+                    assert!(near(&p, ix as f64 * 5.0, iy as f64 * 5.0, 2.2), "{pattern:?} misses {} {}", ix * 5, iy * 5);
+                }
+            }
+            // at the height the straight passes find there
+            for q in usual.paths3.iter().flatten().step_by(37).filter(|q| q[0] > 2.0 && q[0] < 58.0 && q[1] > 2.0 && q[1] < 38.0) {
+                let nearest = p.paths3.iter().flatten().min_by(|a, b| (a[0] - q[0]).hypot(a[1] - q[1]).total_cmp(&(b[0] - q[0]).hypot(b[1] - q[1]))).unwrap();
+                assert!((nearest[0] - q[0]).hypot(nearest[1] - q[1]) > 0.3 || (nearest[2] - q[2]).abs() < 1.5, "{pattern:?} {q:?} {nearest:?}");
+            }
+        }
+        // a pencil pass goes only along inside corners: here, round the foot of the pyramid
+        let pencil = plan(&Op { pattern: Pattern::Pencil, ..base.clone() }, &g);
+        assert!(pencil.note.is_none() && !pencil.paths3.is_empty(), "{:?}", pencil.note);
+        let length = |p: &Plan| p.paths3.iter().map(|q| q.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>()).sum::<f64>();
+        assert!(length(&pencil) < 0.2 * length(&usual), "{} {}", length(&pencil), length(&usual));
+        // (not round the outside of the plate or down the hole, where the tool is on nothing)
+        let (plo, phi) = bounds_of(pencil.paths3.iter().flatten().map(|q| [q[0], q[1]])).unwrap();
+        assert!(plo[0] > 0.0 && plo[1] > 0.0 && phi[0] < 30.0 && phi[1] < 40.0 && near(&pencil, 12.0, 20.0, 12.0), "{plo:?} {phi:?}");
+        // morphing between two lines: passes from one to the other, a stepover apart
+        g.chains.push(Chain { pts: vec![[35.0, 5.0], [55.0, 5.0]], closed: false });
+        g.chains.push(Chain { pts: vec![[35.0, 35.0], [55.0, 25.0]], closed: false });
+        let (a, b) = (g.chains.len() - 2, g.chains.len() - 1);
+        let morph = plan(&Op { pattern: Pattern::Morph, chains: vec![a, b], ..base.clone() }, &g);
+        assert!(morph.note.is_none(), "{:?}", morph.note);
+        assert!(morph.paths3.iter().flatten().all(|q| q[0] > 34.9 && q[0] < 55.1 && q[1] > 4.9 && q[1] < 35.1));
+        assert!(near(&morph, 45.0, 5.0, 0.6) && near(&morph, 35.0, 35.0, 0.6) && near(&morph, 55.0, 25.0, 0.6) && near(&morph, 45.0, 17.0, 1.2));
+        assert!(plan(&Op { pattern: Pattern::Morph, chains: vec![a], ..base.clone() }, &g).note.is_some());
+        // flow: passes that follow one line over the whole surface, each a stepover further from it
+        let flow = plan(&Op { pattern: Pattern::Flow, chains: vec![a], ..base.clone() }, &g);
+        assert!(flow.note.is_none() && flow.paths3.len() > 10, "{:?} {}", flow.note, flow.paths3.len());
+        // the line itself is one of them
+        assert!(flow.paths3.iter().any(|q| q.iter().all(|v| (v[1] - 5.0).abs() < 1e-9) && q[0][0].min(q[q.len() - 1][0]) < 35.1 && q[0][0].max(q[q.len() - 1][0]) > 54.9));
+        // and nothing of the part is left out
+        for ix in 1..=11 {
+            for iy in 1..=7 {
+                assert!(near(&flow, ix as f64 * 5.0, iy as f64 * 5.0, 2.2), "flow misses {} {}", ix * 5, iy * 5);
+            }
+        }
+        // straight out from the middle of the line the passes run along it: level in Y where the plate is flat
+        let beside: Vec<&[f64; 3]> = flow.paths3.iter().flatten().filter(|q| q[0] > 44.0 && q[0] < 46.0 && q[1] > 6.0 && q[1] < 9.5).collect();
+        assert!(!beside.is_empty());
+        // with no line chosen there is nothing to follow
+        assert!(plan(&Op { pattern: Pattern::Flow, ..base.clone() }, &g).note.is_some());
+        // across: the passes cross the line instead, a stepover apart along it
+        let across = plan(&Op { pattern: Pattern::Flow, flow_across: true, chains: vec![a], ..base.clone() }, &g);
+        assert!(across.note.is_none() && across.paths3.len() >= 8, "{:?} {}", across.note, across.paths3.len());
+        // where a pass meets the line it is going across it, not along it
+        let mut crossings = 0;
+        for path in &across.paths3 {
+            for w in path.windows(2) {
+                if (w[0][1] - 5.0) * (w[1][1] - 5.0) <= 0.0 && w[0][0] > 36.0 && w[0][0] < 54.0 && (w[1][1] - w[0][1]).abs() > 1e-9 {
+                    crossings += 1;
+                    assert!((w[1][1] - w[0][1]).abs() > (w[1][0] - w[0][0]).abs(), "{w:?}");
+                }
+            }
+        }
+        assert!(crossings >= 8, "{crossings}");
+        // they reach well away from the line, out over the part
+        assert!(across.paths3.iter().flatten().any(|q| q[1] > 30.0) && across.paths3.iter().flatten().any(|q| q[1] < 2.0));
+        // projecting a line onto the model, and engraving it half a millimetre in
+        let on = plan(&Op { pattern: Pattern::Project, chains: vec![a], ..base.clone() }, &g);
+        let cut = plan(&Op { pattern: Pattern::Project, chains: vec![a], engrave: 0.5, ..base.clone() }, &g);
+        assert!(on.note.is_none() && on.paths3.len() == 1 && on.paths3[0].iter().all(|q| (q[1] - 5.0).abs() < 1e-9 && q[0] >= 35.0 - 1e-9 && q[0] <= 55.0 + 1e-9));
+        assert!((on.paths3[0][0][2] - cut.paths3[0][0][2] - 0.5).abs() < 1e-9);
+        // and on a 5-axis machine the projected line is followed with the tool leaned to the surface
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.place();
+        j.rotary = RotaryAxes::Five;
+        let lean = plan_oriented(&Op { pattern: Pattern::Project, chains: vec![b], lean: 20.0, ..base.clone() }, &j, None);
+        assert!(lean.note.is_none() && lean.on_part && !lean.paths5.is_empty(), "{:?}", lean.note);
+    }
+
+    #[test]
+    fn flat_toolpaths_wrap_round_a_cylinder() {
+        let g = plate();
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.rotary = RotaryAxes::Four;
+        // round a 40 mm bar: 125.66 mm of Y is a full turn
+        let contour = Op { chains: vec![0], side: Side::Outside, depth: 4.0, step_down: 2.0, wrap: 40.0, ..Op::new(OpKind::Contour) };
+        let p = plan_oriented(&contour, &j, None);
+        assert!(p.note.is_none() && p.paths.is_empty() && !p.paths5.is_empty() && !p.on_part, "{:?}", p.note);
+        assert!(p.paths5.iter().flatten().all(|q| q[1] == 0.0 && q[4] == 0.0));
+        // two depths, 2 and 4 in from the surface
+        let mut radii: Vec<i64> = p.paths5.iter().flatten().map(|q| (q[2] * 1000.0).round() as i64).collect();
+        radii.sort();
+        radii.dedup();
+        assert_eq!(radii, vec![16000, 18000]);
+        // Y from -3 to 43 (the tool's radius outside the plate) is -8.6 to 123.2 degrees
+        let (least, most) = p.paths5.iter().flatten().fold((f64::MAX, f64::MIN), |m, q| (m.0.min(q[3]), m.1.max(q[3])));
+        assert!((least + 3.0 / (std::f64::consts::PI * 40.0) * 360.0).abs() < 0.2 && (most - 43.0 / (std::f64::consts::PI * 40.0) * 360.0).abs() < 0.2, "{least} {most}");
+        assert!(p.retract5 > 20.0 && p.clear5 > p.retract5);
+        // a hole becomes a hole pointing at the axis, at the angle its Y is round the bar
+        let drill = Op { wrap: 40.0, depth: 6.0, ..Op::new(OpKind::Drill) };
+        let d = plan_oriented(&drill, &j, None);
+        assert!(d.holes.is_empty() && d.paths5.len() == 1);
+        let hole = &d.paths5[0];
+        let angle = 20.0 / (std::f64::consts::PI * 40.0) * 360.0;
+        assert!(hole.iter().all(|q| q[0] == 30.0 && (q[3] - angle).abs() < 1e-9) && hole[0][2] > 20.0 && (hole[1][2] - 14.0).abs() < 1e-9, "{hole:?}");
+        // a pocket too, adaptive or not
+        let pocket = plan_oriented(&Op { chains: vec![0], adaptive: true, wrap: 40.0, ..Op::new(OpKind::Pocket) }, &j, None);
+        assert!(pocket.note.is_none() && !pocket.paths5.is_empty());
+        for op in [contour.clone(), drill] {
+            j.ops = vec![op];
+            let posted = post(&j);
+            assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+            assert!(check(&posted.text).stats.rotary_used[0]);
+        }
+        // with no rotary axis the drawing stays flat
+        j.rotary = RotaryAxes::None;
+        assert!(plan_oriented(&contour, &j, None).paths5.is_empty());
+    }
+
+    #[test]
+    fn a_leaning_wall_is_cut_with_the_side_of_the_tool() {
+        let g = plate();
+        let mut j = Job { geometry: g, ..Default::default() };
+        j.rotary = RotaryAxes::Five;
+        let op = Op { chains: vec![0], side: Side::Outside, depth: 6.0, step_down: 6.0, draft: 10.0, ..Op::new(OpKind::Contour) };
+        let p = plan_oriented(&op, &j, None);
+        assert!(p.note.is_none() && p.paths.is_empty() && p.on_part && !p.paths5.is_empty(), "{:?}", p.note);
+        let (sin, cos) = (10f64.to_radians().sin(), 10f64.to_radians().cos());
+        for q in p.paths5.iter().flatten() {
+            // leaned 10 degrees, its top towards the plate
+            assert!((q[3] - 10.0).abs() < 1e-9);
+            let d = rot_apply([q[3], 0.0, q[4]], [0.0, 0.0, 1.0]);
+            let to_plate = [q[0].clamp(0.0, 60.0) - q[0], q[1].clamp(0.0, 40.0) - q[1]];
+            assert!(d[0] * to_plate[0] + d[1] * to_plate[1] > 0.0, "{q:?} {d:?}");
+            // its lower corner on the foot of the wall: the tip's middle 3 cos 10 out, and 3 sin 10 up
+            assert!((q[2] - (-6.0 + 3.0 * sin)).abs() < 1e-9);
+            let away = to_plate[0].hypot(to_plate[1]);
+            assert!(away > 3.0 * cos - 0.08 && away < 3.0 + 0.08, "{away}");
+        }
+        // along a straight side the lean does not change; it swings round at the corners
+        assert!(p.paths5.iter().flat_map(|q| q.windows(2)).filter(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 5.0).all(|w| (w[0][4] - w[1][4]).abs() < 1e-9));
+        j.ops = vec![op.clone()];
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        assert!(check(&posted.text).stats.tcp);
+        // on a machine that cannot lean the tool it is an ordinary contour
+        j.rotary = RotaryAxes::Four;
+        assert!(plan_oriented(&op, &j, None).paths5.is_empty());
+    }
+}

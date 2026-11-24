@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=BiCAM
+GenericName=G-code Editor
+Comment=Edit, check and simulate G and M code for mills, lathes and 3D printers
+Exec=bicam %F
+Icon=bicam
+Terminal=false
+Categories=Development;Engineering;
+MimeType=text/x-gcode;text/plain;
+StartupWMClass=bicam

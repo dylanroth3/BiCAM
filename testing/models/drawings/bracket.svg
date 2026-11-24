@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A sample part for GM Edit's CAM layout: 80 x 50 mm bracket with a slot and three holes -->
+<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="50mm" viewBox="0 0 80 50">
+  <path d="M 6,0 H 74 A 6,6 0 0 1 80,6 V 30 L 60,50 H 6 A 6,6 0 0 1 0,44 V 6 A 6,6 0 0 1 6,0 Z" fill="none" stroke="black"/>
+  <rect x="24" y="18" width="30" height="12" rx="6" fill="none" stroke="black"/>
+  <circle cx="10" cy="10" r="2.5" fill="none" stroke="black"/>
+  <circle cx="70" cy="10" r="2.5" fill="none" stroke="black"/>
+  <circle cx="10" cy="40" r="2.5" fill="none" stroke="black"/>
+</svg>

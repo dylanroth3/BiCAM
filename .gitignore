@@ -1,0 +1,7 @@
+target/
+tools/
+# built packages: made again by the scripts in packaging/
+dist/
+testing/apps/*.AppImage
+testing/apps/*.exe
+testing/apps/*.zip

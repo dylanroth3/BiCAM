@@ -1,0 +1,12 @@
+# Lets the person sitting at the computer read a 3Dconnexion 3D mouse directly,
+# so that BiCAM can use it without the spacenavd driver.
+#
+# Install:
+#   sudo cp packaging/70-bicam-3dmouse.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+# then unplug the 3D mouse and plug it in again.
+
+# 3Dconnexion's own devices
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="256f", TAG+="uaccess"
+# the older ones, sold under Logitech's number
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c603|c605|c606|c621|c623|c625|c626|c627|c628|c629|c62b", TAG+="uaccess"

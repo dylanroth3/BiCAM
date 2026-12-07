@@ -331,12 +331,17 @@ fn from_model(job: &mut Job, m: &mesh::Mesh, notes: &mut Vec<String>) -> Vec<Fea
     });
     let mut found: Vec<Feature> = Vec::new();
     for (kind, chains, depth, through, flat) in made {
-        let chains: Vec<usize> = chains.iter().map(|k| index[*k]).collect();
-        let (a, b) = bounds_of(job.geometry.chains.get(chains[0]).map_or(&[][..], |c| &c.pts[..]).iter().copied()).unwrap_or(([0.0; 2], [0.0; 2]));
+        // Its size is that of the outline found in the model. (Not read back from the job's outlines by
+        // number: a part that lies another way up has outlines of its own, traced afresh, and these numbers
+        // are not theirs. Reading them there took the program down, where a part had been turned.)
+        let Some(first) = chains.first().and_then(|k| wanted.get(*k)) else { continue };
+        let (a, b) = bounds_of(first.iter().copied()).unwrap_or(([0.0; 2], [0.0; 2]));
+        let round = circle(first);
+        let chains: Vec<usize> = chains.iter().filter_map(|k| index.get(*k).copied()).collect();
         let size = [b[0] - a[0], b[1] - a[1]];
         let depth = (depth * 1000.0).round() / 1000.0;
         if kind == Kind::Hole {
-            let d = circle(&job.geometry.chains[chains[0]].pts).map_or(size[0], |c| c.1);
+            let d = round.map_or(size[0], |c| c.1);
             group_holes(&mut found, chains[0], d, depth, through, flat);
         } else {
             found.push(Feature { kind, chains, diameter: 0.0, size, depth, through, flat, on: true });
@@ -520,6 +525,44 @@ mod tests {
         assert!(p.paths.iter().flat_map(|c| c.pts.iter()).any(|q| q[0] > 60.0) && p.paths.iter().flat_map(|c| c.pts.iter()).all(|q| !(q[0] > 5.0 && q[0] < 50.0 && q[1] > 5.0 && q[1] < 35.0)));
         let posted = post(&job);
         assert!(posted.summary.iter().all(|s| s.is_some()), "{:?}", posted.notes);
+        // ---- the part turned on the table: the same features, their outlines turned with it. (Before 2026-12-06
+        // looking for features in a part that had been turned took the program down: found by the walk-through.)
+        for turn in [90.0, 33.0, -360.0] {
+            let mut turned = Job { geometry: mesh::geometry(part()), ..Default::default() };
+            turned.placement.turn = turn;
+            turned.place();
+            let (same, notes) = find(&mut turned);
+            assert!(notes.is_empty(), "turned {turn}: {notes:?}");
+            assert_eq!(same.iter().map(|f| (f.kind, f.chains.len(), f.through)).collect::<Vec<_>>(), found.iter().map(|f| (f.kind, f.chains.len(), f.through)).collect::<Vec<_>>(), "turned {turn}");
+            assert!(same.iter().zip(&found).all(|(a, b)| (a.depth - b.depth).abs() < 1e-6 && (a.size[0] - b.size[0]).abs() < 1e-6 && (a.diameter - b.diameter).abs() < 1e-6), "turned {turn}");
+            // every outline a feature names is an outline of the part as it lies, and is machined
+            assert!(same.iter().flat_map(|f| f.chains.iter()).all(|c| *c < turned.geometry.chains.len()), "turned {turn}");
+            if turn == 90.0 {
+                // (the 30 x 20 pocket lies 20 x 30 now)
+                let (_, size) = turned.geometry.chain_box(same[1].chains[0]).unwrap();
+                assert!((size[0] - 20.0).abs() < 1e-6 && (size[1] - 30.0).abs() < 1e-6, "{size:?}");
+            }
+            assert_eq!(toolpaths(&mut turned, &same), 5, "turned {turn}");
+            for op in &turned.ops {
+                let p = plan(op, &turned.geometry);
+                assert!(p.note.is_none(), "turned {turn}, {}: {:?}", op.name, p.note);
+            }
+            assert!(post(&turned).summary.iter().all(|s| s.is_some()), "turned {turn}");
+            // and turning it again leaves each toolpath on its own outlines
+            let picks: Vec<Vec<usize>> = turned.ops.iter().map(|o| o.chains.clone()).collect();
+            turned.placement.turn += 45.0;
+            turned.place();
+            assert_eq!(turned.ops.iter().map(|o| o.chains.clone()).collect::<Vec<_>>(), picks, "turned {turn}");
+        }
+        // another side up: its outlines are traced afresh, and the features are still found without a fault
+        for up in [Up::Bottom, Up::Front, Up::Left] {
+            let mut other = Job { geometry: mesh::geometry(part()), ..Default::default() };
+            other.placement.up = up;
+            other.placement.turn = 90.0;
+            other.place();
+            let (same, notes) = find(&mut other);
+            assert!(same.len() == found.len() && notes.iter().any(|n| n.contains("Side up")), "{up:?}: {notes:?}");
+        }
         // one switched off gets no toolpath
         let mut some = found.clone();
         some[4].on = false;

@@ -23,6 +23,16 @@ struct Trip {
     again: Analysis,
     /// Collisions found in the program as it was opened, against the recreated job.
     hits: Vec<String>,
+    /// A program that works on more than one work offset or pallet comes back with a setup for each:
+    /// what the setups after the first post, each checked.
+    rest: Vec<(cam::Posted, Analysis)>,
+}
+
+impl Trip {
+    /// What every setup of the job posts, each with its check.
+    fn all(&self) -> impl Iterator<Item = (&cam::Posted, &Analysis)> {
+        std::iter::once((&self.posted, &self.again)).chain(self.rest.iter().map(|r| (&r.0, &r.1)))
+    }
 }
 
 fn trip(name: &str) -> Trip {
@@ -32,19 +42,36 @@ fn trip(name: &str) -> Trip {
     let made = cam::recreate::from_program(&text, &opened, name).unwrap_or_else(|| panic!("{name} is not recreated"));
     let posted = cam::post(&made.job);
     let again = check(&posted.text, made.job.turn.is_some());
-    let hits = cam::collide::scan(&made.job, &cam::Posted { text, notes: vec![], summary: vec![], gain: None }).hits.iter().map(|h| h.says()).collect();
-    Trip { opened, made, posted, again, hits }
+    // the program as it was opened, looked through against the job: setup by setup, each against the moves
+    // made on its own work offset and pallet
+    let as_opened = cam::Posted { text, notes: vec![], summary: vec![], gain: None };
+    let mut hits: Vec<String> = Vec::new();
+    let mut rest = Vec::new();
+    let mut job = made.job.clone();
+    for k in 0..made.stations.len().max(1) {
+        let station = made.stations.get(k).map(|s| (s.pallet, s.wcs));
+        if k > 0 {
+            job.activate(k);
+            let posted = cam::post(&job);
+            let again = check(&posted.text, job.turn.is_some());
+            rest.push((posted, again));
+        }
+        hits.extend(cam::collide::scan_station(&job, &as_opened, station).hits.iter().map(|h| format!("setup {}: {}", k + 1, h.says())));
+    }
+    Trip { opened, made, posted, again, hits, rest }
 }
 
 /// A program's own toolpaths do not collide with, or cut into, the model made from them.
 #[test]
 fn a_recreated_job_finds_no_fault_with_its_own_program() {
-    for name in ["mill.nc", "mastercam.nc", "recreate_example.nc", "grbl.nc", "pallets.nc", "two_offsets.nc", "lathe.nc", "lathe_wrong_order.nc", "mill_turn.nc", "wire_punch.nc", "laser_sheet.nc", "plasma_sheet.nc", "waterjet_sheet.nc"] {
+    for name in ["mill.nc", "mastercam.nc", "recreate_example.nc", "grbl.nc", "pallets.nc", "two_offsets.nc", "lathe.nc", "lathe_wrong_order.nc", "mill_turn.nc", "wire_punch.nc", "laser_sheet.nc", "plasma_sheet.nc", "waterjet_sheet.nc", "two_ends.nc", "driven_tools.nc", "camshaft.nc"] {
         let t = trip(name);
         assert!(t.hits.is_empty(), "{name}: collisions in the program as opened: {:?}", t.hits);
-        let into: Vec<&String> = t.posted.notes.iter().filter(|n| n.contains("into the model")).collect();
-        assert!(into.is_empty(), "{name}: {into:?}");
-        assert_eq!(t.again.count(Severity::Error), 0, "{name}: errors in what is posted again: {:?}", t.again.diagnostics.iter().filter(|d| d.severity == Severity::Error).map(|d| &d.message).collect::<Vec<_>>());
+        for (posted, again) in t.all() {
+            let into: Vec<&String> = posted.notes.iter().filter(|n| n.contains("into the model")).collect();
+            assert!(into.is_empty(), "{name}: {into:?}");
+            assert_eq!(again.count(Severity::Error), 0, "{name}: errors in what is posted again: {:?}", again.diagnostics.iter().filter(|d| d.severity == Severity::Error).map(|d| &d.message).collect::<Vec<_>>());
+        }
     }
 }
 
@@ -53,9 +80,12 @@ fn a_recreated_job_finds_no_fault_with_its_own_program() {
 fn a_recreated_milling_job_posts_much_the_same_work() {
     for name in ["mill.nc", "mastercam.nc", "recreate_example.nc", "grbl.nc", "pallets.nc", "two_offsets.nc"] {
         let t = trip(name);
-        let (was, now) = (t.opened.stats.feed_len, t.again.stats.feed_len);
+        // (all the setups together: a program that does two parts comes back as a setup for each)
+        let (was, now) = (t.opened.stats.feed_len, t.all().map(|p| p.1.stats.feed_len).sum::<f64>());
         assert!(now > was * 0.75 && now < was * 1.25, "{name}: {was:.0} mm of cutting became {now:.0}");
-        assert_eq!(t.again.count(Severity::Warning), 0, "{name}: {:?}", t.again.diagnostics.iter().filter(|d| d.severity == Severity::Warning).map(|d| &d.message).collect::<Vec<_>>());
+        for (_, again) in t.all() {
+            assert_eq!(again.count(Severity::Warning), 0, "{name}: {:?}", again.diagnostics.iter().filter(|d| d.severity == Severity::Warning).map(|d| &d.message).collect::<Vec<_>>());
+        }
     }
 }
 
@@ -109,13 +139,119 @@ fn a_recreated_lathe_profile_keeps_its_curves() {
     assert!(turn.radius(-38.0) > 15.5 && turn.radius(-38.0) < 16.5, "{}", turn.radius(-38.0));
 }
 
-/// Work with driven tools is not recreated, and that is said; the chuck is put behind where they work.
+/// Work with driven tools is made again where it can be told from the program: holes in the end, holes across
+/// the part, flats on the end. The chuck is put behind where they work. (Before 2026-12-06 none of it was.)
 #[test]
-fn driven_tool_work_on_a_lathe_is_said_to_be_left_out() {
+fn driven_tool_work_on_a_lathe_is_made_again() {
+    use bicam::cam::turn::TurnKind;
     let t = trip("mill_turn.nc");
-    assert!(t.made.notes.iter().any(|n| n.contains("driven tools") && n.contains("not made again")), "{:?}", t.made.notes);
     let turn = t.made.job.turn.as_ref().unwrap();
     assert!(turn.chuck_z().0 < -30.0, "the jaws begin at Z{}", turn.chuck_z().0);
+    let op = |kind: TurnKind| turn.ops.iter().find(|o| o.kind == kind).unwrap_or_else(|| panic!("no {:?} among {:?}", kind, turn.ops.iter().map(|o| o.kind).collect::<Vec<_>>()));
+    // the hexagon on the end: six flats 36 mm across, 8 deep in one cut, with a 10 mm cutter, its corners where the program has them
+    let hex = op(TurnKind::Flats);
+    assert_eq!((hex.count, hex.width, hex.depth, hex.cut_depth, hex.feed_min, hex.rpm, hex.tool), (6, 10.0, 8.0, 8.0, 200.0, 2500.0, 8), "{:?}", hex.name);
+    assert!((hex.across - 36.0).abs() < 0.011 && (hex.angle.rem_euclid(60.0) - 30.0).abs() < 0.011, "{} across, at {}", hex.across, hex.angle);
+    // four holes in the end on a 20 mm circle, the first at 45 degrees, 12 deep, pecked by 4
+    let end = op(TurnKind::EndDrill);
+    assert_eq!((end.count, end.circle, end.angle, end.depth, end.peck, end.feed_min, end.rpm, end.width, end.tool, end.tap), (4, 20.0, 45.0, 12.0, 4.0, 80.0, 3000.0, 6.0, 6, false));
+    // two holes across the collar at Z-30, drilled from its 46 mm diameter down to 24: 11 deep
+    let cross = op(TurnKind::CrossDrill);
+    assert_eq!((cross.count, cross.at_z, cross.angle, cross.peck, cross.feed_min, cross.width, cross.tool, cross.y_off), (2, -30.0, 0.0, 4.0, 60.0, 6.0, 7, 0.0));
+    assert!((cross.depth - 11.0).abs() < 0.06, "{}", cross.depth);
+    // in the program's own order, after the turning
+    assert_eq!(turn.ops.iter().map(|o| o.kind).filter(|k| TurnKind::LIVE.contains(k)).collect::<Vec<_>>(), vec![TurnKind::Flats, TurnKind::EndDrill, TurnKind::CrossDrill]);
+    assert!(t.made.notes.iter().any(|n| n.contains("driven tools") && n.contains("made again from the program's own lines")), "{:?}", t.made.notes);
+    assert!(!t.made.notes.iter().any(|n| n.contains("not made again")), "{:?}", t.made.notes);
+    // Posted again from the job, it is the same work: the hexagon's corners, the ring of holes, the cross holes.
+    let again = &t.posted.text;
+    // (the hexagon is gone round from the same corner, X26.558 Y0, in the same direction)
+    assert!(again.contains("G1 X26.5581 Y0. F200.\nG1 X13.2791 Y23.\nG1 X-13.2791 Y23.\n"), "{again}");
+    for line in ["G17 G112", "G0 X20. Y0. Z5. C45.", "G83 Z-12. R-3. Q4. F80.", "C135.", "C225.", "C315.", "G0 Z-30.", "G87 X24. R-3. Q4. F60.", "C180."] {
+        assert!(again.contains(line), "{line} is not in what is posted again:\n{again}");
+    }
+    assert!(t.posted.notes.iter().all(|n| !n.contains("do not fit") && !n.contains("no smaller") && !n.contains("past the end")), "{:?}", t.posted.notes);
+}
+
+/// A keyway milled along the part with a driven tool is made again as a keyway: where it is, how long, how
+/// deep and at what angle. (Before 2026-12-06 it was named as left out.)
+#[test]
+fn a_keyway_milled_on_a_lathe_is_made_again() {
+    // the mill-turn sample with a keyway milled along the collar in place of its cross holes
+    let text = sample("mill_turn.nc");
+    let (head, tail) = text.split_once("N445").unwrap();
+    let tail = tail.split_once("N490").unwrap().1;
+    let keyway = "N445 G0 X60. C90.\nN450 G0 Z-24.\nN455 G0 X48.\nN460 G1 X40. F30.\nN470 G1 Z-36. F60.\nN480 G0 X60.\nN490";
+    let text = format!("{head}{keyway}{tail}").replace("TWO CROSS HOLES THROUGH THE COLLAR", "KEYWAY ALONG THE COLLAR");
+    let opened = check(&text, true);
+    let made = cam::recreate::from_program(&text, &opened, "keyed").expect("a lathe job");
+    let turn = made.job.turn.as_ref().unwrap();
+    let key = turn.ops.iter().find(|o| o.kind == bicam::cam::turn::TurnKind::Keyway).unwrap_or_else(|| panic!("no keyway: {:?}", made.notes));
+    // along the 46 mm collar from Z-24 to Z-36, 3 deep (to the 40 diameter), at 90 degrees, in one level
+    assert_eq!((key.name.as_str(), key.count, key.angle, key.at_z, key.to_z, key.feed_min), ("Keyway along the collar", 1, 90.0, -24.0, -36.0, 60.0));
+    assert!((key.depth - 3.0).abs() < 0.01 && (key.cut_depth - 3.0).abs() < 0.01 && key.slot == 0.0 && key.sweep == 0.0, "{} {}", key.depth, key.cut_depth);
+    assert!(!made.notes.iter().any(|n| n.contains("not made again")), "{:?}", made.notes);
+    // posted from the job, it is cut to the same depth along the same stretch
+    let posted = cam::post(&made.job).text;
+    assert!(posted.contains("G1 X40. F") && posted.contains("G1 Z-36. F60."), "{posted}");
+}
+
+/// Work with a driven tool that is none of the shapes a job has is named as left out: here a pocket milled
+/// to one side of the centre line.
+#[test]
+fn driven_tool_work_that_cannot_be_told_is_said_to_be_left_out() {
+    let text = sample("mill_turn.nc");
+    let (head, tail) = text.split_once("N445").unwrap();
+    let tail = tail.split_once("N490").unwrap().1;
+    let pocket = "N445 G0 X60. Y2. C90.\nN450 G0 Z-24.\nN455 G0 X48.\nN460 G1 X42. F30.\nN465 G1 Y6. F60.\nN470 G1 Z-36.\nN475 G1 Y2.\nN478 G1 Z-24.\nN480 G0 X60.\nN485 G0 Y0.\nN490";
+    let text = format!("{head}{pocket}{tail}").replace("TWO CROSS HOLES THROUGH THE COLLAR", "POCKET OFF THE CENTRE LINE");
+    let opened = check(&text, true);
+    let made = cam::recreate::from_program(&text, &opened, "pocketed").expect("a lathe job");
+    let turn = made.job.turn.as_ref().unwrap();
+    use bicam::cam::turn::TurnKind;
+    assert!(turn.ops.iter().all(|o| !matches!(o.kind, TurnKind::Keyway | TurnKind::SidePocket | TurnKind::SideFlat | TurnKind::CrossDrill)), "{:?}", turn.ops.iter().map(|o| (&o.name, o.kind)).collect::<Vec<_>>());
+    assert!(made.notes.iter().any(|n| n.contains("not made again") && n.contains("Pocket off the centre line")), "{:?}", made.notes);
+    assert_eq!(made.summary.len(), turn.ops.len());
+    // (and what can be told still is)
+    assert!(turn.ops.iter().any(|o| o.kind == TurnKind::Flats) && turn.ops.iter().any(|o| o.kind == TurnKind::EndDrill));
+}
+
+/// The sample programs for what could not be made again before 2026-12-06 come back as the test notes say:
+/// a lathe program on two work offsets as two setups, each with its own bar; keyways, side flats, a side
+/// pocket and a slot on the face as those toolpaths; and free-form milling as a toolpath over a 3D model.
+#[test]
+fn the_samples_of_what_was_left_out_are_made_again() {
+    use bicam::cam::turn::TurnKind;
+    // ---- both ends of a shaft, on G54 and G55
+    let t = trip("two_ends.nc");
+    let job = &t.made.job;
+    assert_eq!(job.setups.iter().map(|s| (s.name.as_str(), s.wcs)).collect::<Vec<_>>(), vec![("G54", 54), ("G55", 55)], "{:?}", t.made.notes);
+    let ends: Vec<&bicam::cam::turn::TurnJob> = job.setups.iter().map(|s| s.turn.as_ref().expect("a lathe setup")).collect();
+    // a 36 bar turned to 32 for 25 mm; a 30 bar turned to 26 for 10 mm
+    let near = |a: f64, b: f64| (a - b).abs() < 0.06;
+    assert!(near(ends[0].bar_radius(), 18.0) && near(ends[0].radius(-10.0), 16.0) && near(ends[0].radius(-30.0), 18.0), "{} {} {}", ends[0].bar_radius(), ends[0].radius(-10.0), ends[0].radius(-30.0));
+    assert!(near(ends[1].bar_radius(), 15.0) && near(ends[1].radius(-5.0), 13.0) && near(ends[1].radius(-12.0), 15.0), "{} {} {}", ends[1].bar_radius(), ends[1].radius(-5.0), ends[1].radius(-12.0));
+    assert!(ends.iter().all(|e| e.ops.len() == 1 && e.ops[0].kind == TurnKind::Rough));
+    // each posts on its own offset, with its own toolpath
+    assert!(t.posted.text.contains("\nG54\n") && t.rest[0].0.text.contains("\nG55\n") && t.rest[0].0.text.contains("ROUGH BACK") && !t.posted.text.contains("ROUGH BACK"));
+    // ---- a keyway, flats on the side, a pocket and a slot on the face
+    let t = trip("driven_tools.nc");
+    let turn = t.made.job.turn.as_ref().expect("a lathe job");
+    assert!(!t.made.notes.iter().any(|n| n.contains("not made again")), "{:?}", t.made.notes);
+    let find = |k: TurnKind| turn.ops.iter().find(|o| o.kind == k).unwrap_or_else(|| panic!("no {k:?}: {:?}", turn.ops.iter().map(|o| (&o.name, o.kind)).collect::<Vec<_>>()));
+    let (key, flats, pocket, slot) = (find(TurnKind::Keyway), find(TurnKind::SideFlat), find(TurnKind::SidePocket), find(TurnKind::FaceSlot));
+    assert!((key.at_z, key.to_z, key.angle) == (-34.0, -46.0, 90.0) && near(key.depth, 3.0), "{:?}", (key.at_z, key.to_z, key.angle, key.depth));
+    assert!((flats.at_z, flats.to_z) == (-34.0, -46.0) && near(flats.across, 24.0), "{:?}", (flats.at_z, flats.to_z, flats.across));
+    assert!((pocket.at_z, pocket.to_z, pocket.angle) == (-33.0, -47.0, 270.0) && near(pocket.span, 12.0) && near(pocket.depth, 2.0), "{:?}", (pocket.at_z, pocket.to_z, pocket.angle, pocket.span, pocket.depth));
+    assert!(near(slot.circle, 12.0) && near(slot.sweep, 120.0) && near(slot.depth, 2.0), "{:?}", (slot.circle, slot.sweep, slot.depth));
+    assert!(t.made.job.geometry.model.is_none());
+    // ---- free-form milling: a cam on a shaft, made from a 3D model
+    let t = trip("camshaft.nc");
+    let turn = t.made.job.turn.as_ref().expect("a lathe job");
+    assert!(t.made.job.geometry.model.is_some() && t.made.notes.iter().any(|n| n.contains("3D model")), "{:?}", t.made.notes);
+    let free = turn.ops.iter().find(|o| o.kind == TurnKind::FreeForm).expect("free-form milling");
+    assert!(near(free.stepover, 0.5), "{}", free.stepover);
+    assert!(!t.made.notes.iter().any(|n| n.contains("not made again")), "{:?}", t.made.notes);
 }
 
 /// A rotary program is recreated with a warning that it is only roughly right.
@@ -146,4 +282,95 @@ fn a_recreated_wire_job_posts_its_passes_again() {
     assert_eq!((op.side, op.wire_passes), (cam::Side::Outside, 3));
     let (was, now) = (t.opened.stats.feed_len, t.again.stats.feed_len);
     assert!(now > was * 0.9 && now < was * 1.1, "{was:.0} mm of cutting became {now:.0}");
+}
+
+/// A program that works on two work offsets, or on two pallets, makes two parts: each comes back as a setup
+/// of its own, with its own toolpaths, on its own part. (Before 2026-12-06 they came back laid over each
+/// other, as one part that was never made.)
+#[test]
+fn each_work_offset_and_each_pallet_comes_back_as_its_own_setup() {
+    for (name, setups, offsets) in [("two_offsets.nc", ["G54", "G55"], [54, 55]), ("pallets.nc", ["Pallet 1", "Pallet 2"], [54, 54])] {
+        let t = trip(name);
+        let job = &t.made.job;
+        assert_eq!(job.setups.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), setups, "{name}");
+        assert_eq!(job.setups.iter().map(|s| s.wcs).collect::<Vec<_>>(), offsets, "{name}");
+        assert_eq!(t.made.stations.len(), 2, "{name}");
+        assert!(t.made.notes[0].contains("each is made again as a setup of its own"), "{name}: {:?}", t.made.notes);
+        // the plate has its two slots and its hole, the boss or ring its two cuts and its hole: and no more
+        let kinds = |k: usize| job.setups[k].ops.iter().map(|o| o.kind).collect::<Vec<_>>();
+        for k in 0..2 {
+            assert_eq!(kinds(k).iter().filter(|o| **o == cam::OpKind::Drill).count(), 1, "{name}, setup {}: {:?}", k + 1, kinds(k));
+            assert!(kinds(k).iter().any(|o| *o == cam::OpKind::Contour), "{name}, setup {}: {:?}", k + 1, kinds(k));
+            // each toolpath says how much the program cuts in it
+            assert_eq!(t.made.stations[k].summary.len(), job.setups[k].ops.len(), "{name}");
+        }
+        // two parts, drawn apart: nothing of one lies over the other
+        let model = job.source.as_ref().and_then(|g| g.model.as_ref()).expect("a model");
+        let (lo, hi) = model.bounds().unwrap();
+        let by = job.setups[1].placement.picked_xy[0];
+        assert!(by >= 80.0 && hi[0] - lo[0] > 100.0, "{name}: moved {by}, {:?} {:?}", lo, hi);
+        // (the plate is 70 long from X5: nothing of the other part, nor of its cuts, is within 10 mm of it)
+        assert!(model.tris.iter().flatten().all(|p| p[0] < 75.01 || p[0] > 85.0), "{name}");
+        // Each setup has its own part alone, and its own stock round it: not one stock round them both.
+        // (Before 2026-12-06 there was one, and a 3D toolpath of either setup worked over both parts.)
+        let whole = hi[0] - lo[0];
+        let mut k_job = job.clone();
+        let mut widths = Vec::new();
+        for k in 0..2 {
+            k_job.activate(k);
+            let (slo, shi) = k_job.stock_box.expect("a stock");
+            let (mlo, mhi) = k_job.geometry.model.as_ref().and_then(|m| m.bounds()).expect("the setup's part");
+            assert!((0..3).all(|a| (slo[a] - mlo[a]).abs() < 1e-6 && (shi[a] - mhi[a]).abs() < 1e-6), "{name}, setup {}: stock {:?} {:?}, part {:?} {:?}", k + 1, slo, shi, mlo, mhi);
+            assert!(k_job.placement.only.is_some() && k_job.geometry.part_xy.is_some(), "{name}");
+            // every toolpath's outlines are its own part's
+            assert!(k_job.ops.iter().flat_map(|o| o.chains.iter()).all(|c| k_job.geometry.owns(*c)), "{name}, setup {}", k + 1);
+            widths.push(shi[0] - slo[0]);
+        }
+        assert!(widths[0] + widths[1] < whole - 5.0 && widths.iter().all(|w| *w > 20.0), "{name}: {widths:?} of {whole}");
+        // Each setup has its zero where the program has it. The plate's hole is drilled at X40 Y20 of its own
+        // offset, the other part's at X40 Y25 of its own: so each setup posts.
+        let mut j = job.clone();
+        for (k, at) in [[40.0, 20.0], [40.0, 25.0]].into_iter().enumerate() {
+            j.activate(k);
+            let holes: Vec<[f64; 2]> = j.ops.iter().filter(|o| o.kind == cam::OpKind::Drill).flat_map(|o| o.chains.iter()).filter_map(|c| j.geometry.holes.iter().find(|h| h.chain == Some(*c))).map(|h| h.at).collect();
+            assert_eq!(holes.len(), 1, "{name}, setup {}", k + 1);
+            assert!((holes[0][0] - at[0]).abs() < 1e-6 && (holes[0][1] - at[1]).abs() < 1e-6, "{name}, setup {}: {:?}", k + 1, holes);
+            let posted = cam::post(&j);
+            assert!(posted.text.contains(&format!("X{}. Y{}.", at[0], at[1])), "{name}, setup {}:\n{}", k + 1, posted.text);
+            assert!(posted.text.contains(&format!("G{}", offsets[k])), "{name}");
+        }
+    }
+}
+
+/// A recreated plasma, laser or waterjet job pierces where the program does: in the scrap, a lead-in away
+/// from the part's line. (Before 2026-12-06 it pierced on the line, which marks the part.)
+#[test]
+fn a_recreated_sheet_job_pierces_in_the_scrap() {
+    for name in ["plasma_sheet.nc", "laser_sheet.nc", "waterjet_sheet.nc"] {
+        let t = trip(name);
+        let job = &t.made.job;
+        let torch = job.torch.as_ref().expect("a torch job");
+        assert!(torch.lead > 0.5, "{name}: lead-in {}", torch.lead);
+        assert_eq!(job.ops.iter().map(|o| o.side).collect::<Vec<_>>(), vec![cam::Side::Inside, cam::Side::Outside], "{name}");
+        // in what is posted again, every cut is begun off the outline it cuts, by the lead-in and half the kerf
+        let mut pierced = 0;
+        let mut cutting = false;
+        for s in &t.again.segments {
+            let flat = (s.to[0] - s.from[0]).hypot(s.to[1] - s.from[1]) > 1e-9;
+            if s.kind == bicam::gcode::interp::MoveKind::Rapid {
+                cutting = false;
+            } else if flat {
+                if !cutting {
+                    let off = job.geometry.chains.iter().filter(|c| c.closed).map(|c| c.distance([s.from[0], s.from[1]])).fold(f64::MAX, f64::min);
+                    assert!((off - (torch.lead + torch.kerf / 2.0)).abs() < 0.05, "{name}: pierced {off:.3} mm from the line");
+                    pierced += 1;
+                }
+                cutting = true;
+            }
+        }
+        assert_eq!(pierced, 2, "{name}");
+        // and as much is cut as the program cuts
+        let (was, now) = (t.opened.stats.feed_len, t.again.stats.feed_len);
+        assert!((now - was).abs() < was * 0.01, "{name}: {was:.1} mm of cutting became {now:.1}");
+    }
 }

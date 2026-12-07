@@ -2,7 +2,7 @@
 
 Everything needed to try BiCAM by hand: the program for Linux and Windows,
 and sample programs, drawings, models and jobs sorted by what they test.
-Built 2026-11-22. `CHECKLIST.md` is the full list of things to try
+Built 2026-12-06. `CHECKLIST.md` is the full list of things to try
 (a copy of `TESTING.md` from the project).
 
 None of these samples has been run on a machine. They are for trying the
@@ -29,8 +29,8 @@ and its model are recreated from it.
 | `recreate_example.nc` | Recreating a job: round corners, a pocket, a window cut through (its slug should not be shown), two holes. |
 | `mastercam.nc` | A program in another CAM system's style: tool list in remarks. |
 | `four_axis.nc`, `five_axis.nc` | Rotary axes in the viewer. |
-| `two_offsets.nc`, `offsets_mill.nc` | Work offsets: Transform > Work offset, and reading offsets back. |
-| `pallets.nc` | Pallet changes. |
+| `two_offsets.nc`, `offsets_mill.nc` | Work offsets: Transform > Work offset, and reading offsets back. In the CAM layout `two_offsets.nc` should come back as two setups, G54 and G55, each with its own part and toolpaths, the parts side by side. |
+| `pallets.nc` | Pallet changes. In the CAM layout it should come back as two setups, Pallet 1 and Pallet 2. |
 | `grbl.nc` | A small router's program: no tool changer. |
 
 ### lathe
@@ -38,14 +38,17 @@ and its model are recreated from it.
 |---|---|
 | `lathe.nc` | Face, rough, finish, groove, thread, drill. Drag toolpaths out of order in the tree and watch for Order warnings. |
 | `lathe_wrong_order.nc` | Finishes before it roughs: an Order warning should show as soon as it is opened in the CAM layout, in the tree and in Problems. |
-| `mill_turn.nc` | Driven tools on a lathe. |
+| `mill_turn.nc` | Driven tools on a lathe. In the CAM layout the hexagon, the four holes in the end and the two cross holes should come back as Mill flats, End drill and Cross drill toolpaths. |
+| `driven_tools.nc` | More driven-tool work. In the CAM layout it should come back with Keyway, Side flats, Pocket (a Side pocket) and Face slot toolpaths after the turning, and nothing named as left out. |
+| `camshaft.nc` | Free-form milling with a ball mill (5,800 lines; a few seconds to open). In the CAM layout the part should come back as a 3D model, a shaft with a cam on it, with a Free-form toolpath. |
+| `two_ends.nc` | A shaft turned from both ends, on G54 and G55. In the CAM layout it should come back as two setups under Setups, each with its own bar and profile. |
 | `offsets_lathe.nc` | Reading lathe tool offsets back. |
 
 ### wire-edm, plasma-laser-waterjet
 | File | Try |
 |---|---|
 | `wire_punch.nc` | A punch outline, three passes. Recreated as a wire job with one outline and 3 passes. |
-| `laser_sheet.nc`, `plasma_sheet.nc`, `waterjet_sheet.nc` | The same sheet on each cutting head. Each should be recognised as its own machine, with its kerf. |
+| `laser_sheet.nc`, `plasma_sheet.nc`, `waterjet_sheet.nc` | The same sheet on each cutting head. Each should be recognised as its own machine, with its kerf, the window as an inside cut and the part as an outside cut, at their drawn sizes (100 x 60, 40 x 20). Post from the job: each cut is pierced in the scrap, a lead-in away, and begins where the original begins it (each toolpath's Start reads Where the outline begins). |
 
 ### checker
 | File | Try |

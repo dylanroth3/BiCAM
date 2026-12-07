@@ -60,19 +60,259 @@ Automated only: nothing here was clicked by hand.
   right before trusting a program posted from such a job.
 - The checker said nothing of a coordinate no machine can reach.
 
-**Still open** (found, not fixed)
+**Fixed after the hunt** (the five items that were left open; each has a test)
 
-- [ ] A recreated plasma, laser or waterjet job pierces on the part's own
-      line when posted from the job: the program's lead-ins are left off the
-      outlines, and a cut on the line has no lead-in.
-- [ ] A program with two work offsets or pallets is recreated as one part
-      with both overlaid.
-- [ ] Driven-tool work on a lathe is not recreated (now said, not silent).
-- [ ] Fix and Attempt to fix all change a program that a CAM job wrote; the
-      change is lost the next time the job posts.
-- [ ] The window walk-through (every branch and toolpath window opened by
-      itself on every sample, pointer swept over it) found no crash, but it
-      never clicks: buttons inside the windows are untried.
+- A recreated plasma, laser or waterjet job pierced on the part's own line
+  when posted from the job. Its outlines are now the part's true size (half
+  the kerf the program allows for taken off again), each toolpath is an
+  inside or an outside cut by where the program pierces, and the lead-in,
+  overrun and joint are read from the program and set in the job.
+- A program on two work offsets, or two pallets, came back as one part with
+  both laid over each other. Each now comes back as a setup of its own, with
+  its own toolpaths, the parts drawn side by side.
+- Driven-tool work on a lathe was left out. Holes in the end, holes across
+  the part and flats milled on the end are now made again from the program's
+  lines. (Keyways, side flats, pockets, slots and free-form milling
+  followed: see **Fixed after that**, below.)
+- Fix and Attempt to fix all changed a program that a CAM job writes, and
+  the change was lost the next time the job posted. They are now greyed on
+  such a program, and say why.
+- The window walk-through never clicked. It now clicks, drags, types and
+  presses Enter, Tab and Escape at seeded places inside every window it
+  opens, then in the toolpaths list and the reports. Run in the CAM layout
+  over all 23 samples: 8,869 clicks, drags and key presses, about 300 to
+  440 a sample, and nothing crashed, hung or grew in memory (the most any
+  run held was 0.25 GB). A second pass with other click places over five
+  of the samples (about 2,040 more) was as clean. Two clicks asked for a
+  file dialog and were held back, as were all saves, so nothing was
+  written. Those clicks were blind, and that walk-through was built into
+  a throwaway copy of the program. (The one that took its place knows
+  what it clicks and is part of the source: see **Fixed after that**.)
+
+Check these by hand:
+
+- [ ] Open `samples/plasma_sheet.nc` in the CAM layout. The list has
+      **Window** and **Part**; open each: Window keeps **The outside (a
+      hole)**, Part **The inside (a part)**. The Plasma entry reads kerf
+      1.2, lead-in 5, overcut 1.
+- [ ] Press **Post from the job**. Each cut in the new program starts with
+      a rapid to a point 5 mm off the outline, in the scrap (inside the
+      window, outside the part), then a `G1` onto the cut. Compare with the
+      original: the same sizes, to a few hundredths.
+- [ ] The same with `samples/laser_sheet.nc` and
+      `samples/waterjet_sheet.nc` (lead-ins 2 and 4 mm).
+- [ ] Open `samples/two_offsets.nc`. Work offsets shows **G54** and
+      **G55**, each with one setup. G54 has the two slots and one hole; G55
+      the two round cuts and one hole. The viewer shows two parts side by
+      side, and only the moves of the setup that is picked.
+- [ ] Click the G55 setup: its zero mark is on the round boss, and the
+      Offset tabs above the picture have G55 picked. Collisions reports
+      nothing for either setup.
+- [ ] Open `samples/pallets.nc`: the same, with setups **Pallet 1** and
+      **Pallet 2**, both on G54.
+- [ ] Open `samples/mill_turn.nc` (controller set for a lathe). The list
+      has, after the turning: **Mill flats** (6 flats, 36 across, 8 deep),
+      **End drill** (4 holes on a 20 circle from 45 degrees, 12 deep, peck
+      4) and **Cross drill** (2 holes at Z-30, 11 deep). Post from the job:
+      the hexagon, `G83` with `C135. C225. C315.` and `G87 X24.` with
+      `C180.` are all there.
+- [ ] Import `samples/plate.dxf`, add a Contour, and make the program
+      wrong in a way the checker reports (Post > Customise > replace `G43`
+      with `G43.` say). In Problems, **Fix** and **Attempt to fix all** are
+      grey and say the program is written by its job.
+- [ ] Open `samples/checks_example.nc`: there the Fix buttons work as
+      before.
+
+**Fixed after that** (the five limits that were left; each has a test)
+
+- A recreated sheet job started each cut in the middle of its longest
+  straight side. A cut toolpath now has **Start**: *Middle of the longest
+  side* or *Where the outline begins*. A recreated job's outlines are
+  drawn from where the program begins each cut, and its toolpaths are set
+  to *Where the outline begins*, so the job begins each cut where the
+  program does.
+- A recreated job with a setup for each work offset had one stock round
+  all the parts, and a 3D (Surface) toolpath worked over every part. Each
+  setup now has its own part alone (**Part: Its own, of several**), with
+  its own stock round it, and a Surface toolpath works over that part
+  only. **Whole model** beside it goes back to all the parts.
+- Only a mill's program was split by work offset. Lathe, wire EDM, plasma,
+  laser and waterjet programs on more than one offset now come back with
+  a setup for each as well (on a lathe under **Setups**, each with its own
+  bar, profile and toolpaths).
+- Driven-tool work that was left out is now made again: **Keyway**
+  (straight or winding), **Side flats**, **Side pocket** (centred on the
+  part), **Face slot**, and **Free-form** milling with a ball mill. A
+  free-form job is made from a 3D model worked out from where the ball's
+  tip goes, since what it leaves is not round.
+- The walk-through is part of the source (`src/walk.rs`, built with
+  `--features walk`) and is no longer blind: see **The walk-through**,
+  below.
+
+**The walk-through**
+
+A copy built with `cargo build --release --features walk` (the packages
+are built without it) takes `bicam --walk-through FILE`. It opens the file
+with no window on the screen, in the CAM layout and then the Machinist
+layout, and works its way through what is there:
+
+- it reads every control from the window as a screen reader would, clicks
+  each with the pointer, and checks that the click landed on the control
+  it was aimed at. Where another control is in front it says so, and
+  presses the one it wanted by its name instead;
+- it types `7`, `0`, `-3`, `0.001`, `999999`, `abc` and `12.5` into the
+  number and text boxes;
+- after anything that changed a job it checks that the job saves and
+  opens again as the same job, posts a program with no broken number in
+  it, is taken back exactly by Undo and put back by Redo;
+- it watches the most memory the program has held at once (so a click
+  that asks for a gigabyte and gives it straight back counts), and ends
+  a walk with a fault when that has grown by more than 700 MB;
+- it times every click: over 4 seconds is listed as slow, over 30 is a
+  fault.
+
+Run it a few files at a time and under a limit on memory. It types
+numbers no one would, so what it finds can be a program that asks for
+everything the computer has: eight walks at once with no limit used up
+this computer's memory on 2026-12-06 and the desktop went down with them.
+
+```bash
+( ulimit -v 2500000; ./target/release/bicam --walk-through --steps 300 --trace samples/plate.dxf )
+```
+
+`--keep FILE` writes the job to FILE after every click, so a walk that
+hangs or is killed leaves behind the job that did it. `cargo test
+--release --features walk` runs a short walk as one of the tests
+(`the_walk_through_finds_nothing_wrong`); plain `cargo test` does not.
+
+The last run (2026-12-06; all 33 files in `samples/`, 300 steps in
+each layout, three files at a time under the limit above): 11,889
+clicks and entries made, 9,036 of them in the CAM layout (a drawing, a
+model or a job has next to nothing to click in the Machinist layout);
+2,050 changes to a job checked; no fault. The most memory one walk held
+was 474 MB, and the longest took 2 minutes 44 seconds (`five_axis.nc`).
+7 clicks were slow to answer (5 to 10 seconds), all in the CAM layout and
+all on the samples with a 3D model (`samples/camshaft.stl`,
+`samples/cube.step`, `samples/dome.stl`): see **Still open**.
+
+**Found by the walk-through, and fixed**
+
+- Undo did nothing in a job made again from a program until **Post from
+  the job** had been pressed (listed above, with its check by hand).
+- The program closed when a part with a 3D model was **Turned** on the
+  table after its features had been found: each feature was looked up by
+  the number its outline had before the turn. Features are now found the
+  same however the part is turned, and with the top up the drawing turns
+  with the part, so a toolpath keeps the outlines it was given. Test:
+  `features_are_found_in_a_model_and_machined`.
+- **Repeat** 200 x 200 with **Round a point** 360 on one toolpath made
+  14 million copies of it and asked for gigabytes of memory. A toolpath
+  whose copies come to more than 400,000 moves is now left out of the
+  program, with the reason beside it. So is one toolpath of more than
+  600,000 moves (two million for 3D work), 3D roughing of more than 2000
+  levels and 3D work of more than 10,000 passes. Test:
+  `numbers_out_of_all_reason_are_turned_away`.
+- A lathe drawing scaled up to tens of metres was programmed all the
+  same, and each step of Undo then kept 30 MB. A part over 10 m long is
+  now turned away for a lathe, with its reason. The same test.
+- Rough, Surface and Waterline on a model scaled up a thousand times
+  froze the window for minutes. They are turned away as above. The same
+  test.
+- Posting a pocket far deeper than its part took 11 seconds, nearly all
+  of it in the check for cutting into the model, which worked out the
+  same point over and over. It takes a third of a second now and reports
+  the same. There is no test of the time itself.
+- Switching a milling job with a fine 3D model to **Lathe** asked for
+  over a gigabyte for two seconds (`samples/five_axis.nc`, whose model
+  has 260,000 triangles): every point dotted over the model to find its
+  profile was kept, tens of millions of them. They are no longer kept,
+  and the profile comes out the same to the last bit (compared on seven
+  models, about each axis and from both ends). The walk did not report
+  this one, because it looked at memory only between clicks; it was seen
+  in the run's own figures. The walk now watches the peak, as above.
+  With the fix that file's walk holds 419 MB at most, where it held
+  1,350.
+- After a button had been clicked, Ctrl+Z did nothing and changes were
+  not noted for Undo until something else was clicked: the button was
+  taken for a box being typed in. Only a text box holds them back now.
+  This one has no test of its own; the walk checks Undo after every
+  click that changes a job.
+
+Check these by hand:
+
+- [ ] Import `samples/cube.step`, press **Templates > Find features...**
+      and make the toolpaths. Open **Placement** and set **Turned** to 90
+      (or press **90**): the program stays open, the toolpaths are still
+      there and still cut the same features, turned with the part.
+- [ ] Import `samples/plate.dxf`, add a **Pocket**, and in its settings
+      set **Repeat** to 200 x 200 and **Round a point** to 360. The
+      toolpath is left out of the program, with a reason beside it that
+      so many copies are out of all reason, and the window stays quick.
+      Ctrl+Z puts each number back.
+- [ ] Delete a toolpath with the **Delete** button and press Ctrl+Z
+      straight away, without clicking anywhere first: it comes back.
+- [ ] Open `samples/five_axis.nc` and press **Lathe**, with a system
+      monitor open beside it: the program's memory does not jump by a
+      gigabyte. **Mill** goes back.
+
+Check these by hand:
+
+- [ ] Open `samples/plasma_sheet.nc`. Open **Part**: **Start** reads
+      *Where the outline begins*. Press **Post from the job** and compare
+      with the original program: each cut goes onto its outline at the
+      same place as the original's. The pierce points differ only where
+      the original leads in at a slant.
+- [ ] Change **Start** to *Middle of the longest side*: the lead-in moves
+      to the middle of a side. Ctrl+Z puts it back.
+- [ ] Open `samples/two_offsets.nc`. Click the G54 setup, then the G55
+      setup: each time the stock box in the viewer goes round that part
+      alone, and the setup shows **Part: Its own, of several**. Press
+      **Whole model** on one: its stock now goes round both parts. Ctrl+Z
+      puts it back.
+- [ ] In the G55 setup add a **Surface** toolpath: its passes stay over
+      the round part and none run over the plate.
+- [ ] Open `samples/two_ends.nc` (a lathe program on G54 and G55).
+      **Setups** lists **G54** and **G55**. G54 has a 36 mm bar turned to
+      32 for 25 mm; G55 a 30 mm bar turned to 26 for 10 mm. Each shows its
+      own profile, and Post from the job writes the one that is picked.
+- [ ] Open `samples/driven_tools.nc` (a lathe program). After the turning
+      the list has **Keyway** (Z-34 to Z-46, 3 deep, at 90 degrees),
+      **Side flats** (24 across, Z-34 to Z-46), **Pocket** (a Side pocket
+      12 wide, Z-33 to Z-47, 2 deep) and **Face slot** (on a 12 circle,
+      120 degrees round, 2 deep). The box at the head of the list names
+      nothing as left out. Post from the job and compare the depths.
+- [ ] Open `samples/camshaft.nc` (a lathe program with free-form
+      milling; it takes a few seconds). The viewer shows a shaft with a
+      cam on it, not a round bar, and the box says the job is made from a
+      3D model. The list ends with a **Free-form** toolpath. Collisions
+      reports nothing.
+- [ ] In any recreated job (open `samples/mill.nc`), delete a toolpath
+      **before** pressing Post from the job, then press Ctrl+Z: it comes
+      back. (Undo did nothing there before.)
+
+**Still open**
+
+- [ ] Rotary programs are still recreated only roughly (said in the box).
+- [ ] A recreated sheet job pierces a lead-in's length straight out from
+      where the cut begins. Where the program leads in at a slant or on an
+      arc, its pierce point is a little to one side of the job's.
+- [ ] A free-form model is as good as the program's passes are close:
+      between two passes its surface is taken to run straight. A pocket
+      milled off the centre of the part, and free-form milling that
+      leaves nothing round at the part's biggest diameter, are still left
+      out and named in the box.
+- [ ] Some changes freeze the window for 5 to 10 seconds while the
+      toolpaths and the checks on them are worked out again, with nothing
+      on the screen to say the program is busy. The walk lists them as
+      slow. In the last run all seven were on the samples with a 3D
+      model: a **Stepover**, **Depth** or **Leave on walls** no one would
+      set, and **Surface**, **Waterline** and **Scale** on a job that had
+      been given such numbers.
+- [ ] The walk-through checks that a control does *something sound*, not
+      that a number is the right number or a picture is drawn right. It
+      does not drag in the viewer, use the right mouse button or the
+      keyboard shortcuts, and it holds back file dialogs, saves and
+      connections. The checklist below still wants a hand on the mouse.
 
 ---
 

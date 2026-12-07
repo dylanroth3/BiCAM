@@ -9,7 +9,24 @@ use super::{num, Geometry, Job};
 use serde::{Deserialize, Serialize};
 
 /// Distance between the stations the profile is known at, mm.
-const CELL: f64 = 0.05;
+pub(crate) const CELL: f64 = 0.05;
+
+/// The longest part a lathe job is made for, in millimetres. A profile is kept station by station, twenty to
+/// the millimetre, and every step of Undo keeps the profile: one for a part longer than this is a slip of the
+/// finger (a drawing scaled a thousand times over, a wrong unit), and would be millions of stations.
+pub const LONGEST: f64 = 10_000.0;
+
+/// How long the part is along the spindle, if that is longer than any part a lathe job is made for.
+pub fn too_long(g: &Geometry, axis: usize) -> Option<f64> {
+    let (lo, hi) = match &g.model {
+        Some(m) => {
+            let (lo, hi) = m.bounds()?;
+            (lo[axis.min(2)], hi[axis.min(2)])
+        }
+        None => g.chains.iter().flat_map(|c| c.pts.iter()).fold((f64::MAX, f64::MIN), |(l, h), p| (l.min(p[0]), h.max(p[0]))),
+    };
+    (hi - lo > LONGEST).then_some(hi - lo)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnKind {
@@ -776,6 +793,35 @@ impl Default for TurnJob {
     }
 }
 
+/// Points dotted all over a model, each as (along the axis, distance from it): the corners of every triangle,
+/// and across a triangle longer than two stations a point every two stations or so. They are handed over one
+/// at a time and not kept, since a fine model has tens of millions of them. Without `radii` the distance is
+/// not worked out (it is given as 0), for a caller that wants only how far along the part goes.
+fn dotted(m: &super::mesh::Mesh, axis: usize, mid: [f64; 2], radii: bool, mut f: impl FnMut([f64; 2])) {
+    let ax = axis.min(2);
+    let (p, q) = [(1, 2), (0, 2), (0, 1)][ax];
+    for t in &m.tris {
+        // the triangle's own corners in space, to walk across it
+        let c3 = t.map(|c| [c[0] as f64, c[1] as f64, c[2] as f64]);
+        let long = (0..3).map(|k| (0..3).map(|a| (c3[k][a] - c3[(k + 1) % 3][a]).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max);
+        let n = ((long / (CELL * 2.0)).ceil() as usize).clamp(1, 400);
+        if n == 1 {
+            for c in c3 {
+                f([c[ax], if radii { (c[p] - mid[0]).hypot(c[q] - mid[1]) } else { 0.0 }]);
+            }
+            continue;
+        }
+        for i in 0..=n {
+            for j in 0..=n - i {
+                let (a, b) = (i as f64 / n as f64, j as f64 / n as f64);
+                let c = 1.0 - a - b;
+                let s = [0, 1, 2].map(|k| a * c3[0][k] + b * c3[1][k] + c * c3[2][k]);
+                f([s[ax], if radii { (s[p] - mid[0]).hypot(s[q] - mid[1]) } else { 0.0 }]);
+            }
+        }
+    }
+}
+
 impl TurnJob {
     /// Work the profile out from the job's drawing or model.
     /// Take the profile from a drawing or model: the part as it sits in the
@@ -850,32 +896,24 @@ impl TurnJob {
             self.bore.clear();
             return;
         }
-        // (along the axis, distance from it) for points all over the part
+        // (nor has a part longer than any lathe part is: the job says so, and programs nothing)
+        if too_long(g, self.axis).is_some() {
+            self.profile.clear();
+            self.bore.clear();
+            return;
+        }
+        // (along the axis, distance from it) for points all over the part. A model's are not kept: a fine
+        // model has tens of millions of them, a gigabyte's worth, and all that is wanted of them is how far
+        // along the part goes and, station by station, the furthest and the nearest of them to the axis
         let mut pts: Vec<[f64; 2]> = Vec::new();
+        let mut mid = [0.0; 2];
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
         match &g.model {
             Some(m) => {
-                let Some((lo, hi)) = m.bounds() else { return };
+                let Some((blo, bhi)) = m.bounds() else { return };
                 let (p, q) = [(1, 2), (0, 2), (0, 1)][self.axis.min(2)];
-                let mid = [(lo[p] + hi[p]) / 2.0, (lo[q] + hi[q]) / 2.0];
-                for t in &m.tris {
-                    let v = t.map(|c| [c[self.axis.min(2)] as f64, (c[p] as f64 - mid[0]).hypot(c[q] as f64 - mid[1])]);
-                    // the triangle's own corners in space, to walk across it
-                    let c3 = t.map(|c| [c[0] as f64, c[1] as f64, c[2] as f64]);
-                    let long = (0..3).map(|k| (0..3).map(|a| (c3[k][a] - c3[(k + 1) % 3][a]).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max);
-                    let n = ((long / (CELL * 2.0)).ceil() as usize).clamp(1, 400);
-                    if n == 1 {
-                        pts.extend(v);
-                        continue;
-                    }
-                    for i in 0..=n {
-                        for j in 0..=n - i {
-                            let (a, b) = (i as f64 / n as f64, j as f64 / n as f64);
-                            let c = 1.0 - a - b;
-                            let s = [0, 1, 2].map(|k| a * c3[0][k] + b * c3[1][k] + c * c3[2][k]);
-                            pts.push([s[self.axis.min(2)], (s[p] - mid[0]).hypot(s[q] - mid[1])]);
-                        }
-                    }
-                }
+                mid = [(blo[p] + bhi[p]) / 2.0, (blo[q] + bhi[q]) / 2.0];
+                dotted(m, self.axis, mid, false, |p| (lo, hi) = (lo.min(p[0]), hi.max(p[0])));
             }
             None => {
                 // a drawing: X along the spindle, the distance from Y0 the radius. Its lines are
@@ -883,21 +921,76 @@ impl TurnJob {
                 for c in &g.chains {
                     pts.extend(c.pts.iter().map(|p| [p[0], p[1].abs()]));
                 }
+                if pts.is_empty() {
+                    self.profile.clear();
+                    self.bore.clear();
+                    return;
+                }
+                (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(l, h), p| (l.min(p[0]), h.max(p[0])));
             }
         }
-        if pts.is_empty() {
-            self.profile.clear();
-            self.bore.clear();
-            return;
-        }
-        let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(l, h), p| (l.min(p[0]), h.max(p[0])));
         let n = (((hi - lo) / CELL).ceil() as usize).max(1);
         let mut profile = vec![0.0f32; n];
-        for p in &pts {
+        // (the nearest to the axis is wanted for a model only: where its axis is in air, that is its bore)
+        let mut nearest = vec![f32::MAX; n];
+        let flip = self.flip;
+        let mut land = |p: [f64; 2]| {
             // how far back from the front face, whichever end that is
-            let back = if self.flip { p[0] - lo } else { hi - p[0] };
+            let back = if flip { p[0] - lo } else { hi - p[0] };
             let k = ((back / CELL) as usize).min(n - 1);
             profile[k] = profile[k].max(p[1] as f32);
+            nearest[k] = nearest[k].min(p[1] as f32);
+        };
+        match &g.model {
+            Some(m) => dotted(m, self.axis, mid, true, &mut land),
+            None => pts.iter().for_each(|p| land(*p)),
+        }
+        if let Some((m, (mlo, mhi))) = g.model.as_ref().and_then(|m| m.bounds().map(|b| (m, b))) {
+            // A model: each of its edges, station by station: the furthest it gets from the axis within the
+            // station, which along a straight edge is at one end of that stretch of it. No point inside a
+            // triangle is further from the axis than its edges get, so this is the part's radius exactly,
+            // where points dotted over the model only come near it. An edge counts for a station only if
+            // it reaches into it: a shoulder that stands on the line between two stations belongs to the
+            // one behind it, however the model's numbers happen to round.
+            let ax = self.axis.min(2);
+            let (p, q) = [(1, 2), (0, 2), (0, 1)][ax];
+            let mid = [(mlo[p] + mhi[p]) / 2.0, (mlo[q] + mhi[q]) / 2.0];
+            const REACH: f64 = 1e-3;
+            let mut exact = vec![0.0f32; n];
+            for t in &m.tris {
+                let c3 = t.map(|c| [c[0] as f64, c[1] as f64, c[2] as f64]);
+                for e in 0..3 {
+                    let (a, b) = (c3[e], c3[(e + 1) % 3]);
+                    let back = |x: f64| if self.flip { x - lo } else { hi - x };
+                    let (ba, bb) = (back(a[ax]), back(b[ax]));
+                    let (s_lo, s_hi) = (ba.min(bb), ba.max(bb));
+                    let at = |s: f64| {
+                        let f = if (bb - ba).abs() < 1e-12 { 0.0 } else { ((s - ba) / (bb - ba)).clamp(0.0, 1.0) };
+                        (a[p] + (b[p] - a[p]) * f - mid[0]).hypot(a[q] + (b[q] - a[q]) * f - mid[1])
+                    };
+                    if s_hi - s_lo < 2.0 * REACH * CELL {
+                        // an edge across the part, at one place along it: in the station it is in, unless it
+                        // stands on the line between two (what is each side of it says what those are)
+                        let f = (s_lo + s_hi) / 2.0 / CELL;
+                        if (f - f.round()).abs() > REACH && f >= 0.0 {
+                            let k = (f as usize).min(n - 1);
+                            exact[k] = exact[k].max(at(ba).max(at(bb)) as f32);
+                        }
+                        continue;
+                    }
+                    let (k0, k1) = ((s_lo / CELL + REACH).floor().max(0.0) as usize, ((s_hi / CELL - REACH).floor().max(0.0) as usize).min(n - 1));
+                    for (k, slot) in exact.iter_mut().enumerate().take(k1 + 1).skip(k0) {
+                        let (s0, s1) = ((k as f64 * CELL).max(s_lo), ((k + 1) as f64 * CELL).min(s_hi));
+                        *slot = slot.max(at(s0).max(at(s1)) as f32);
+                    }
+                }
+            }
+            // (a station no edge reaches into keeps what the points dotted over the model found there)
+            for k in 0..n {
+                if exact[k] > 0.0 {
+                    profile[k] = exact[k];
+                }
+            }
         }
         if g.model.is_none() {
             // each line of the drawing, station by station: the furthest it gets from the axis
@@ -961,7 +1054,6 @@ impl TurnJob {
                 // (a hair off the middle, so the line does not run along an edge between two triangles)
                 let (p0, q0) = ((mlo[p] + mhi[p]) / 2.0, (mlo[q] + mhi[q]) / 2.0 + 1.37e-4);
                 let mut skins = vec![0u32; n];
-                let mut nearest = vec![f32::MAX; n];
                 for t in &m.tris {
                     let v = t.map(|c| [c[ax] as f64, c[p] as f64, c[q] as f64]);
                     let (a_lo, a_hi) = (v[0][0].min(v[1][0]).min(v[2][0]), v[0][0].max(v[1][0]).max(v[2][0]));
@@ -980,11 +1072,6 @@ impl TurnJob {
                             skins[k] += 1;
                         }
                     }
-                }
-                for pt in &pts {
-                    let back = if self.flip { pt[0] - lo } else { hi - pt[0] };
-                    let k = ((back / CELL) as usize).min(n - 1);
-                    nearest[k] = nearest[k].min(pt[1] as f32);
                 }
                 for k in 0..n {
                     if skins[k] > 0 && skins[k] % 2 == 0 && nearest[k] < f32::MAX && nearest[k] > 0.01 {
@@ -1216,6 +1303,13 @@ fn plan_freeform(op: &TurnOp, job: &TurnJob, g: Option<&Geometry>, reachable: f6
     // what turning leaves at each place along the part: the model is on or below this everywhere
     let turned = job.reach();
     let top = |z: f64| turned[((-z / CELL).max(0.0) as usize).min(turned.len() - 1)] as f64 + op.leave_x.max(0.0);
+    // (the least it leaves within a tenth of a millimetre either way: on a chamfer or a taper the turned surface
+    // is that much lower a little nearer the front, and the model is read no finer than that; so a tool that is
+    // only following a slope turning has made is not taken to have something to mill)
+    let low = |z: f64| {
+        let k = ((-z / CELL).max(0.0) as usize).min(turned.len() - 1);
+        turned[k.saturating_sub(2)..=(k + 2).min(turned.len() - 1)].iter().copied().fold(f32::MAX, f32::min) as f64 + op.leave_x.max(0.0)
+    };
     let clear = job.bar_radius() + 5.0;
     let feed = num(op.feed_min.max(1.0));
     let plunge = num((op.feed_min * 0.5).max(1.0));
@@ -1225,7 +1319,7 @@ fn plan_freeform(op: &TurnOp, job: &TurnJob, g: Option<&Geometry>, reachable: f6
     for path in &surface.paths5 {
         // on the part only: not out past its front face, nor back into the bar it is still part of
         let pts: Vec<[f64; 3]> = path.iter().filter(|q| q[0] <= 0.0 && q[0] >= -len.min(reachable) + tr).map(|q| [q[0], q[2], q[3]]).collect();
-        let below: Vec<bool> = pts.iter().map(|q| q[1] < top(q[0]) - 0.03).collect();
+        let below: Vec<bool> = pts.iter().map(|q| q[1] < low(q[0]) - 0.03).collect();
         let mut k = 0;
         while k < pts.len() {
             if !below[k] {
@@ -1236,9 +1330,30 @@ fn plan_freeform(op: &TurnOp, job: &TurnJob, g: Option<&Geometry>, reachable: f6
             while k < pts.len() && below[k] {
                 k += 1;
             }
-            // a little run-in and run-out on the turned surface each side
-            let (a, b) = (start.saturating_sub(2), (k + 2).min(pts.len()));
-            let run = pts[a..b].to_vec();
+            // A little run-in and run-out on the turned surface each side: two points of the pass, or a
+            // millimetre and a half of it where its points are further apart than that (a pass along the
+            // part has few points on a straight stretch, and the tool need not feed the length of it).
+            const RUN: f64 = 1.5;
+            let far = |a: &[f64; 3], b: &[f64; 3]| (a[0] - b[0]).hypot((a[2] - b[2]).to_radians() * a[1].max(b[1]));
+            let reach_out = |from: usize, to: &mut dyn Iterator<Item = usize>| -> Vec<[f64; 3]> {
+                let (mut out, mut gone, mut at) = (Vec::new(), 0.0, pts[from]);
+                for i in to {
+                    let d = far(&at, &pts[i]);
+                    if gone + d > RUN && d > 1e-9 {
+                        let t = (RUN - gone) / d;
+                        out.push([0, 1, 2].map(|c| at[c] + (pts[i][c] - at[c]) * t));
+                        break;
+                    }
+                    out.push(pts[i]);
+                    gone += d;
+                    at = pts[i];
+                }
+                out
+            };
+            let mut run = reach_out(start, &mut (start.saturating_sub(2)..start).rev());
+            run.reverse();
+            run.extend_from_slice(&pts[start..k]);
+            run.extend(reach_out(k - 1, &mut (k..(k + 2).min(pts.len()))));
             deepest = run.iter().map(|q| top(q[0]) - q[1]).fold(deepest, f64::max);
             // joined to the run before when they share an end, as they do on the same pass
             match runs.last_mut() {
@@ -2648,12 +2763,18 @@ pub fn post(job: &Job) -> super::Posted {
         }
     }
     o.push_str("G21 G18 G40 G97 G99\nG28 U0. W0.\n");
+    // (a job with more than one setup has each on its own work offset: this program says which is its own)
+    if job.setups.len() > 1 {
+        o.push_str(&format!("G{}\n", job.wcs.clamp(54, 59)));
+    }
     let away = (turn.bar_radius() * 2.0 + 50.0, 50.0);
     // with the tailstock in there is no going out past the front of the part: tools wait
     // well out from the centre line, just in front of the face
     let beside = ((turn.bar_radius() * 2.0 + 50.0).max(turn.tail_body + 40.0), 2.0);
     let x = |r: f64| num(r * 2.0);
     let back_side = turn.as_back();
+    // (the drawing or model the toolpaths that follow a shape are given: a setup's own part of it, where it has one of several)
+    let source: std::borrow::Cow<Geometry> = if job.placement.only.is_some() { std::borrow::Cow::Owned(job.lathe_source()) } else { std::borrow::Cow::Borrowed(job.source.as_ref().unwrap_or(&job.geometry)) };
     for (index, op) in turn.ops.iter().enumerate().filter(|(_, o)| o.enabled) {
         let before = o.lines().count();
         let mut held = turn.support_at(index);
@@ -2866,9 +2987,9 @@ pub fn post(job: &Job) -> super::Posted {
         // (at the sub-spindle the part is the other way round, and nothing else holds it)
         let on_back = turn.on_back(index);
         let (plan, home) = if on_back {
-            (plan_in(op, &back_side, Some(job.source.as_ref().unwrap_or(&job.geometry)), &Support::default()), away)
+            (plan_in(op, &back_side, Some(&source), &Support::default()), away)
         } else {
-            (plan_in(op, turn, Some(job.source.as_ref().unwrap_or(&job.geometry)), &held), home)
+            (plan_in(op, turn, Some(&source), &held), home)
         };
         if let Some(n) = &plan.note {
             notes.push(format!("{}: {}", op.name, n));

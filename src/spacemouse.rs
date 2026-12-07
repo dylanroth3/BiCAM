@@ -50,6 +50,11 @@ impl SpaceMouse {
         Self { state }
     }
 
+    /// One that is not looked for at all: nothing ever comes of it.
+    pub fn idle() -> Self {
+        Self { state: Arc::new(Mutex::new(State::default())) }
+    }
+
     /// The device found, if one is.
     pub fn name(&self) -> Option<String> {
         self.state.lock().ok().and_then(|s| s.name.clone())

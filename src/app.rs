@@ -288,6 +288,15 @@ struct CamState {
     /// not written afresh from the job, until that is asked for. With what there was to say of how it was made.
     from_program: bool,
     recreate_notes: Vec<String>,
+    /// For a job made again from a program that works on more than one work offset or pallet: which of them
+    /// each setup was made from (pallet, work offset, as the program's moves have them), and what the program
+    /// cuts in each of its toolpaths. Empty otherwise.
+    stations: Vec<(u8, u8)>,
+    station_summaries: Vec<Vec<Option<(f64, usize)>>>,
+    /// What each setup's toolpaths were when it was first looked at, as the program was opened.
+    opened: Vec<Option<u64>>,
+    /// The setup whose moves the viewer was last set to show.
+    station_shown: Option<usize>,
     /// The job is to be let go of, leaving the program as it is.
     forget: bool,
     /// What was set up for a machine the job has been switched away from: its toolpaths and settings are kept,
@@ -496,7 +505,7 @@ impl CamState {
                 let turn = self.kept_turn.take().unwrap_or_else(|| {
                     let mut t = bicam::cam::turn::TurnJob::default();
                     // from the drawing or model as it came in, not as placed for milling
-                    t.rebuild(job.source.as_ref().unwrap_or(&job.geometry));
+                    t.rebuild(&job.lathe_source());
                     t
                 });
                 self.job.turn = Some(turn);
@@ -531,7 +540,7 @@ impl CamState {
         // where the part sits and what it is cut from, worked out from the job's own settings
         job.place();
         job.store_setup();
-        let mut state = Box::new(Self { job, sel: 0, from_program: false, recreate_notes: Vec::new(), forget: false, kept_turn: None, kept_wire: None, kept_torch: Vec::new(), model_info: None, scan: Default::default(), show_hit: None, look_at: None, pick_zero: false, pick_axis: 0, axis_said: String::new(), clamp_said: String::new(), hold_cmd: None, hold_lib_open: false, hold_tab: 1, hold_lib_tab: 1, hold_lib_find: String::new(), zero_sets: 0, zero_where: 0, posted: None, notes: Vec::new(), summary: Vec::new(), tab: 0, model: None, model_edges: None, wires: None, pending_scale: None, refit: false, replace: false, post_cmd: None, post_name: String::new(), feed_gain: None, history: Default::default(), history_checked: 0.0, file_checked: -10.0, file_time: None, file_changed: None, file_cmd: None, pick_face: false, face_action: 0, model_before: Vec::new(), face_marks: Vec::new() });
+        let mut state = Box::new(Self { job, sel: 0, from_program: false, recreate_notes: Vec::new(), stations: Vec::new(), station_summaries: Vec::new(), opened: Vec::new(), station_shown: None, forget: false, kept_turn: None, kept_wire: None, kept_torch: Vec::new(), model_info: None, scan: Default::default(), show_hit: None, look_at: None, pick_zero: false, pick_axis: 0, axis_said: String::new(), clamp_said: String::new(), hold_cmd: None, hold_lib_open: false, hold_tab: 1, hold_lib_tab: 1, hold_lib_find: String::new(), zero_sets: 0, zero_where: 0, posted: None, notes: Vec::new(), summary: Vec::new(), tab: 0, model: None, model_edges: None, wires: None, pending_scale: None, refit: false, replace: false, post_cmd: None, post_name: String::new(), feed_gain: None, history: Default::default(), history_checked: 0.0, file_checked: -10.0, file_time: None, file_changed: None, file_cmd: None, pick_face: false, face_action: 0, model_before: Vec::new(), face_marks: Vec::new() });
         state.placed();
         state
     }
@@ -896,6 +905,11 @@ enum Picked {
 }
 
 pub struct App {
+    /// Set while the walk-through drives the program: nothing outside it is touched then. File dialogs are
+    /// not shown, nothing is written to a file, and no machine is connected to; what was asked for is noted
+    /// in `walk_asked` instead.
+    walking: bool,
+    walk_asked: Vec<String>,
     /// A file dialog that is open. It runs on its own thread: the window has
     /// to keep answering the desktop while it is up, or the desktop reports
     /// the program as not responding.
@@ -959,7 +973,21 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
+        Self::build(&cc.egui_ctx, settings, files, false)
+    }
+
+    /// The program with no window and nothing kept from before: for the walk-through (see `walk`), which draws
+    /// it frame by frame itself. It has no file dialogs, saves nothing and connects to no machine.
+    #[cfg_attr(not(feature = "walk"), allow(dead_code))]
+    pub fn headless(ctx: &egui::Context, layout: Layout, files: Vec<PathBuf>) -> Self {
+        // (the guide does not open by itself: it would be in front of everything)
+        Self::build(ctx, Settings { layout, guide_seen: true, ..Default::default() }, files, true)
+    }
+
+    fn build(ctx: &egui::Context, settings: Settings, files: Vec<PathBuf>, walking: bool) -> Self {
         let mut app = Self {
+            walking,
+            walk_asked: Vec::new(),
             settings,
             docs: Vec::new(),
             active: 0,
@@ -989,7 +1017,7 @@ impl App {
             custom_form: None,
             custom_form_tried: false,
             problem_filter: [true; 3],
-            mouse3d: { let ctx = cc.egui_ctx.clone(); crate::spacemouse::SpaceMouse::start(move || ctx.request_repaint()) },
+            mouse3d: if walking { crate::spacemouse::SpaceMouse::idle() } else { let ctx = ctx.clone(); crate::spacemouse::SpaceMouse::start(move || ctx.request_repaint()) },
             fix_report: Vec::new(),
             flash_until: 0.0,
             last_problem_count: None,
@@ -1087,6 +1115,10 @@ impl App {
 
     /// Returns true when the document ended up saved.
     fn save_doc(&mut self, idx: usize, save_as: bool) -> bool {
+        if self.walking {
+            self.walk_asked.push("a save".into());
+            return false;
+        }
         let Some(doc) = self.docs.get(idx) else { return false };
         let path = match (&doc.path, save_as) {
             (Some(p), false) => p.clone(),
@@ -1128,6 +1160,10 @@ impl App {
 
     /// Show a file dialog on a thread of its own; `picked` gets the answer.
     fn pick(&mut self, ctx: &egui::Context, ask: impl FnOnce() -> Option<Picked> + Send + 'static) {
+        if self.walking {
+            self.walk_asked.push("a file dialog".into());
+            return;
+        }
         if self.picking.is_some() {
             return;
         }
@@ -1270,6 +1306,10 @@ impl App {
     }
 
     fn write_doc(&mut self, idx: usize, path: PathBuf) -> bool {
+        if self.walking {
+            self.walk_asked.push("a save".into());
+            return false;
+        }
         if idx >= self.docs.len() {
             return false;
         }
@@ -1782,6 +1822,10 @@ impl App {
                 let checks = Checks { sequence: self.settings.check_sequence, practice: self.settings.check_practice };
                 let check = move |text: &str| analyze_with(text, &Options { dialect, rapid_rate }, checks).diagnostics;
                 let doc = self.doc();
+                if doc.cam.as_ref().is_some_and(|c| !c.from_program) {
+                    self.status = Some(("This program is written by its CAM job: put it right in the job, and the program follows".into(), 0.0));
+                    return;
+                }
                 match which {
                     Some(k) => {
                         let fixed = doc.analysis.diagnostics.get(k).cloned().and_then(|d| bicam::gcode::fix::fix(&doc.text, &d).map(|f| (d.line, f)));
@@ -2517,8 +2561,14 @@ impl App {
                 });
                 // ---- attempting to fix what can be fixed ----
                 let can_fix = doc.analysis.diagnostics.iter().filter(|d| bicam::gcode::fix::fixable(d)).count();
+                // (a program a CAM job writes is written again whenever the job changes: a fix made in it would be
+                // lost, so none is offered. What is wrong is put right in the job, and the program follows)
+                let written = doc.cam.as_ref().is_some_and(|c| !c.from_program);
+                if written && can_fix > 0 {
+                    ui.add(egui::Label::new(RichText::new("This program is written by its CAM job, and written again whenever the job changes, so a fix made here would be lost. Put it right in the job instead (the toolpath, or Post in the tree), and the program follows.").color(weak).small()).wrap());
+                }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(can_fix > 0, egui::Button::new(format!("\u{1F527} Attempt to fix all ({})", can_fix))).on_hover_text("Tries every fix there is, then checks the program again. Each fix is the least change that clears its message: a character put right, an offset number supplied from the tool in the spindle, a cancel code added. Read what it did, and undo it if it is not what you meant").clicked() {
+                    if ui.add_enabled(can_fix > 0 && !written, egui::Button::new(format!("\u{1F527} Attempt to fix all ({})", can_fix))).on_disabled_hover_text(if written { "This program is written by its CAM job: a fix made here would be lost the next time the job writes it. Put it right in the job instead" } else { "Nothing here can be fixed automatically" }).on_hover_text("Tries every fix there is, then checks the program again. Each fix is the least change that clears its message: a character put right, an offset number supplied from the tool in the spindle, a cancel code added. Read what it did, and undo it if it is not what you meant").clicked() {
                         actions.push(Action::Fix(None));
                     }
                     if ui.add_enabled(!doc.tool_undo.is_empty(), egui::Button::new("Undo fix")).on_hover_text("Puts the program back as it was before the last fix or tool operation").clicked() {
@@ -2561,7 +2611,7 @@ impl App {
                                 ui.painter().circle_filled(dot.center(), 4.0, pal.severity(d.severity));
                                 ui.add_sized([40.0, 18.0], egui::Label::new(RichText::new(format!("{}", d.line + 1)).monospace().color(weak)).halign(egui::Align::RIGHT));
                                 // (what can be fixed has its own button, before the message so that it stays in reach)
-                                if bicam::gcode::fix::fixable(d) && ui.small_button("Fix").on_hover_text("Attempt to fix this one. The program is checked again afterwards, and Undo fix puts it back").clicked() {
+                                if bicam::gcode::fix::fixable(d) && ui.add_enabled(!written, egui::Button::new("Fix").small()).on_hover_text("Attempt to fix this one. The program is checked again afterwards, and Undo fix puts it back").on_disabled_hover_text("This program is written by its CAM job: a fix made here would be lost the next time the job writes it. Put it right in the job instead").clicked() {
                                     actions.push(Action::Fix(Some(k)));
                                 }
                                 ui.add(egui::Label::new(&d.message).wrap().sense(egui::Sense::click()))
@@ -4594,13 +4644,17 @@ impl App {
                                 self.send.link = None;
                             }
                         } else if ui.button("Connect").clicked() {
-                            let repaint = ctx.clone();
-                            match Sender::open(&self.settings.port, Box::new(move || repaint.request_repaint())) {
-                                Ok(l) => {
-                                    self.send.link = Some(l);
-                                    self.send.error = None;
+                            if self.walking {
+                                self.walk_asked.push("a connection to a machine".into());
+                            } else {
+                                let repaint = ctx.clone();
+                                match Sender::open(&self.settings.port, Box::new(move || repaint.request_repaint())) {
+                                    Ok(l) => {
+                                        self.send.link = Some(l);
+                                        self.send.error = None;
+                                    }
+                                    Err(e) => self.send.error = Some(e),
                                 }
-                                Err(e) => self.send.error = Some(e),
                             }
                         }
                     });
@@ -4890,6 +4944,77 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+}
+
+/// What the walk-through looks at and does besides clicking (see `walk`).
+#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+impl App {
+    /// The CAM job of the program in front, if it has one.
+    pub(crate) fn walk_job(&self) -> Option<&bicam::cam::Job> {
+        self.docs.get(self.active).and_then(|d| d.cam.as_ref()).map(|c| &c.job)
+    }
+
+    /// The text of the program in front.
+    pub(crate) fn walk_text(&self) -> &str {
+        self.docs.get(self.active).map_or("", |d| d.text.as_str())
+    }
+
+    /// How many programs are open.
+    pub(crate) fn walk_docs(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Which program is in front, and a way to bring one back in front. `false` if it is no longer open.
+    pub(crate) fn walk_doc(&self) -> Option<u64> {
+        self.docs.get(self.active).map(|d| d.id as u64)
+    }
+
+    pub(crate) fn walk_show(&mut self, id: u64) -> bool {
+        match self.docs.iter().position(|d| d.id as u64 == id) {
+            Some(k) => {
+                self.active = k;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the Undo button can be pressed.
+    pub(crate) fn walk_can_undo(&self) -> bool {
+        self.docs.get(self.active).and_then(|d| d.cam.as_ref()).is_some_and(|c| c.history.can_undo())
+    }
+
+    /// Back one change to the job, or forward again: what the Undo and Redo buttons do.
+    pub(crate) fn walk_undo(&mut self, forward: bool) -> bool {
+        self.docs.get_mut(self.active).and_then(|d| d.cam.as_mut()).is_some_and(|c| c.undo(forward))
+    }
+
+    /// What was asked for outside the program since this was last asked: a file dialog, a save, a connection.
+    pub(crate) fn walk_asked(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.walk_asked)
+    }
+
+    /// Open a file, as dropping it on the window does.
+    pub(crate) fn walk_open(&mut self, path: &Path) {
+        self.open_path(path);
+    }
+
+    /// The layout in use, and a way to go back to the one being walked through.
+    pub(crate) fn walk_layout(&self) -> Layout {
+        self.settings.layout
+    }
+
+    pub(crate) fn walk_set_layout(&mut self, layout: Layout) {
+        self.settings.layout = layout;
+    }
+}
+
+impl App {
+    /// One frame of the whole program: every panel and window, and what follows from what was done in them.
+    /// The window calls this each time it draws; the walk-through calls it with no window at all.
+    pub fn frame(&mut self, ctx: &egui::Context) {
         if self.applied_dark != Some(self.settings.dark) {
             ctx.set_visuals(if self.settings.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
             self.applied_dark = Some(self.settings.dark);
@@ -5078,7 +5203,10 @@ impl eframe::App for App {
                     let key = c.job.top.to_bits();
                     if c.wires.as_ref().map(|w| w.0) != Some(key) {
                         let top = c.job.top;
-                        let set: Vec<(Vec<[f64; 3]>, bool)> = c.job.geometry.chains.iter().map(|ch| (ch.pts.iter().map(|p| [p[0], p[1], top]).collect(), ch.closed)).collect();
+                        // (in a drawing that holds more than one part, the outlines of the setup's own part: the
+                        // others are kept in the list, so each keeps its number, but with nothing to draw)
+                        let g = &c.job.geometry;
+                        let set: Vec<(Vec<[f64; 3]>, bool)> = g.chains.iter().enumerate().map(|(k, ch)| (if g.owns(k) { ch.pts.iter().map(|p| [p[0], p[1], top]).collect() } else { Vec::new() }, ch.closed)).collect();
                         c.wires = Some((key, std::rc::Rc::new(set)));
                     }
                     doc.preview.wires = c.wires.as_ref().map(|w| w.1.clone());
@@ -5605,40 +5733,11 @@ impl App {
         let i = self.active.min(self.docs.len() - 1);
         let doc = &mut self.docs[i];
         let Some(cam) = doc.cam.as_mut() else { return };
-        // a job made again from a program that was opened: the program stays as it was opened. It is looked
-        // through for collisions all the same, once, as it stands
-        if cam.from_program {
-            // (what the job is now: its toolpaths in their order, and what holds the stock)
-            let key = hash_str(&format!(
-                "{}|{}|{:?}",
-                match &cam.job.turn {
-                    Some(t) => serde_json::to_string(&t.ops).unwrap_or_default(),
-                    None => serde_json::to_string(&cam.job.ops).unwrap_or_default(),
-                },
-                serde_json::to_string(&cam.job.clamps).unwrap_or_default(),
-                (cam.job.hold_clear, cam.job.collide)
-            ));
-            if cam.posted.is_none() {
-                // as it was opened: the program itself is what is looked through
-                cam.posted = Some(key);
-                cam.scan = bicam::cam::collide::scan(&cam.job, &bicam::cam::Posted { text: doc.text.clone(), notes: Vec::new(), summary: Vec::new(), gain: None });
-                cam.notes = bicam::cam::order::check(&cam.job).into_iter().map(|n| format!("Order: {}", n)).collect();
-            } else if cam.posted != Some(key) && !ctx.input(|i| i.pointer.any_down()) {
-                // changed since: a toolpath moved, altered, added or taken out. The program that was opened
-                // is still kept as it was, but the checks are of the job as it would now be posted
-                cam.posted = Some(key);
-                let posted = bicam::cam::post(&cam.job);
-                cam.scan = bicam::cam::collide::scan(&cam.job, &posted);
-                cam.show_hit = None;
-                cam.notes = bicam::cam::order::check(&cam.job).into_iter().map(|n| format!("Order: {}", n)).collect();
-                cam.notes.extend(posted.notes);
-                cam.notes.push("The job has been changed since the program was opened. These checks are of the job as it is now; the program itself is as it was opened until you press Post from the job".into());
-            }
-            return;
-        }
         // ---- undo and redo: the keys, when nothing is being typed into; and a look at the job
         // now and then, once whatever is being dragged or typed has been let go, to keep its steps
-        let typing = ctx.memory(|m| m.focused().is_some());
+        // (typing is a text or number box holding the keys: a button or a tick box that the Tab key has
+        // brought the keys to takes no text, and neither stops Ctrl+Z nor holds up the steps kept for it)
+        let typing = ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
         if self.settings.layout == Layout::Cam && !typing {
             let (back, forward) = ctx.input_mut(|i| {
                 let forward = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
@@ -5648,7 +5747,70 @@ impl App {
                 self.status = Some((if !cam.undo(forward) { if forward { "Nothing to redo" } else { "Nothing to undo" } } else if forward { "Redone" } else { "Undone" }.into(), 0.0));
             }
         }
+        // (for every job, one made again from a program too: this comes before anything that is done for
+        // one kind of job only)
         let now = ctx.input(|i| i.time);
+        if !typing && !ctx.input(|i| i.pointer.any_down()) && (now - cam.history_checked).abs() > 0.25 {
+            cam.history_checked = now;
+            cam.history.note(&mut cam.job);
+        }
+        // a job made again from a program that was opened: the program stays as it was opened. It is looked
+        // through for collisions all the same, once, as it stands
+        if cam.from_program {
+            // A program that works on more than one work offset or pallet came back as a setup for each: the
+            // setup in hand is one part, and only the moves made on it are its own. The viewer is set to show
+            // those when the setup is taken up (its tabs still show the others, if asked), and the toolpaths
+            // say what the program cuts in them.
+            let active = cam.job.active;
+            let station = cam.stations.get(active).copied();
+            if cam.stations.len() > 1 && cam.station_shown != Some(active) {
+                cam.station_shown = Some(active);
+                if let Some((pallet, wcs)) = station {
+                    let (pallets, offsets) = (cam.stations.iter().any(|s| s.0 != pallet), cam.stations.iter().any(|s| s.1 != wcs));
+                    doc.preview.pallet_filter = pallets.then_some(pallet);
+                    doc.preview.wcs_filter = offsets.then_some(wcs);
+                    doc.preview.request_fit();
+                }
+            }
+            // (what the job is now: its toolpaths in their order, and what holds the stock)
+            let key = hash_str(&format!(
+                "{}|{}|{}|{:?}",
+                active,
+                match &cam.job.turn {
+                    Some(t) => serde_json::to_string(&t.ops).unwrap_or_default(),
+                    None => serde_json::to_string(&cam.job.ops).unwrap_or_default(),
+                },
+                serde_json::to_string(&cam.job.clamps).unwrap_or_default(),
+                (cam.job.hold_clear, cam.job.collide)
+            ));
+            if cam.posted == Some(key) || ctx.input(|i| i.pointer.any_down()) {
+                return;
+            }
+            cam.posted = Some(key);
+            cam.show_hit = None;
+            // (a setup is as it was opened the first time it is looked at, and whenever it is that again)
+            if cam.opened.len() <= active {
+                cam.opened.resize(active + 1, None);
+            }
+            let as_opened = *cam.opened[active].get_or_insert(key) == key;
+            if as_opened {
+                // as it was opened: the program itself is what is looked through
+                cam.scan = bicam::cam::collide::scan_station(&cam.job, &bicam::cam::Posted { text: doc.text.clone(), notes: Vec::new(), summary: Vec::new(), gain: None }, station.filter(|_| cam.stations.len() > 1));
+                cam.notes = bicam::cam::order::check(&cam.job).into_iter().map(|n| format!("Order: {}", n)).collect();
+                if let Some(summary) = cam.station_summaries.get(active) {
+                    cam.summary = summary.clone();
+                }
+            } else {
+                // changed since: a toolpath moved, altered, added or taken out. The program that was opened
+                // is still kept as it was, but the checks are of the job as it would now be posted
+                let posted = bicam::cam::post(&cam.job);
+                cam.scan = bicam::cam::collide::scan(&cam.job, &posted);
+                cam.notes = bicam::cam::order::check(&cam.job).into_iter().map(|n| format!("Order: {}", n)).collect();
+                cam.notes.extend(posted.notes);
+                cam.notes.push("The job has been changed since the program was opened. These checks are of the job as it is now; the program itself is as it was opened until you press Post from the job".into());
+            }
+            return;
+        }
         // ---- has the file the drawing came from been changed? A look every couple of seconds:
         // its time first, which is cheap, and its contents only when that has moved
         if !cam.job.source_file.is_empty() && (now - cam.file_checked).abs() > 2.0 {
@@ -5669,10 +5831,6 @@ impl App {
         if !cam.job.source_file.is_empty() {
             // (so the next look happens even when nothing else is going on)
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
-        }
-        if !typing && !ctx.input(|i| i.pointer.any_down()) && (now - cam.history_checked).abs() > 0.25 {
-            cam.history_checked = now;
-            cam.history.note(&mut cam.job);
         }
         let job = &cam.job;
         let key = hash_str(&format!(
@@ -5839,6 +5997,8 @@ impl App {
                     state.from_program = true;
                     state.summary = made.summary;
                     state.recreate_notes = made.notes;
+                    state.stations = made.stations.iter().map(|s| (s.pallet, s.wcs)).collect();
+                    state.station_summaries = made.stations.into_iter().map(|s| s.summary).collect();
                     doc.cam = Some(state);
                     doc.preview.request_fit();
                     self.status = Some((format!("Recreated {} toolpath{} and the model from this program", n, if n == 1 { "" } else { "s" }), 0.0));
@@ -6631,6 +6791,16 @@ impl App {
                                 param_label(ui, "Setup name");
                                 ui.add(egui::TextEdit::singleline(&mut job.setup_name).desired_width(140.0));
                                 ui.end_row();
+                                if job.placement.only.is_some() {
+                                    param_label(ui, "Part");
+                                    ui.horizontal(|ui| {
+                                        ui.label("Its own, of several").on_hover_text("The job's model holds more than one part, side by side, and this setup has one of them: its stock goes round that part alone, only that part is shown and worked on, and a toolpath left to choose its own outlines chooses among that part's");
+                                        if ui.small_button("Whole model").on_hover_text("Have this setup work on the whole model again, every part in it, with one stock round them all").clicked() {
+                                            job.placement.only = None;
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
                                 param_label(ui, "Side up");
                                 egui::ComboBox::from_id_salt("cam_up").width(150.0).selected_text(job.placement.up.name()).show_ui(ui, |ui| {
                                     for up in cam::Up::ALL {
@@ -7343,6 +7513,16 @@ impl App {
                                     ui.weak(format!("{} mm", cam::num(t.lead).trim_end_matches('.')));
                                 }
                             });
+                            ui.end_row();
+                            param_label(ui, "Start");
+                            egui::ComboBox::from_id_salt("cam_torch_start")
+                                .selected_text(if op.start_first { "Where the outline begins" } else { "Middle of the longest side" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut op.start_first, false, "Middle of the longest side").on_hover_text("Each cut is begun half way along its outline's longest straight side, away from the corners, and pierced a lead-in's length out from there");
+                                    ui.selectable_value(&mut op.start_first, true, "Where the outline begins").on_hover_text("Each cut is begun at its outline's first point: where it was drawn from, or where the program it was made again from begins its cut. At a corner, the lead-in comes straight out of the corner");
+                                })
+                                .response
+                                .on_hover_text("Where on its outline each cut is begun. It is pierced a lead-in's length from there, in the scrap");
                             ui.end_row();
                             param_label(ui, "Joint");
                             ui.horizontal(|ui| {
@@ -10350,6 +10530,11 @@ impl App {
         let weak = ui.visuals().weak_text_color();
         let dragging = ctx.input(|i| i.pointer.any_down());
         let mut rebuild = false;
+        // (the job's setups, to list: a job from before lathes had setups has the one it is)
+        let setups_listed: Vec<(String, u32)> = if state.job.setups.is_empty() { vec![(state.job.setup_name.clone(), state.job.wcs)] } else { state.job.setups.iter().enumerate().map(|(k, su)| if k == state.job.active { (state.job.setup_name.clone(), state.job.wcs) } else { (su.name.clone(), su.wcs) }).collect() };
+        let setup_active = state.job.active.min(setups_listed.len().saturating_sub(1));
+        // (what was asked of them: 0 take up, 1 add, 2 remove; and which)
+        let mut setup_act: Option<(u8, usize)> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             if state.from_program {
@@ -10372,6 +10557,27 @@ impl App {
                 ui.add_space(4.0);
             }
             tree_help(ui);
+            // ---- setups: each a holding of the part, with its own profile and turning work, on its own work offset ----
+            if setups_listed.len() > 1 {
+                tree_section(ui, "Setups");
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if setups_listed.len() > 1 {
+                    for (k, (setup, wcs)) in setups_listed.iter().enumerate() {
+                        let shown = if setup.starts_with('G') && setup.len() == 3 { setup.clone() } else { format!("{} (G{})", setup, wcs) };
+                        if ui.selectable_label(k == setup_active, shown).on_hover_text("A setup is one holding of the part: its own profile and toolpaths, on its own work offset, posted as its own program. Click it to work on it: the viewer, the toolpaths and the program change to it").clicked() && k != setup_active {
+                            setup_act = Some((0, k));
+                        }
+                    }
+                }
+                if ui.small_button("Add setup").on_hover_text("A new setup after the others, for the other end of the part: the same bar, turned end for end, on the next work offset and with the next program number. It starts with no toolpaths").clicked() {
+                    setup_act = Some((1, 0));
+                }
+                if ui.add_enabled(setups_listed.len() > 1, egui::Button::new("Remove setup").small()).on_hover_text("Remove the setup you are working on (the highlighted one), with its toolpaths").clicked() {
+                    setup_act = Some((2, setup_active));
+                }
+            });
             tree_section(ui, "Job - Lathe");
             ui.scope(|ui| {
                     { let branch_says: String = model_info.as_ref().and_then(|m| m.1.first()).map_or("none".to_string(), |f| f.1.iter().filter(|p| !matches!(p.as_str(), "DRAWING" | "3D MODEL")).cloned().collect::<Vec<_>>().join(", ").to_lowercase()); let branch_title: &str = "Model"; tree_branch(ui, "turn_model", 0.0, Glyph::Cube, branch_title, &branch_says, "What the job is made from, worked out as soon as it is opened: the turned part's length and diameter, its volume and weight, and how much of the bar is cut away.", |ui| {
@@ -11333,13 +11539,31 @@ impl App {
         });
         // which end is the front, or which axis is the spindle's: work the profile out again
         if rebuild && !dragging {
-            let g = state.job.source.clone().unwrap_or_else(|| state.job.geometry.clone());
+            let g = state.job.lathe_source();
             if let Some(t) = state.job.turn.as_mut() {
                 t.rebuild(&g);
             }
             state.wires = None;
             state.posted = None;
             state.refit = true;
+        }
+        match setup_act {
+            Some((0, k)) => {
+                state.job.activate(k);
+                state.sel = 0;
+                state.placed();
+            }
+            Some((1, _)) => {
+                state.job.add_setup();
+                state.sel = 0;
+                state.placed();
+            }
+            Some((2, k)) => {
+                state.job.remove_setup(k);
+                state.sel = 0;
+                state.placed();
+            }
+            _ => {}
         }
     }
 }

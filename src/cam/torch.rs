@@ -124,19 +124,66 @@ pub fn plan_chain(op: &Op, t: &TorchJob, c: &Chain) -> Option<Cut> {
     }
     let ccw = within;
     let n = pts.len();
-    // begun in the middle of the longest straight side, away from the corners
-    let longest = (0..n).fold(0, |best, k| if far(pts[k], pts[(k + 1) % n]) > far(pts[best], pts[(best + 1) % n]) + 1e-9 { k } else { best });
-    let (a, b) = (pts[longest], pts[(longest + 1) % n]);
-    let straight = far(a, b) >= 2.0;
-    let start = if straight { [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0] } else { a };
+    // Where the cut is begun: in the middle of the longest straight side, away from the corners; or, where the
+    // toolpath asks for it, at the place on the cut nearest to where the outline itself begins.
+    // (the side it is on, and how far along that side: 0 at its first corner)
+    let (side, along) = if op.start_first {
+        let want = c.pts.first().copied().unwrap_or(pts[0]);
+        let mut best = (0usize, 0.0f64, f64::MAX);
+        for k in 0..n {
+            let (a, b) = (pts[k], pts[(k + 1) % n]);
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let t = (((want[0] - a[0]) * d[0] + (want[1] - a[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-18)).clamp(0.0, 1.0);
+            let gap = far(want, [a[0] + d[0] * t, a[1] + d[1] * t]);
+            if gap < best.2 - 1e-9 {
+                best = (k, t, gap);
+            }
+        }
+        // (at the far corner of a side is at the first corner of the next)
+        if best.1 * far(pts[best.0], pts[(best.0 + 1) % n]) > far(pts[best.0], pts[(best.0 + 1) % n]) - 1e-6 { ((best.0 + 1) % n, 0.0) } else { (best.0, best.1) }
+    } else {
+        let longest = (0..n).fold(0, |best, k| if far(pts[k], pts[(k + 1) % n]) > far(pts[best], pts[(best + 1) % n]) + 1e-9 { k } else { best });
+        (longest, if far(pts[longest], pts[(longest + 1) % n]) >= 2.0 { 0.5 } else { 0.0 })
+    };
+    let (a, b) = (pts[side], pts[(side + 1) % n]);
+    let midway = along * far(a, b) > 1e-6;
+    let start = if midway { [a[0] + (b[0] - a[0]) * along, a[1] + (b[1] - a[1]) * along] } else { a };
     let mut round = vec![start];
-    round.extend((1..=n).map(|k| pts[(longest + k) % n]));
-    if straight {
+    round.extend((1..=n).map(|k| pts[(side + k) % n]));
+    if midway {
         round.push(start);
     }
-    let d = [b[0] - a[0], b[1] - a[1]];
-    let l = d[0].hypot(d[1]).max(1e-9);
-    let left = [-d[1] / l, d[0] / l];
+    let unit = |d: [f64; 2]| {
+        let l = d[0].hypot(d[1]).max(1e-9);
+        [d[0] / l, d[1] / l]
+    };
+    let d = unit([b[0] - a[0], b[1] - a[1]]);
+    let mut left = [-d[1], d[0]];
+    if op.start_first {
+        // (which way the scrap is, where the outline begins: square to the cut as it runs a little before that
+        // place and a little after it. On a side that is square to the side; at a corner, or on the small
+        // round an offset puts on one, it is straight out of the corner, between the sides that meet there)
+        let whole = length(&round);
+        let reach = (0.5 * t.kerf).max(0.5).min(whole / 8.0);
+        let at = |dist: f64| {
+            let mut gone = 0.0;
+            for w in round.windows(2) {
+                let l = far(w[0], w[1]);
+                if gone + l >= dist {
+                    let f = ((dist - gone) / l.max(1e-12)).clamp(0.0, 1.0);
+                    return [w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f];
+                }
+                gone += l;
+            }
+            round[round.len() - 1]
+        };
+        let (behind, ahead) = (at(whole - reach), at(reach));
+        let chord = [ahead[0] - behind[0], ahead[1] - behind[1]];
+        if chord[0].hypot(chord[1]) > 1e-9 {
+            let c = unit(chord);
+            left = [-c[1], c[0]];
+        }
+    }
     let scrap_left = ccw == within;
     let towards = if scrap_left { left } else { [-left[0], -left[1]] };
     // pierced a lead's length into the scrap: inside a hole, as far as there is room for

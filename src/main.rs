@@ -8,6 +8,8 @@ mod app;
 mod editor;
 mod guide;
 mod preview;
+#[cfg(feature = "walk")]
+mod walk;
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 mod spacemouse;
 
@@ -317,6 +319,38 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--check" => check_mode = true,
+            // (the walk-through, in a build made with `--features walk`: see src/walk.rs)
+            #[cfg(feature = "walk")]
+            "--walk-through" => {
+                let rest: Vec<String> = args.collect();
+                let mut steps = 400;
+                let mut list = false;
+                let mut files = Vec::new();
+                let mut k = 0;
+                while k < rest.len() {
+                    match rest[k].as_str() {
+                        "--steps" => {
+                            k += 1;
+                            steps = rest.get(k).and_then(|v| v.parse().ok()).unwrap_or(steps);
+                        }
+                        "--list" => list = true,
+                        "--trace" => walk::TRACE.store(true, std::sync::atomic::Ordering::Relaxed),
+                        "--keep" => {
+                            k += 1;
+                            if let (Some(path), Ok(mut keep)) = (rest.get(k), walk::KEEP.lock()) {
+                                *keep = Some(PathBuf::from(path));
+                            }
+                        }
+                        f => files.push(PathBuf::from(f)),
+                    }
+                    k += 1;
+                }
+                if files.is_empty() {
+                    eprintln!("--walk-through needs at least one file");
+                    return ExitCode::FAILURE;
+                }
+                return if walk::run(&files, steps, list) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+            }
             "--install" => return install(),
             "--guide" => {
                 print!("{}", guide::as_markdown());

@@ -77,6 +77,8 @@ struct Lathe<'a> {
     swiss: bool,
     /// The furthest towards the chuck anything has cut to the centre line: where the part was parted off.
     parted: Option<f64>,
+    /// The work offset in force: 0 for G54, to 5 for G59 (see `interp::wcs_name`).
+    wcs: usize,
     /// Sticky words of a live drilling cycle: depth, R distance, peck.
     drill_depth: Option<f64>,
     drill_r: f64,
@@ -176,8 +178,8 @@ impl<'a> Lathe<'a> {
             grow(&mut st.cut_bounds, a);
             grow(&mut st.cut_bounds, b);
         }
-        if st.wcs_used.is_empty() {
-            st.wcs_used.push(0);
+        if !st.wcs_used.contains(&(self.wcs as u8)) {
+            st.wcs_used.push(self.wcs as u8);
         }
         if st.pallets_used.is_empty() {
             st.pallets_used.push(1);
@@ -189,7 +191,7 @@ impl<'a> Lathe<'a> {
             to: b,
             time,
             tool: self.tool,
-            wcs: 0,
+            wcs: self.wcs as u8,
             pallet: 1,
             // the spindle turns about its own axis, which lies along world X
             rot_from: [c0 as f32, 0.0, 0.0],
@@ -576,6 +578,12 @@ impl<'a> Lathe<'a> {
         } else if g(99.0) {
             self.per_rev = true;
         }
+        // (the work offset: a lathe that does one part at two holdings, or at two spindles, has one for each)
+        for (i, code) in [54.0, 55.0, 56.0, 57.0, 58.0, 59.0].iter().enumerate() {
+            if g(*code) {
+                self.wcs = i;
+            }
+        }
         if g(96.0) {
             self.css = true;
         } else if g(97.0) {
@@ -856,7 +864,7 @@ impl<'a> Lathe<'a> {
             metric: self.units == 1.0,
             absolute: true,
             plane: 1,
-            wcs: 0,
+            wcs: self.wcs as u8,
             pallet: 1,
             coolant: self.coolant,
             motion: if self.motion < 0 { -1 } else { self.motion * 10 },
@@ -933,6 +941,7 @@ pub fn run(lines: &[Line], opt: &Options) -> Output {
         sub: None,
         swiss: lines.iter().any(|l| l.swiss),
         parted: None,
+        wcs: 0,
         drill_depth: None,
         drill_r: 0.0,
         drill_q: 0.0,

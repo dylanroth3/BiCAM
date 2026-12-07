@@ -111,6 +111,10 @@ pub struct Geometry {
     /// The stock's underside and top, once placed.
     #[serde(default)]
     pub stock_z: Option<(f64, f64)>,
+    /// Where the setup's own part is, once placed, in a drawing that holds more than one (see
+    /// `Placement::only`): outlines outside this box belong to other parts.
+    #[serde(default)]
+    pub part_xy: Option<([f64; 2], [f64; 2])>,
 }
 
 impl Geometry {
@@ -536,6 +540,16 @@ impl Geometry {
     pub fn bounds(&self) -> Option<([f64; 2], [f64; 2])> {
         bounds_of(self.chains.iter().flat_map(|c| c.pts.iter().copied()).chain(self.holes.iter().map(|h| h.at)))
     }
+
+    /// Whether an outline belongs to the part the setup in hand works on: any does, in a drawing of one
+    /// part; in a drawing of several (see `Placement::only`), those whose middle is inside the part's box.
+    pub fn owns(&self, chain: usize) -> bool {
+        let Some((lo, hi)) = self.part_xy else { return true };
+        self.chains.get(chain).and_then(|c| c.bounds()).is_some_and(|(a, b)| {
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            mid[0] >= lo[0] && mid[0] <= hi[0] && mid[1] >= lo[1] && mid[1] <= hi[1]
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -837,6 +851,10 @@ pub struct Op {
     /// for the tool's head to go down.
     pub undercut: bool,
     pub undercut_hole: bool,
+    /// Plasma, laser and waterjet: begin each cut where its outline begins (its first point, as it was
+    /// drawn or as the program it was made again from begins it), in place of the middle of its longest
+    /// straight side.
+    pub start_first: bool,
 }
 
 impl Default for Op {
@@ -940,6 +958,7 @@ impl Default for Op {
             mirror_keep: false,
             undercut: false,
             undercut_hole: false,
+            start_first: false,
             slot_width: 0.0,
         }
     }
@@ -1129,11 +1148,16 @@ pub struct Placement {
     /// are on the part as it was drawn: they stay on the part however the setup turns it.
     pub picked_xy: [f64; 3],
     pub picked_z: [f64; 3],
+    /// For a job whose drawing or model holds more than one part, side by side: the part this setup
+    /// works on, as the box it is inside where it was drawn (X and Y, opposite corners). The setup then
+    /// has that part alone: its stock goes round it, only it is shown and worked on, and a toolpath
+    /// left to choose its own outlines chooses among its. `None` for the whole drawing.
+    pub only: Option<([f64; 2], [f64; 2])>,
 }
 
 impl Default for Placement {
     fn default() -> Self {
-        Self { up: Up::Top, turn: 0.0, origin: OriginXY::AsDrawn, zero: ZeroZ::AsDrawn, picked_xy: [0.0; 3], picked_z: [0.0; 3] }
+        Self { up: Up::Top, turn: 0.0, origin: OriginXY::AsDrawn, zero: ZeroZ::AsDrawn, picked_xy: [0.0; 3], picked_z: [0.0; 3], only: None }
     }
 }
 
@@ -1458,11 +1482,14 @@ pub struct SetupData {
     pub program: u32,
     pub ops: Vec<Op>,
     pub clamps: Vec<Clamp>,
+    /// A lathe job's setup: its own turning work, with the profile it is cut to. `None` for a setup of
+    /// any other machine, whose toolpaths are `ops`.
+    pub turn: Option<turn::TurnJob>,
 }
 
 impl Default for SetupData {
     fn default() -> Self {
-        Self { name: "Setup 1".into(), placement: Placement::default(), wcs: 54, program: 1000, ops: Vec::new(), clamps: Vec::new() }
+        Self { name: "Setup 1".into(), placement: Placement::default(), wcs: 54, program: 1000, ops: Vec::new(), clamps: Vec::new(), turn: None }
     }
 }
 
@@ -1706,18 +1733,54 @@ impl Default for Job {
 impl Job {
     /// The setup in hand, as it would be put away.
     fn in_hand(&self) -> SetupData {
-        SetupData { name: self.setup_name.clone(), placement: self.placement, wcs: self.wcs, program: self.program, ops: self.ops.clone(), clamps: self.clamps.clone() }
+        SetupData { name: self.setup_name.clone(), placement: self.placement, wcs: self.wcs, program: self.program, ops: self.ops.clone(), clamps: self.clamps.clone(), turn: self.turn.clone() }
+    }
+
+    /// The drawing or model a lathe job's profile is taken from: as it came in, not as placed for milling;
+    /// and, for a setup that has one part of several (see `Placement::only`), that part of it alone.
+    pub fn lathe_source(&self) -> Geometry {
+        let src = self.source.as_ref().unwrap_or(&self.geometry);
+        let Some((lo, hi)) = self.placement.only else { return src.clone() };
+        let own = |x: f64, y: f64| x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1];
+        let mut g = Geometry { chains: src.chains.iter().filter(|c| c.bounds().is_some_and(|(a, b)| own((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0))).cloned().collect(), notes: src.notes.clone(), ..Default::default() };
+        g.model = src.model.as_ref().map(|m| {
+            let keep: Vec<usize> = (0..m.tris.len()).filter(|k| { let t = m.tris[*k]; own((t[0][0] + t[1][0] + t[2][0]) as f64 / 3.0, (t[0][1] + t[1][1] + t[2][1]) as f64 / 3.0) }).collect();
+            mesh::Mesh { tris: keep.iter().map(|k| m.tris[*k]).collect(), face: if m.face.len() == m.tris.len() { keep.iter().map(|k| m.face[*k]).collect() } else { Vec::new() } }
+        });
+        // (a part that is a drawing, in a job where another part is a model, has no model of its own)
+        g.model = g.model.filter(|m| !m.tris.is_empty());
+        g
+    }
+
+    /// Take up a setup's own things: what is not shared by the whole job.
+    fn take_up(&mut self, next: SetupData) {
+        self.setup_name = next.name;
+        self.placement = next.placement;
+        self.wcs = next.wcs;
+        self.program = next.program;
+        self.ops = next.ops;
+        self.clamps = next.clamps;
+        // (a lathe job's setup has its own turning work. A job that is not a lathe job just now keeps what
+        // its setups had as lathe setups, put away, and does not become one by changing setup)
+        if self.turn.is_some() {
+            if let Some(t) = next.turn {
+                self.turn = Some(t);
+            }
+        }
     }
 
     /// Bring the list of setups up to date with the one in hand. A job from
     /// before there were setups gets its one setup here.
     pub fn store_setup(&mut self) {
-        let now = self.in_hand();
+        let mut now = self.in_hand();
         if self.setups.is_empty() {
             self.setups.push(now);
             self.active = 0;
         } else {
             self.active = self.active.min(self.setups.len() - 1);
+            if now.turn.is_none() {
+                now.turn = self.setups[self.active].turn.take();
+            }
             self.setups[self.active] = now;
         }
     }
@@ -1727,12 +1790,7 @@ impl Job {
         self.store_setup();
         let Some(next) = self.setups.get(index).cloned() else { return };
         self.active = index;
-        self.setup_name = next.name;
-        self.placement = next.placement;
-        self.wcs = next.wcs;
-        self.program = next.program;
-        self.ops = next.ops;
-        self.clamps = next.clamps;
+        self.take_up(next);
         self.place();
     }
 
@@ -1749,6 +1807,14 @@ impl Job {
             program: self.setups.iter().map(|s| s.program).max().unwrap_or(999) + 1,
             ops: Vec::new(),
             clamps: Vec::new(),
+            // (on a lathe, the other side is the other end: the same bar and machine, the part turned end for
+            // end, with no toolpaths yet)
+            turn: self.turn.clone().map(|mut t| {
+                t.ops.clear();
+                t.flip = !t.flip;
+                t.rebuild(&self.lathe_source());
+                t
+            }),
         });
         self.activate(n);
     }
@@ -1996,12 +2062,7 @@ impl Job {
         // (what is in hand may be the one just removed: load afresh without storing it back)
         let take = self.setups[next].clone();
         self.active = next;
-        self.setup_name = take.name;
-        self.placement = take.placement;
-        self.wcs = take.wcs;
-        self.program = take.program;
-        self.ops = take.ops;
-        self.clamps = take.clamps;
+        self.take_up(take);
         self.place();
     }
 
@@ -2198,8 +2259,11 @@ impl Job {
         self.traced = None;
         self.place();
         // a lathe job is made from the drawing's profile: taken afresh
-        if let Some(t) = self.turn.as_mut() {
-            t.rebuild(self.source.as_ref().unwrap_or(&self.geometry));
+        if self.turn.is_some() {
+            let from = self.lathe_source();
+            if let Some(t) = self.turn.as_mut() {
+                t.rebuild(&from);
+            }
         }
         report
     }
@@ -2334,9 +2398,23 @@ impl Job {
         }
         let rot = |p: [f64; 3]| [0, 1, 2].map(|k| r[k][0] * p[0] + r[k][1] * p[1] + r[k][2] * p[2]);
         // ---- the part and its stock, where they were drawn ----------------------------
-        let (plo, phi) = match src.model.as_ref().and_then(|m| m.bounds()) {
+        // (a setup that has one part of several: only what is inside its box is its own)
+        let only = self.placement.only;
+        let own = |x: f64, y: f64| only.is_none_or(|(lo, hi)| x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1]);
+        let part: Option<std::borrow::Cow<mesh::Mesh>> = src.model.as_ref().map(|m| match only {
+            None => std::borrow::Cow::Borrowed(m),
+            Some(_) => {
+                let keep: Vec<usize> = (0..m.tris.len()).filter(|k| { let t = m.tris[*k]; own((t[0][0] + t[1][0] + t[2][0]) as f64 / 3.0, (t[0][1] + t[1][1] + t[2][1]) as f64 / 3.0) }).collect();
+                std::borrow::Cow::Owned(mesh::Mesh { tris: keep.iter().map(|k| m.tris[*k]).collect(), face: if m.face.len() == m.tris.len() { keep.iter().map(|k| m.face[*k]).collect() } else { Vec::new() } })
+            }
+        });
+        let drawn = || match only {
+            None => src.bounds(),
+            Some(_) => bounds_of(src.chains.iter().filter(|c| c.bounds().is_some_and(|(lo, hi)| own((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0))).flat_map(|c| c.pts.iter().copied()).chain(src.holes.iter().map(|h| h.at).filter(|p| own(p[0], p[1])))),
+        };
+        let (plo, phi) = match part.as_ref().and_then(|m| m.bounds()) {
             Some(b) => b,
-            None => match src.bounds() {
+            None => match drawn() {
                 Some((lo, hi)) => ([lo[0], lo[1], -self.stock.thickness.max(0.01)], [hi[0], hi[1], 0.0]),
                 None => return,
             },
@@ -2391,8 +2469,10 @@ impl Job {
             let q = rot([p[0], p[1], 0.0]);
             [q[0] + t[0], q[1] + t[1]]
         };
-        let upright = up == Up::Top && self.placement.turn.rem_euclid(360.0).abs() < 1e-9;
-        let mut g = match &src.model {
+        // (top up: the drawing is the model's outlines seen from above, however the part is turned on the
+        // table, and is turned with it. Each outline keeps its number, so what was picked stays picked)
+        let upright = up == Up::Top;
+        let mut g = match &part {
             // a model seen from another side has other outlines: trace them afresh
             Some(m) if !upright => {
                 let mut g = mesh::geometry(m.transformed(r, t));
@@ -2400,7 +2480,7 @@ impl Job {
                 g
             }
             _ => {
-                let mut g = Geometry { chains: src.chains.clone(), holes: src.holes.clone(), notes: src.notes.clone(), model: None, stock_xy: None, stock_z: None };
+                let mut g = Geometry { chains: src.chains.clone(), holes: src.holes.clone(), notes: src.notes.clone(), model: None, stock_xy: None, stock_z: None, part_xy: None };
                 for c in &mut g.chains {
                     for p in &mut c.pts {
                         *p = at2(*p);
@@ -2409,10 +2489,22 @@ impl Job {
                 for h in &mut g.holes {
                     h.at = at2(h.at);
                 }
-                g.model = src.model.as_ref().map(|m| m.transformed(r, t));
+                g.model = part.as_ref().map(|m| m.transformed(r, t));
                 g
             }
         };
+        // (the part's own box, turned and moved with it)
+        g.part_xy = only.map(|(lo, hi)| {
+            let (mut a, mut b) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for c in 0..4 {
+                let q = at2([if c & 1 == 0 { lo[0] } else { hi[0] }, if c & 2 == 0 { lo[1] } else { hi[1] }]);
+                for k in 0..2 {
+                    a[k] = a[k].min(q[k]);
+                    b[k] = b[k].max(q[k]);
+                }
+            }
+            (a, b)
+        });
         let (slo, shi) = ([slo[0] + t[0], slo[1] + t[1], slo[2] + t[2]], [shi[0] + t[0], shi[1] + t[1], shi[2] + t[2]]);
         g.stock_xy = Some(([slo[0], slo[1]], [shi[0], shi[1]]));
         g.stock_z = Some((slo[2], shi[2]));
@@ -2420,7 +2512,7 @@ impl Job {
         self.stock_box = Some((slo, shi));
         self.top = shi[2];
         // outlines traced from another side are different outlines: picks made before no longer point at them
-        let key = (up, (self.placement.turn * 1000.0).round() as i64);
+        let key = (up, if upright { 0 } else { (self.placement.turn * 1000.0).round() as i64 });
         if has_model && self.traced.is_some_and(|k| k != key) {
             for op in &mut self.ops {
                 op.chains.clear();
@@ -2827,13 +2919,15 @@ fn oriented(mut c: Chain, ccw: bool) -> Path2 {
 /// the only one), facing all of them. Circles are left for drilling.
 pub fn auto_chains(op: &Op, g: &Geometry) -> Vec<usize> {
     let is_hole = |i: usize| g.holes.iter().any(|h| h.chain == Some(i));
-    let closed: Vec<usize> = (0..g.chains.len()).filter(|i| g.chains[*i].closed && !is_hole(*i)).collect();
+    // (in a drawing that holds more than one part, only the outlines of the setup's own part)
+    let own = |i: usize| g.owns(i);
+    let closed: Vec<usize> = (0..g.chains.len()).filter(|i| g.chains[*i].closed && !is_hole(*i) && own(*i)).collect();
     let largest = closed.iter().copied().max_by(|a, b| g.chains[*a].area().abs().total_cmp(&g.chains[*b].area().abs()));
     match op.kind {
-        OpKind::Drill => g.holes.iter().filter_map(|h| h.chain).collect(),
+        OpKind::Drill => g.holes.iter().filter_map(|h| h.chain).filter(|i| own(*i)).collect(),
         OpKind::Surface | OpKind::Rough | OpKind::Waterline | OpKind::Flats | OpKind::Rotary | OpKind::Probe | OpKind::ToolSet => Vec::new(),
-        OpKind::Face => (0..g.chains.len()).collect(),
-        OpKind::Contour if op.side == Side::On => (0..g.chains.len()).filter(|i| !is_hole(*i)).collect(),
+        OpKind::Face => (0..g.chains.len()).filter(|i| own(*i)).collect(),
+        OpKind::Contour if op.side == Side::On => (0..g.chains.len()).filter(|i| !is_hole(*i) && own(*i)).collect(),
         OpKind::Contour => largest.into_iter().collect(),
         OpKind::Pocket if closed.len() > 1 => closed.into_iter().filter(|i| Some(*i) != largest).collect(),
         OpKind::Pocket => closed,
@@ -3516,6 +3610,10 @@ fn plan_surface(op: &Op, g: &Geometry, stock_left: Option<&crate::stock::Stock>)
     };
     let r = f.tool.radius;
     let over = (op.diameter * op.step_over.clamp(0.01, 1.0)).max(0.05);
+    if let Some(why) = passes_out_of_reason((f.hi[0] - f.lo[0]).max(f.hi[1] - f.lo[1]), over) {
+        p.note = Some(why);
+        return p;
+    }
     let leave = op.leave.max(0.0);
     let (nx, ny, cell) = (f.hm.nx, f.hm.ny, f.hm.cell);
     // ---- corners only: where a bigger ball could not reach down to the model ---------
@@ -3628,6 +3726,10 @@ fn plan_waterline(op: &Op, g: &Geometry) -> Plan {
     let r = f.tool.radius;
     let step = if op.step_down > 1e-6 { op.step_down } else { 0.5 };
     let top = f.hi[2] + op.leave.max(0.0);
+    if let Some(why) = levels_out_of_reason(top - f.lowest, step) {
+        p.note = Some(why);
+        return p;
+    }
     let levels = (((top - f.lowest) / step - 1e-9).ceil() as usize).max(1);
     let floor = f.hm.floor as f64 + op.leave.max(0.0);
     let held = std::cell::Cell::new(false);
@@ -4629,6 +4731,10 @@ fn plan_rough(op: &Op, g: &Geometry, stock_left: Option<&crate::stock::Stock>) -
         p.note = Some("There is nothing above the model to rough away".into());
         return p;
     }
+    if let Some(why) = levels_out_of_reason(top - lowest, step) {
+        p.note = Some(why);
+        return p;
+    }
     // the map reaches a tool's width past the stock, so the tool can run off its edges
     let margin = (slo[0] - mlo[0]).abs().max((shi[0] - mhi[0]).abs()).max((slo[1] - mlo[1]).abs()).max((shi[1] - mhi[1]).abs()) + 2.0 * r + 1.0;
     let Some(hm) = mesh::HeightMap::new(model, 320, margin) else { return p };
@@ -5337,6 +5443,53 @@ fn add_dogbones(p: &mut Plan, op: &Op, g: &Geometry) {
 }
 
 pub fn plan_with(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Plan {
+    let p = plan_whole(op, g, left);
+    let moves = moves_in(&p);
+    if p.note.is_none() && moves > if op.kind.is_3d() { MOST_MOVES } else { MOST_FLAT } {
+        return too_many(moves, if op.kind.is_3d() { "Step over, and Step down where it has one" } else { "Depth, Step down and Stepover" });
+    }
+    p
+}
+
+/// The most moves one toolpath may come to. More than this is a slip of the finger (a pattern of thousands of
+/// copies, a step of next to nothing): its program would be millions of lines, and working it out, checking it
+/// and drawing it would take all the memory the computer has.
+pub const MOST_MOVES: usize = 2_000_000;
+
+/// The most for a flat toolpath, which goes over the same paths at every depth: a pocket or a face of more
+/// moves than this is hundreds of levels of hundreds of passes, which no pocket is.
+pub const MOST_FLAT: usize = 600_000;
+
+/// The most moves a toolpath repeated in a pattern may come to, all its copies together: enough for a sheet
+/// of hundreds of parts, and far short of what Repeat and Round a point can be set to between them.
+pub const MOST_COPIED: usize = 400_000;
+
+/// A 3D toolpath stepping down a model in so many levels that working it out would take hours: a model scaled
+/// up a thousand times, or a step of next to nothing. Turned away with the reason, as a flat toolpath is.
+fn levels_out_of_reason(height: f64, step: f64) -> Option<String> {
+    let levels = (height / step.max(1e-9) - 1e-9).ceil();
+    (!levels.is_finite() || levels > 2000.0).then(|| format!("{:.0} levels to get {} mm down at {} mm a level is out of all reason: check Step down, and the size of the model", levels, num(height.round()).trim_end_matches('.'), num(step).trim_end_matches('.')))
+}
+
+/// The same for the passes of a 3D toolpath across its model.
+fn passes_out_of_reason(across: f64, over: f64) -> Option<String> {
+    let passes = (across / over.max(1e-9)).ceil();
+    (!passes.is_finite() || passes > 10_000.0).then(|| format!("{:.0} passes to cross a model {} mm wide, {} mm apart, is out of all reason: check Step over and Diameter, and the size of the model", passes, num(across.round()).trim_end_matches('.'), num(over).trim_end_matches('.')))
+}
+
+/// How many moves a plan comes to: every flat path at every depth, and every point of the others.
+fn moves_in(p: &Plan) -> usize {
+    let flat: usize = p.paths.iter().map(|c| c.pts.len()).sum();
+    flat.saturating_mul(p.depths.len().max(1)) + p.paths3.iter().map(|c| c.len()).sum::<usize>() + p.paths5.iter().map(|c| c.len()).sum::<usize>() + p.holes.len()
+}
+
+/// A toolpath turned away for being more moves than any toolpath is, with the settings to look at.
+fn too_many(moves: usize, check: &str) -> Plan {
+    let about = if moves >= 1_000_000 { format!("{:.1} million", moves as f64 / 1.0e6) } else { format!("{} thousand", moves / 1000) };
+    Plan { note: Some(format!("About {about} moves in one toolpath is out of all reason: check {check}")), ..Default::default() }
+}
+
+fn plan_whole(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Plan {
     let mut p = plan_single(op, g, left);
     if op.kind.is_3d() || p.note.is_some() {
         return p;
@@ -5399,6 +5552,12 @@ pub fn plan_with(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> P
     let (nx, ny, round) = (op.rep_x.clamp(1, 200), op.rep_y.clamp(1, 200), op.rep_round.clamp(1, 360));
     if nx * ny * round == 1 {
         return p;
+    }
+    // (so many copies that the program would be millions of lines are not made: turned away before they are)
+    let copies = nx as usize * ny as usize * round as usize;
+    let all = moves_in(&p).saturating_mul(copies);
+    if all > MOST_COPIED {
+        return too_many(all, &format!("Repeat and Round a point, which make {copies} copies of it"));
     }
     let once = Plan { paths: std::mem::take(&mut p.paths), paths3: std::mem::take(&mut p.paths3), holes: std::mem::take(&mut p.holes), leads: std::mem::take(&mut p.leads), hops: std::mem::take(&mut p.hops), comp_leads: std::mem::take(&mut p.comp_leads), ..Default::default() };
     for k in 0..round {
@@ -5771,12 +5930,17 @@ impl Job {
         let far_model = g.model.as_ref().and_then(|m| m.bounds()).and_then(|(lo, hi)| lo.into_iter().chain(hi).find(|v| bad(*v)));
         let far_stock = self.stock_box.and_then(|(lo, hi)| lo.into_iter().chain(hi).find(|v| bad(*v)));
         let far_profile = self.turn.as_ref().and_then(|t| t.profile.iter().map(|v| *v as f64).find(|v| bad(*v)));
-        let (what, v) = far_drawing.map(|v| ("drawing", v)).or(far_model.map(|v| ("model", v))).or(far_stock.map(|v| ("stock", v))).or(far_profile.map(|v| ("profile", v)))?;
-        Some(if v.is_finite() {
-            format!("The {} reaches {:.0} m from the zero, which is out of all reason: nothing is programmed. Look for a stray point, a wrong unit or a mistyped number", what, v.abs() / 1000.0)
-        } else {
-            format!("The {} has a number in it that is not a number: nothing is programmed", what)
-        })
+        if let Some((what, v)) = far_drawing.map(|v| ("drawing", v)).or(far_model.map(|v| ("model", v))).or(far_stock.map(|v| ("stock", v))).or(far_profile.map(|v| ("profile", v))) {
+            return Some(if v.is_finite() {
+                format!("The {} reaches {:.0} m from the zero, which is out of all reason: nothing is programmed. Look for a stray point, a wrong unit or a mistyped number", what, v.abs() / 1000.0)
+            } else {
+                format!("The {} has a number in it that is not a number: nothing is programmed", what)
+            });
+        }
+        // a lathe's part: longer than any lathe part is
+        let t = self.turn.as_ref()?;
+        let long = turn::too_long(self.source.as_ref().unwrap_or(&self.geometry), t.axis)?;
+        Some(format!("The part is {:.0} m long, which is out of all reason for a lathe: nothing is programmed. Look for a wrong unit, or a drawing scaled up by mistake", long / 1000.0))
     }
 }
 
@@ -6005,8 +6169,22 @@ pub fn post(job: &Job) -> Posted {
             // right through or the open air beside the part, it cuts into nothing however far down it goes: a drill
             // run out through the underside of a part is not cutting into the part)
             let floor = map.floor as f64 + 1e-6;
-            let into = |x: f64, y: f64, z: f64| {
-                let rests = map.drop_cutter(x, y, &tool);
+            // (Where the tool rests on the model is the same at every depth, and a toolpath that steps down goes
+            // over the same places at each level: found once for each place. A deep pocket cleared in two
+            // hundred levels took eleven seconds to look through without this, the window frozen meanwhile.)
+            let mut rested: std::collections::HashMap<(u64, u64), f64> = std::collections::HashMap::new();
+            let mut into = |x: f64, y: f64, z: f64| {
+                let key = (x.to_bits(), y.to_bits());
+                let rests = match rested.get(&key) {
+                    Some(r) => *r,
+                    None => {
+                        let r = map.drop_cutter(x, y, &tool);
+                        if rested.len() < 1_000_000 {
+                            rested.insert(key, r);
+                        }
+                        r
+                    }
+                };
                 if rests <= floor { 0.0 } else { rests - z }
             };
             let mut look = |x: f64, y: f64, z: f64| {
@@ -6937,6 +7115,70 @@ mod sample_tests {
             // (the toolpath that is sound is still posted)
             assert!(p.summary[0].is_some() && p.summary[1].is_none(), "{what}: {:?}", p.summary);
         }
+        // a pocket repeated 200 times each way and 360 times round a point: fourteen million copies of it.
+        // (Found by the walk-through on 2026-12-06: the window lets each of those be typed, and the program of
+        // millions of lines that came of it took gigabytes.)
+        let mut j = plate();
+        (j.ops[1].rep_x, j.ops[1].rep_y, j.ops[1].rep_round) = (200, 200, 360);
+        let began = std::time::Instant::now();
+        let p = post(&j);
+        assert!(began.elapsed().as_secs() < 5, "copies: took {:?}", began.elapsed());
+        assert!(p.notes.iter().any(|n| n.contains("out of all reason") && n.contains("Repeat") && n.contains("14400000 copies")), "{:?}", p.notes);
+        assert!(p.summary[0].is_some() && p.summary[1].is_none() && p.text.len() < 100_000, "{:?} {}", p.summary, p.text.len());
+        // a pocket 500 mm deep in a thousand levels, each of passes a hair apart
+        let mut j = plate();
+        (j.ops[1].depth, j.ops[1].step_down, j.ops[1].step_over) = (500.0, 0.5, 0.05);
+        let began = std::time::Instant::now();
+        let p = post(&j);
+        assert!(began.elapsed().as_secs() < 10, "moves: took {:?}", began.elapsed());
+        assert!(p.notes.iter().any(|n| n.contains("out of all reason") && n.contains("Stepover")), "{:?}", p.notes);
+        // (a pattern of a sound size is still made: six by four of it)
+        let mut j = plate();
+        (j.ops[1].rep_x, j.ops[1].rep_y) = (6, 4);
+        let p = post(&j);
+        assert!(p.notes.iter().all(|n| !n.contains("out of all reason")) && p.summary[1].is_some(), "{:?}", p.notes);
+        // a model scaled up a thousand times, 80 m across: its 3D toolpaths would be tens of thousands of passes
+        // and levels. (Found by the walk-through on 2026-12-06: roughing one ran for a quarter of an hour.)
+        let dome = mesh::load("stl", include_bytes!("../../samples/dome.stl")).unwrap();
+        for kind in [OpKind::Rough, OpKind::Surface, OpKind::Waterline] {
+            let sound = Job { geometry: Geometry { model: Some(dome.clone()), ..Default::default() }, ops: vec![Op { step_down: 2.0, ..Op::new(kind) }], ..Default::default() };
+            let mut sound = sound;
+            sound.place();
+            assert!(post(&sound).summary[0].is_some(), "{kind:?}: {:?}", post(&sound).notes);
+            let mut big = sound.clone();
+            big.source = None;
+            big.geometry = Geometry { model: Some(dome.transformed([[1000.0, 0.0, 0.0], [0.0, 1000.0, 0.0], [0.0, 0.0, 1000.0]], [0.0; 3])), ..Default::default() };
+            big.place();
+            let began = std::time::Instant::now();
+            let p = post(&big);
+            assert!(began.elapsed().as_secs() < 20, "{kind:?}: took {:?}", began.elapsed());
+            assert!(p.summary[0].is_none() && p.notes.iter().any(|n| n.contains("out of all reason") && n.contains("size of the model")), "{kind:?}: {:?}", p.notes);
+        }
+        // a shaft for a lathe, scaled up five hundred times: 60 m long. A lathe's profile is kept twenty stations
+        // to the millimetre, and each step of Undo keeps the job. (Found by the walk-through on 2026-12-06: such
+        // a job was 30 MB, and a hundred steps of Undo of it 3 GB.)
+        let mut j = Job { geometry: dxf::parse(include_str!("../../samples/shaft.dxf")).unwrap(), ..Default::default() };
+        let sound = {
+            let mut t = turn::TurnJob::default();
+            t.rebuild(&j.geometry);
+            t.ops = vec![turn::TurnOp::new(turn::TurnKind::Rough)];
+            j.turn = Some(t);
+            assert!(j.out_of_reason().is_none() && !j.turn.as_ref().unwrap().profile.is_empty());
+            post(&j).text.len()
+        };
+        assert!(sound > 200);
+        for c in &mut j.geometry.chains {
+            for q in &mut c.pts {
+                *q = [q[0] * 500.0, q[1] * 500.0];
+            }
+        }
+        let began = std::time::Instant::now();
+        let g = j.geometry.clone();
+        j.turn.as_mut().unwrap().rebuild(&g);
+        assert!(j.turn.as_ref().unwrap().profile.is_empty(), "{} stations", j.turn.as_ref().unwrap().profile.len());
+        assert!(j.out_of_reason().is_some_and(|w| w.contains("for a lathe")), "{:?}", j.out_of_reason());
+        let p = post(&j);
+        assert!(p.text.is_empty() && p.notes.len() == 1 && began.elapsed().as_secs() < 5, "{:?} in {:?}", p.notes, began.elapsed());
         // and a drawing read from a file with such a point in it is not let in at all
         let wild = include_str!("../../samples/plate.dxf").replacen("\n 10\n", "\n 10\n1e12\n 10\n", 1);
         assert!(import::load("dxf", include_str!("../../samples/plate.dxf")).is_ok());
@@ -7526,6 +7768,57 @@ mod finish_tests {
 
     fn length(p: &Plan) -> f64 {
         p.paths3.iter().map(|q| q.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2) + (w[1][2] - w[0][2]).powi(2)).sqrt()).sum::<f64>()).sum()
+    }
+
+    /// A job whose model holds two parts side by side: a setup can have one of them alone, with its own
+    /// stock, and a 3D toolpath of that setup works over that part and not the other.
+    #[test]
+    fn a_setup_with_one_part_of_several_has_that_part_alone() {
+        let one = mesh::load("stl", mesh::tests::block_stl().as_bytes()).unwrap();
+        let (lo, hi) = one.bounds().unwrap();
+        let wide = hi[0] - lo[0];
+        let mut both = one.clone();
+        both.tris.extend(one.transformed([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [wide + 30.0, 0.0, 0.0]).tris);
+        let mut j = Job { geometry: mesh::geometry(both), ..Default::default() };
+        j.place();
+        // as it is, the stock goes round both, and a toolpath works over both
+        let (slo, shi) = j.stock_box.unwrap();
+        assert!((shi[0] - slo[0] - (2.0 * wide + 30.0)).abs() < 1e-3, "{slo:?} {shi:?}");
+        let all = plan(&Op::new(OpKind::Surface), &j.geometry);
+        assert!(all.paths3.iter().flatten().any(|q| q[0] > wide + 40.0) && all.paths3.iter().flatten().any(|q| q[0] < wide - 10.0));
+        let outlines = j.geometry.chains.len();
+        assert!((0..outlines).all(|k| j.geometry.owns(k)));
+        // the setup given the second part: its zero on that part, where the first part's is on the first
+        j.placement.only = Some(([lo[0] + wide + 15.0, -1e6], [hi[0] + wide + 45.0, 1e6]));
+        j.placement.origin = OriginXY::Picked;
+        j.placement.picked_xy = [wide + 30.0, 0.0, 0.0];
+        j.place();
+        let (slo, shi) = j.stock_box.unwrap();
+        assert!((0..3).all(|k| (slo[k] - lo[k]).abs() < 1e-3 && (shi[k] - hi[k]).abs() < 1e-3), "{slo:?} {shi:?}, the part is {lo:?} {hi:?}");
+        let (mlo, mhi) = j.geometry.model.as_ref().unwrap().bounds().unwrap();
+        assert!((0..3).all(|k| (mlo[k] - lo[k]).abs() < 1e-3 && (mhi[k] - hi[k]).abs() < 1e-3), "{mlo:?} {mhi:?}");
+        assert_eq!(j.geometry.model.as_ref().unwrap().tris.len(), one.tris.len());
+        // every outline keeps its number, and half of them are this part's
+        assert_eq!(j.geometry.chains.len(), outlines);
+        assert_eq!((0..outlines).filter(|k| j.geometry.owns(*k)).count() * 2, outlines);
+        let picked = auto_chains(&Op { side: Side::On, ..Op::new(OpKind::Contour) }, &j.geometry);
+        assert!(!picked.is_empty() && picked.iter().all(|k| j.geometry.owns(*k)), "{picked:?}");
+        // (and a drill, left to find its holes, finds the one in this part: there is one in each)
+        let drilled = auto_chains(&Op::new(OpKind::Drill), &j.geometry);
+        let every = auto_chains(&Op::new(OpKind::Drill), &Geometry { part_xy: None, ..j.geometry.clone() });
+        assert!(!drilled.is_empty() && drilled.len() < every.len() && drilled.iter().all(|k| j.geometry.owns(*k)), "{drilled:?} of {every:?}");
+        // a 3D toolpath stays over its own part: as much as over the one part by itself
+        let own = plan(&Op::new(OpKind::Surface), &j.geometry);
+        assert!(own.note.is_none() && !own.paths3.is_empty());
+        assert!(own.paths3.iter().flatten().all(|q| q[0] > lo[0] - 10.0 && q[0] < hi[0] + 10.0), "{:?}", own.paths3.iter().flatten().map(|q| q[0]).fold(f64::MIN, f64::max));
+        let alone = plan(&Op::new(OpKind::Surface), &block());
+        assert!((length(&own) - length(&alone)).abs() < 0.02 * length(&alone), "{} {}", length(&own), length(&alone));
+        // a setup added for its other side is of the same part; put back to the whole model, it has both again
+        j.add_setup();
+        assert_eq!(j.placement.only, j.setups[0].placement.only);
+        j.placement.only = None;
+        j.place();
+        assert_eq!(j.geometry.model.as_ref().unwrap().tris.len(), 2 * one.tris.len());
     }
 
     /// The test block: a 60 x 40 plate 10 high, a hole through it, a pyramid on top to z 16.

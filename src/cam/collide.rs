@@ -415,6 +415,13 @@ fn circle_on_box(c: [f64; 2], r: f64, lo: [f64; 3], hi: [f64; 3]) -> bool {
 
 /// Look for every collision in the job and its posted program.
 pub fn scan(job: &Job, posted: &Posted) -> Scan {
+    scan_station(job, posted, None)
+}
+
+/// As [`scan`], for a program that works on more than one pallet or work offset while the job in hand is
+/// the setup for one of them: only the moves made on that one (its pallet, its work offset, as the moves
+/// have them) are followed. The others are other parts, in other setups.
+pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Scan {
     let mut scan = Scan::default();
     if !job.collide.on {
         scan.skipped.push("Collision detection is switched off".into());
@@ -470,11 +477,11 @@ pub fn scan(job: &Job, posted: &Posted) -> Scan {
         scan.checked.clear();
         scan.skipped.clear();
         scan.hits.retain(|h| h.kind == HitKind::Machine);
-        lathe(job, posted, &mut scan);
+        lathe(job, posted, &mut scan, station);
         return scan;
     }
     if job.wire.is_some() || job.torch.is_some() {
-        through(job, posted, &boxes, &mut scan);
+        through(job, posted, &boxes, &mut scan, station);
         return scan;
     }
     let Some(mut left) = Left::new(job) else {
@@ -506,6 +513,9 @@ pub fn scan(job: &Job, posted: &Posted) -> Scan {
         }
     };
     for s in &out.segments {
+        if station.is_some_and(|k| (s.pallet, s.wcs) != k) {
+            continue;
+        }
         if s.rot_from.iter().chain(s.rot_to.iter()).any(|a| a.abs() > 1e-4) {
             // ---- tilted: the tool followed as it leans, along its length, against whatever holds the stock ----
             tilted = true;
@@ -648,7 +658,7 @@ pub fn scan(job: &Job, posted: &Posted) -> Scan {
 /// the stock is their whole work, so the stock is nothing to run into; what holds it is. Every move is
 /// followed, and the line of the cut, as wide as its kerf, is kept off every holding device. On a wire
 /// machine a move at rapid over the stock with the wire still threaded through it is found as well.
-fn through(job: &Job, posted: &Posted, boxes: &[(String, [f64; 3], [f64; 3], bool, u32)], scan: &mut Scan) {
+fn through(job: &Job, posted: &Posted, boxes: &[(String, [f64; 3], [f64; 3], bool, u32)], scan: &mut Scan, station: Option<(u8, u8)>) {
     let keep = job.hold_clear.max(0.0);
     let wire = job.wire.as_ref();
     let torch = job.torch.as_ref();
@@ -691,7 +701,7 @@ fn through(job: &Job, posted: &Posted, boxes: &[(String, [f64; 3], [f64; 3], boo
         }
     };
     let mut first = true;
-    for s in &out.segments {
+    for s in out.segments.iter().filter(|s| station.is_none_or(|k| (s.pallet, s.wcs) == k)) {
         // (where the machine is before its first move is not known)
         if std::mem::take(&mut first) {
             continue;
@@ -748,7 +758,7 @@ fn through(job: &Job, posted: &Posted, boxes: &[(String, [f64; 3], [f64; 3], boo
 /// The lathe: the turning program followed in its own plane, radius against Z, with the bar turned away as
 /// it goes. Whatever is cut at a feed is gone all the way round; a rapid with the tool's tip in metal that
 /// is still there is a collision, and so is the tip in the chuck's jaws or on the tailstock's centre.
-fn lathe(job: &Job, posted: &Posted, scan: &mut Scan) {
+fn lathe(job: &Job, posted: &Posted, scan: &mut Scan, station: Option<(u8, u8)>) {
     use super::turn::TurnKind;
     let Some(t) = &job.turn else { return };
     // what the post said as it wrote: the machine's own checks, holders and blocks among them
@@ -830,7 +840,7 @@ fn lathe(job: &Job, posted: &Posted, scan: &mut Scan) {
             None => hits.push(Hit { kind, toolpath: toolpath.to_string(), tool, with: with.to_string(), at: Some(at), line: Some(line), moves: 1, deep, lathe: true, mover: String::new() }),
         }
     };
-    for s in &out.segments {
+    for s in out.segments.iter().filter(|s| station.is_none_or(|k| (s.pallet, s.wcs) == k)) {
         if s.mode != crate::gcode::interp::MODE_TURN {
             // a driven tool: its cut is not followed, but its tip is kept out of the chuck's jaws like any other
             live += 1;

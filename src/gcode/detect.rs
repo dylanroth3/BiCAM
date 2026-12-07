@@ -162,6 +162,10 @@ pub fn detect(text: &str, a: &Analysis) -> Detected {
         turning: bool,
         only_z: bool,
         falls: bool,
+        /// How far it cuts on the level, on a slope, and on a slope going up.
+        level: f64,
+        sloped: f64,
+        rising: f64,
         cycle: bool,
         wire: bool,
     }
@@ -187,6 +191,9 @@ pub fn detect(text: &str, a: &Analysis) -> Detected {
                 turning: false,
                 only_z: true,
                 falls: false,
+                level: 0.0,
+                sloped: 0.0,
+                rising: 0.0,
                 cycle: false,
                 wire: false,
             });
@@ -224,7 +231,12 @@ pub fn detect(text: &str, a: &Analysis) -> Detected {
             g.only_z = false;
             if d[2].abs() > 1e-4 {
                 g.falls = true;
+                g.sloped += len;
+                if d[2] > 1e-4 {
+                    g.rising += len;
+                }
             } else {
+                g.level += len;
                 g.levels.push((seg.from[2] * 1000.0).round() / 1000.0);
             }
             if let Some(v) = feed {
@@ -274,7 +286,9 @@ pub fn detect(text: &str, a: &Analysis) -> Detected {
             "Turning"
         } else if g.cycle || g.only_z {
             "Drilling"
-        } else if g.falls && g.levels.len() < 2 {
+        } else if g.falls && g.levels.len() < 2 && (g.rising > 0.1 * g.sloped || g.sloped > 0.6 * (g.sloped + g.level)) {
+            // (a cutter that only ever goes down while it moves across is going in down a ramp or a helix, to
+            // work that is flat: 3D work goes up as well as down, or is nearly all on the slope)
             "3D milling"
         } else {
             "2D milling"

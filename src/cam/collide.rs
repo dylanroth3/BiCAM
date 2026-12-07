@@ -817,7 +817,7 @@ fn lathe(job: &Job, posted: &Posted, scan: &mut Scan) {
         if z > -0.03 || z < -length + 0.03 {
             return None;
         }
-        let near = [z - 0.08, z, z + 0.08].map(|q| q.clamp(-length, 0.0));
+        let near = [z - 0.08, z, z + 0.08].map(|q| q.clamp(-length.max(0.0), 0.0));
         Some((near.iter().map(|q| t.radius(*q)).fold(f64::MAX, f64::min), near.iter().map(|q| t.bore_radius(*q)).fold(0.0, f64::max)))
     };
     let (mut aloft, mut live, mut other) = (false, 0usize, false);

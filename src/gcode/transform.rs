@@ -76,7 +76,9 @@ fn fmt_like(v: f64, original: &str, min_prec: usize) -> String {
 }
 
 fn is_numberable(line: &Line) -> bool {
-    if line.words.is_empty() && !line.has_macro && line.flags.is_empty() {
+    // (a line that has a number already keeps one, though it holds nothing but a remark: left with its old
+    // number it would be out of order among the new ones)
+    if line.words.is_empty() && !line.has_macro && line.flags.is_empty() && line.n.is_none() {
         return false;
     }
     // program number lines (O1000) and subprogram labels stay unnumbered

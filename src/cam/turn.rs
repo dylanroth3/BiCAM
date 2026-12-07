@@ -843,6 +843,13 @@ impl TurnJob {
     }
 
     fn rebuild_side(&mut self, g: &Geometry) {
+        // (a drawing or model with a point out of all reason has no profile: one would be millions of steps long)
+        let wild = |v: f64| !v.is_finite() || v.abs() > super::FURTHEST;
+        if g.chains.iter().flat_map(|c| c.pts.iter()).flatten().any(|v| wild(*v)) || g.model.as_ref().and_then(|m| m.bounds()).is_some_and(|(lo, hi)| lo.into_iter().chain(hi).any(wild)) {
+            self.profile.clear();
+            self.bore.clear();
+            return;
+        }
         // (along the axis, distance from it) for points all over the part
         let mut pts: Vec<[f64; 2]> = Vec::new();
         match &g.model {

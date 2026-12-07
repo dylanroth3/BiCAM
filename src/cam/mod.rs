@@ -1366,7 +1366,9 @@ impl Default for Clamp {
 impl Clamp {
     /// The box it fills, with the top of the stock at `top`: its least and greatest corner.
     pub fn span(&self, top: f64) -> ([f64; 3], [f64; 3]) {
-        ([self.at[0], self.at[1], top - self.drop.max(0.0)], [self.at[0] + self.size[0], self.at[1] + self.size[1], (top + self.height).max(top - self.drop.max(0.0) + 0.5)])
+        // (lowest corner first whatever the signs of its sizes: a box given back to front is still a box)
+        let (x, y) = ([self.at[0], self.at[0] + self.size[0]], [self.at[1], self.at[1] + self.size[1]]);
+        ([x[0].min(x[1]), y[0].min(y[1]), top - self.drop.max(0.0)], [x[0].max(x[1]), y[0].max(y[1]), (top + self.height).max(top - self.drop.max(0.0) + 0.5)])
     }
 }
 
@@ -5443,8 +5445,24 @@ fn plan_single(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Pla
         p.note = Some("Depth is zero".into());
         return p;
     }
+    // ---- numbers out of all reason: a slip of the finger, or a job file that has been damaged. Working such a
+    // toolpath out would take hours and all the memory there is, so it is turned away with the reason ----
+    let cuts = !matches!(op.kind, OpKind::Probe | OpKind::ToolSet);
+    if cuts && !(op.diameter.is_finite() && (0.01..=1000.0).contains(&op.diameter)) {
+        p.note = Some(format!("A tool {} mm across is out of all reason: check Diameter", num(op.diameter).trim_end_matches('.')));
+        return p;
+    }
+    if !depth.is_finite() || depth > 10_000.0 {
+        p.note = Some(format!("A cut {:.0} m deep is out of all reason: check Depth", depth / 1000.0));
+        return p;
+    }
     let step = if op.step_down > 1e-6 { op.step_down } else { depth };
-    let n = (depth / step - 1e-9).ceil().max(1.0) as usize;
+    let layers = (depth / step - 1e-9).ceil().max(1.0);
+    if cuts && op.kind != OpKind::Drill && layers > 2000.0 {
+        p.note = Some(format!("{:.0} passes to get {} mm deep at {} mm a pass is out of all reason: check Depth and Step down", layers, num(depth).trim_end_matches('.'), num(step).trim_end_matches('.')));
+        return p;
+    }
+    let n = layers as usize;
     p.depths = (1..=n).map(|k| (depth * k as f64 / n as f64).min(depth)).collect();
     match op.kind {
         OpKind::Surface | OpKind::Rough | OpKind::Waterline | OpKind::Flats | OpKind::Rotary | OpKind::Probe | OpKind::ToolSet => {}
@@ -5739,7 +5757,33 @@ pub struct Posted {
     pub gain: Option<feeds::Gain>,
 }
 
+/// The furthest from zero anything in a job may be, in millimetres: a hundred metres. Past that the numbers are
+/// a mistake (a stray point in the drawing, a wrong unit, a typing slip in a program), and working toolpaths out
+/// for them would take all the memory there is.
+pub const FURTHEST: f64 = 100_000.0;
+
+impl Job {
+    /// Why the job cannot be programmed at all, if its sizes are out of all reason.
+    pub fn out_of_reason(&self) -> Option<String> {
+        let bad = |v: f64| !v.is_finite() || v.abs() > FURTHEST;
+        let g = &self.geometry;
+        let far_drawing = g.chains.iter().flat_map(|c| c.pts.iter()).chain(g.holes.iter().map(|h| &h.at)).flatten().copied().find(|v| bad(*v));
+        let far_model = g.model.as_ref().and_then(|m| m.bounds()).and_then(|(lo, hi)| lo.into_iter().chain(hi).find(|v| bad(*v)));
+        let far_stock = self.stock_box.and_then(|(lo, hi)| lo.into_iter().chain(hi).find(|v| bad(*v)));
+        let far_profile = self.turn.as_ref().and_then(|t| t.profile.iter().map(|v| *v as f64).find(|v| bad(*v)));
+        let (what, v) = far_drawing.map(|v| ("drawing", v)).or(far_model.map(|v| ("model", v))).or(far_stock.map(|v| ("stock", v))).or(far_profile.map(|v| ("profile", v)))?;
+        Some(if v.is_finite() {
+            format!("The {} reaches {:.0} m from the zero, which is out of all reason: nothing is programmed. Look for a stray point, a wrong unit or a mistyped number", what, v.abs() / 1000.0)
+        } else {
+            format!("The {} has a number in it that is not a number: nothing is programmed", what)
+        })
+    }
+}
+
 pub fn post(job: &Job) -> Posted {
+    if let Some(why) = job.out_of_reason() {
+        return Posted { text: String::new(), notes: vec![why], summary: vec![None; job.turn.as_ref().map_or(job.ops.len(), |t| t.ops.len())], gain: None };
+    }
     if job.turn.is_some() {
         return turn::post(job);
     }
@@ -5943,17 +5987,33 @@ pub fn post(job: &Job) -> Posted {
         }
         // ---- does it cut into the model it is meant to leave? --------------------------------
         if let Some(map) = &model_map {
-            let tool = if op.kind == OpKind::Drill { mesh::Cutter { radius: op.diameter * 0.4, corner: 0.0, taper: 0.0 } } else { op.cutter() };
+            let mut tool = if op.kind == OpKind::Drill { mesh::Cutter { radius: op.diameter * 0.4, corner: 0.0, taper: 0.0 } } else { op.cutter() };
+            // The model is known here only to a grid, and a hole or a slot in it comes out up to a cell narrower
+            // than it is. A tool that exactly fits what it cuts (a drill in its own hole, a cutter in a slot its
+            // own width, which is every toolpath of a job recreated from a program) would always seem to be
+            // cutting the walls. So the tool is looked at a cell and a half slimmer: it must be well into the
+            // metal, not grazing a wall, to count.
+            let slim = (tool.radius - map.cell * 1.5).max(tool.radius * 0.3);
+            tool.corner = (tool.corner * slim / tool.radius.max(1e-9)).min(slim);
+            tool.radius = slim;
             let mut worst: (f64, [f64; 2]) = (0.0, [0.0; 2]);
             // Beside an upright wall a hair's breadth sideways is a long way up or down, and the
             // model is only known to a grid: a point counts as cutting in only if it still does
             // with the tool nudged a little to every side.
             let nudge = map.cell * 1.2;
+            // (how far the tool is into the model's metal. Where there is no metal under it at all, a hole that goes
+            // right through or the open air beside the part, it cuts into nothing however far down it goes: a drill
+            // run out through the underside of a part is not cutting into the part)
+            let floor = map.floor as f64 + 1e-6;
+            let into = |x: f64, y: f64, z: f64| {
+                let rests = map.drop_cutter(x, y, &tool);
+                if rests <= floor { 0.0 } else { rests - z }
+            };
             let mut look = |x: f64, y: f64, z: f64| {
-                let mut over = map.drop_cutter(x, y, &tool) - z;
+                let mut over = into(x, y, z);
                 if over > 0.25 {
                     for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)] {
-                        over = over.min(map.drop_cutter(x + dx * nudge, y + dy * nudge, &tool) - z);
+                        over = over.min(into(x + dx * nudge, y + dy * nudge, z));
                         if over <= 0.25 {
                             break;
                         }
@@ -5990,7 +6050,8 @@ pub fn post(job: &Job) -> Posted {
                 along([h[0], h[1], deep], [h[0], h[1], deep]);
             }
             // (the model is known here as heights on a grid: a quarter of a millimetre is within its reading)
-            if worst.0 > 0.25 {
+            // (and on a slope a cell sideways is a cell up or down: no finer than that can be told)
+            if worst.0 > map.cell.max(0.25) {
                 notes.push(format!("{}: cuts {:.2} mm into the model near X{} Y{}", op.name, worst.0, num(worst.1[0]).trim_end_matches('.'), num(worst.1[1]).trim_end_matches('.')));
             }
         }
@@ -6843,6 +6904,59 @@ mod tests {
 #[cfg(test)]
 mod sample_tests {
     use super::*;
+
+    /// Numbers out of all reason, in a drawing or in a toolpath, are turned away with the reason, and take no
+    /// time or memory: each of these once asked for gigabytes.
+    #[test]
+    fn numbers_out_of_all_reason_are_turned_away() {
+        let plate = || {
+            let mut j = Job { geometry: dxf::parse(include_str!("../../samples/plate.dxf")).unwrap(), ops: vec![Op::new(OpKind::Face), Op::new(OpKind::Pocket)], ..Default::default() };
+            j.place();
+            j
+        };
+        // a sound job is not turned away
+        assert!(plate().out_of_reason().is_none() && post(&plate()).notes.is_empty());
+        // a stray point a kilometre off
+        let mut j = plate();
+        j.geometry.chains[0].pts[0][0] = 1.0e6;
+        assert!(j.out_of_reason().is_some_and(|w| w.contains("1000 m")), "{:?}", j.out_of_reason());
+        let p = post(&j);
+        assert!(p.text.is_empty() && p.notes.len() == 1 && p.summary == vec![None, None], "{:?}", p.notes);
+        // a number that is not a number
+        let mut j = plate();
+        j.geometry.holes[0].at[1] = f64::NAN;
+        assert!(post(&j).text.is_empty());
+        // a pocket a kilometre deep; one of a million passes; a tool of no size, and one a kilometre across
+        for (what, change) in [("deep", (|o: &mut Op| o.depth = 1.0e6) as fn(&mut Op)), ("passes", |o| { o.depth = 50.0; o.step_down = 0.00002 }), ("Diameter", |o| o.diameter = 0.0), ("Diameter", |o| o.diameter = 1.0e6)] {
+            let mut j = plate();
+            change(&mut j.ops[1]);
+            let began = std::time::Instant::now();
+            let p = post(&j);
+            assert!(began.elapsed().as_secs() < 5, "{what}: took {:?}", began.elapsed());
+            assert!(p.notes.iter().any(|n| n.contains("out of all reason") && n.contains(what)), "{what}: {:?}", p.notes);
+            // (the toolpath that is sound is still posted)
+            assert!(p.summary[0].is_some() && p.summary[1].is_none(), "{what}: {:?}", p.summary);
+        }
+        // and a drawing read from a file with such a point in it is not let in at all
+        let wild = include_str!("../../samples/plate.dxf").replacen("\n 10\n", "\n 10\n1e12\n 10\n", 1);
+        assert!(import::load("dxf", include_str!("../../samples/plate.dxf")).is_ok());
+        if let Ok(g) = import::load("dxf", &wild) {
+            assert!(g.chains.iter().flat_map(|c| c.pts.iter()).flatten().all(|v| v.abs() <= FURTHEST));
+        }
+    }
+
+    /// A holding device given back to front (a size less than nothing) is still a box, and nothing that looks
+    /// at it panics.
+    #[test]
+    fn a_holding_device_back_to_front_is_still_a_box() {
+        let mut j: Job = serde_json::from_str(include_str!("../../samples/collision_example.bicam")).unwrap();
+        j.clamps[1].size = [-20.0, -34.0];
+        j.place();
+        let (lo, hi) = j.clamps[1].span(j.top);
+        assert!(lo[0] < hi[0] && lo[1] < hi[1], "{lo:?} {hi:?}");
+        let posted = post(&j);
+        let _ = collide::scan(&j, &posted);
+    }
 
     /// The example jobs that go out with the program open, post, and show what each is there to show.
     #[test]

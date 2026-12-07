@@ -19,6 +19,63 @@ Two made-up offset files are in `samples/` for the read-back tests:
 
 ---
 
+## Bug hunt, 2026-12-06
+
+Automated only: nothing here was clicked by hand.
+
+**How it was done, and how to do it again**
+
+- `cargo test --release` now includes `tests/robustness.rs`, which damages the
+  sample programs, drawings, models and jobs in thousands of ways and runs each
+  through everything the program does with it, looking for a crash, a hang or
+  a run on memory. `HAMMER=10 cargo test --release --test robustness` is a
+  thorough go (a few minutes). A failure leaves each example in a file and
+  says where; `HAMMER_REPLAY=file cargo test --release --test robustness
+  replay_a_program -- --nocapture` runs one again.
+- `tests/roundtrip.rs` opens each sample program as the CAM layout does,
+  recreates the job, posts it again, and checks the two agree.
+
+**Fixed** (each has a test)
+
+- A program, drawing or job with one absurd number (a typo such as
+  `X-1999999999`, a stray point, a step down of nearly nothing) made the
+  program ask for gigabytes of memory, which froze or killed it.
+- The collision check crashed on a holding device with a size below zero.
+- Making a lathe profile from a drawing with a far-off point crashed.
+- Attempt to fix all could renumber over and over, and was not finished
+  after one press.
+- A drill run out through the underside of a part, and a tool that exactly
+  fits its own slot or hole, were reported as cutting into the model.
+- A recreated lathe profile lost its fillets (a gentle curve became one long
+  chord), and the program's own finishing pass was then reported as a
+  collision.
+- A recreated job gave every drilling toolpath every hole, made a tap drill,
+  pecked what the program did not peck, numbered a tool 0 and posted
+  `G43 H0`, and took a helical entry for 3D work (13 times the cutting).
+- On a recreated lathe job the chuck was put where a driven tool works, and
+  the driven-tool toolpaths were left out without a word.
+- A recreated wire job posted one pass where the program had three, because
+  its toolpaths were set to cut on the line. The side is now read from the
+  program's G41 or G42. **Check on your control** that the side comes back
+  right before trusting a program posted from such a job.
+- The checker said nothing of a coordinate no machine can reach.
+
+**Still open** (found, not fixed)
+
+- [ ] A recreated plasma, laser or waterjet job pierces on the part's own
+      line when posted from the job: the program's lead-ins are left off the
+      outlines, and a cut on the line has no lead-in.
+- [ ] A program with two work offsets or pallets is recreated as one part
+      with both overlaid.
+- [ ] Driven-tool work on a lathe is not recreated (now said, not silent).
+- [ ] Fix and Attempt to fix all change a program that a CAM job wrote; the
+      change is lost the next time the job posts.
+- [ ] The window walk-through (every branch and toolpath window opened by
+      itself on every sample, pointer swept over it) found no crash, but it
+      never clicks: buttons inside the windows are untried.
+
+---
+
 ## 0. The redesigned toolpaths list (every machine)
 
 - [ ] Import `samples/plate.dxf`. The panel shows the four "How this list

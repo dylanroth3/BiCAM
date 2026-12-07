@@ -93,6 +93,11 @@ pub fn lint(lines: &[Line], source: &str, dialect: Dialect) -> Vec<Diagnostic> {
             has_percent_end = true;
         }
 
+        // a place no machine can go to: a slip of the finger, a lost decimal point
+        for w in l.words.iter().filter(|w| "XYZUVWIJKR".contains(w.letter) && w.value.abs() > 100_000.0) {
+            push(w.start, w.end, Severity::Warning, format!("{}{} is further than any machine goes: check the number for a slip or a lost decimal point", w.letter, w.value));
+        }
+
         // unknown / unsupported codes, and modal conflicts
         let mut groups: Vec<(Group, String)> = Vec::new();
         let mut m_count = 0;
@@ -247,6 +252,13 @@ mod tests {
         assert!(msgs("G0 X1.", Dialect::Grbl).iter().any(|s| s.contains("no end code")));
         assert!(msgs("G0 X10\nM30", Dialect::Fanuc).iter().any(|s| s.contains("decimal point")));
         assert!(!msgs("G0 X10.\nM30", Dialect::Fanuc).iter().any(|s| s.contains("decimal point")));
+    }
+
+    #[test]
+    fn a_place_no_machine_goes_to_is_told_of() {
+        let m = msgs("G21 G90\nG1 X1999999999 F200.\nG1 X25. Y-30.5\nM30", Dialect::Fanuc);
+        assert_eq!(m.iter().filter(|s| s.contains("further than any machine goes")).count(), 1, "{m:?}");
+        assert!(msgs("G21 G90\nG1 X99000. F200.\nM30", Dialect::Fanuc).iter().all(|s| !s.contains("further than any machine")));
     }
 
     #[test]

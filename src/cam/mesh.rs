@@ -814,6 +814,9 @@ pub fn load(ext: &str, bytes: &[u8]) -> Result<Mesh, String> {
     if mesh.tris.iter().flatten().flatten().any(|v| !v.is_finite()) {
         return Err("The model has broken coordinates".into());
     }
+    if mesh.tris.iter().flatten().flatten().any(|v| v.abs() as f64 > super::FURTHEST) {
+        return Err("The model reaches over 100 m from its origin, which is out of all reason: the file is damaged, or in the wrong unit".into());
+    }
     Ok(mesh)
 }
 

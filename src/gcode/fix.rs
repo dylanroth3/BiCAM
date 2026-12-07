@@ -250,26 +250,38 @@ pub fn fix_all(text: &str, check: &dyn Fn(&str) -> Vec<Diagnostic>) -> Attempt {
     let mut out = Attempt { text: text.to_string(), ..Default::default() };
     let mut found = check(text);
     out.before = found.len();
-    for _ in 0..12 {
+    // Fixes to one line come first, and fixes to the whole program (renumbering, tabs, capitals) only when no
+    // line has anything left to fix: a line put right can change how it is numbered, and renumbering before that
+    // would have to be done again. A whole-program fix that leaves its message standing is not repeated.
+    let whole = |d: &Diagnostic| matches!(kind(&d.message), Some(Kind::Tab | Kind::SmallLetters | Kind::Renumber));
+    let mut whole_done: Vec<Kind> = Vec::new();
+    for _ in 0..16 {
+        let mut changed = false;
         // one fix a line each round, from the foot of the program up, so that lines added do not move the rest
-        let mut todo: Vec<&Diagnostic> = found.iter().filter(|d| fixable(d)).collect();
+        let mut todo: Vec<&Diagnostic> = found.iter().filter(|d| fixable(d) && !whole(d)).collect();
         todo.sort_by(|a, b| b.line.cmp(&a.line).then(a.start.cmp(&b.start)));
         let mut last_line = usize::MAX;
-        let mut changed = false;
         for d in todo {
             if d.line == last_line {
                 continue;
             }
             if let Some((new, what)) = fix(&out.text, d) {
-                // (a fix to the whole program moves everything: check again before going on)
-                let whole = matches!(kind(&d.message), Some(Kind::Tab | Kind::SmallLetters | Kind::Renumber));
                 out.text = new;
                 out.done.push(what);
                 last_line = d.line;
                 changed = true;
-                if whole {
-                    break;
+            }
+        }
+        if !changed {
+            // nothing left on any one line: one fix to the whole program, then everything is checked again
+            let next = found.iter().find(|d| whole(d) && !kind(&d.message).is_some_and(|k| whole_done.contains(&k)));
+            if let Some(d) = next {
+                whole_done.extend(kind(&d.message));
+                if let Some((new, what)) = fix(&out.text, d).filter(|f| f.0 != out.text) {
+                    out.text = new;
+                    out.done.push(what);
                 }
+                changed = true;
             }
         }
         if !changed {
@@ -350,5 +362,22 @@ mod tests {
         let sound = "T1 M6\nG43 H1 Z5.\nG1 Z-1. F100.\nG0 Z25.\nM30\n";
         let a = fix_all(sound, &check);
         assert!(a.done.is_empty() && a.text == sound, "{:?}", a.done);
+    }
+
+    /// Attempting every fix twice does nothing the second time, in the two cases that once kept it going.
+    #[test]
+    fn every_fix_once_is_enough() {
+        // a numbered line that holds only a remark is renumbered with the rest
+        let remark = "N10 G21\nN30 G0 X0. Y0.\nN20 (A REMARK)\nN40 G0 X5.\nN50 M30\n";
+        let a = fix_all(remark, &check);
+        assert!(a.done.iter().any(|d| d.contains("renumbered")), "{:?}", a.done);
+        assert!(!check(&a.text).iter().any(|d| d.message.contains("use Tools > Renumber")), "{}", a.text);
+        assert!(fix_all(&a.text, &check).done.is_empty());
+        // a line put right can change the numbering: lines are put right first, and the renumbering is done last
+        let both = "N10 G21\nN30 G0 X0. Y0.\nN20\u{00A0}G0 X5.\nN40 G0 X10.\nN50 M30\n";
+        let a = fix_all(both, &check);
+        assert!(fix_all(&a.text, &check).done.is_empty(), "{:?} then {:?}", a.done, fix_all(&a.text, &check).done);
+        // and renumbering is never done over and over
+        assert!(a.done.iter().filter(|d| d.contains("renumbered")).count() <= 1, "{:?}", a.done);
     }
 }

@@ -65,6 +65,11 @@ impl Field {
 /// toolpaths. `None` for a program that cuts nothing, or that is not for a mill.
 pub fn from_program(text: &str, a: &Analysis, name: &str) -> Option<Recreated> {
     let found = detect::detect(text, a);
+    // (a program that goes a hundred metres from its zero has a slip in it: no part is that big, and the stock
+    // it would need cannot be worked on. The checker says which number it is)
+    if a.segments.iter().any(|s| s.from.iter().chain(&s.to).any(|v| !v.is_finite() || v.abs() > super::FURTHEST)) {
+        return None;
+    }
     if found.paths.iter().any(|p| p.kind == "Turning") {
         return lathe(text, a, name, &found);
     }
@@ -114,6 +119,8 @@ pub fn from_program(text: &str, a: &Analysis, name: &str) -> Option<Recreated> {
     let which = |line: usize| found.paths.iter().find(|p| line >= p.from_line && line <= p.to_line);
     // while it is at it: where each drill went down, and the line each flat toolpath followed at its deepest
     let mut holes: Vec<Hole> = Vec::new();
+    // (which holes each drilling toolpath goes to: it is given those, and no others)
+    let mut holes_of: Vec<Vec<usize>> = vec![Vec::new(); found.paths.len()];
     let mut lines: Vec<Vec<Vec<[f64; 2]>>> = vec![Vec::new(); found.paths.len()];
     // and every cut as the round cutter's sweep at a height, for a model with true radii: (tip, from, to, radius, exact)
     let mut sweeps: Vec<(f64, [f64; 2], [f64; 2], f64, bool)> = Vec::new();
@@ -148,8 +155,15 @@ pub fn from_program(text: &str, a: &Analysis, name: &str) -> Option<Recreated> {
             }
         }
         if path.kind == "Drilling" {
-            if flat < 1e-6 && s.to[2] < s.from[2] && !holes.iter().any(|h| (h.at[0] - s.to[0]).hypot(h.at[1] - s.to[1]) < 1e-3 && (h.diameter - dia(path)).abs() < 1e-6) {
-                holes.push(Hole { at: [s.to[0], s.to[1]], diameter: dia(path), chain: None });
+            if flat < 1e-6 && s.to[2] < s.from[2] {
+                // (the same place drilled by the same size of tool is one hole, however many times it is gone down)
+                let at = holes.iter().position(|h| (h.at[0] - s.to[0]).hypot(h.at[1] - s.to[1]) < 1e-3 && (h.diameter - dia(path)).abs() < 1e-6).unwrap_or_else(|| {
+                    holes.push(Hole { at: [s.to[0], s.to[1]], diameter: dia(path), chain: None });
+                    holes.len() - 1
+                });
+                if !holes_of[k].contains(&at) {
+                    holes_of[k].push(at);
+                }
             }
         } else if flat > 1e-9 && path.deepest.is_some_and(|d| (s.from[2] - d).abs() < 1e-4 && (s.to[2] - d).abs() < 1e-4) {
             // a move along its deepest level: joined to the line before it, if it begins where that ended
@@ -216,6 +230,13 @@ pub fn from_program(text: &str, a: &Analysis, name: &str) -> Option<Recreated> {
     job.stock.bottom = 0.0;
     job.geometry.notes.clear();
     // (the holes as the program drills them: exact, where the model's are only as fine as its grid)
+    // (each hole is drawn as its circle, which is what a drilling toolpath is given to say which holes are its own)
+    for h in &mut holes {
+        let r = (h.diameter / 2.0).max(0.05);
+        h.chain = Some(job.geometry.chains.len());
+        job.geometry.chains.push(Chain { pts: (0..24).map(|i| { let a = i as f64 / 24.0 * std::f64::consts::TAU; [h.at[0] + r * a.cos(), h.at[1] + r * a.sin()] }).collect(), closed: true, ..Default::default() });
+    }
+    let hole_chains: Vec<Vec<usize>> = holes_of.iter().map(|list| list.iter().filter_map(|h| holes[*h].chain).collect()).collect();
     job.geometry.holes = holes;
     // ---- the toolpaths ----
     let mut summary = Vec::new();
@@ -223,7 +244,13 @@ pub fn from_program(text: &str, a: &Analysis, name: &str) -> Option<Recreated> {
         let depth = (top - p.deepest.unwrap_or(top)).max(0.01);
         let tool_name = if p.tool_name.is_empty() { format!("{} mm tool", super::num(dia(p)).trim_end_matches('.')) } else { p.tool_name.to_lowercase() };
         let mut op = match p.kind.as_str() {
-            "Drilling" => Op { tool_kind: ToolKind::Drill, ..Op::new(OpKind::Drill) },
+            "Drilling" => {
+                // the tool as the program's tool list has it, where it is one that makes holes: a tap taps, a reamer reams
+                let kind = hints.get(&p.tool).map(|h| h.kind).filter(|k| matches!(k, ToolKind::Drill | ToolKind::Tap | ToolKind::FormTap | ToolKind::Reamer | ToolKind::BoringBar | ToolKind::SpotDrill | ToolKind::CentreDrill | ToolKind::Countersink | ToolKind::Counterbore | ToolKind::StepDrill | ToolKind::InsertDrill)).unwrap_or(ToolKind::Drill);
+                // pecked only if the program pecks (G83 or G73), and by as much as it says
+                let peck = (p.from_line..=p.to_line).filter_map(|l| a.lines.get(l)).filter(|l| l.has_code('G', 83.0) || l.has_code('G', 73.0)).find_map(|l| l.get('Q')).map_or(0.0, |q| q.abs() * if found.inch { 25.4 } else { 1.0 });
+                Op { tool_kind: kind, chains: hole_chains[k].clone(), peck, ..Op::new(OpKind::Drill) }
+            }
             "3D milling" => Op { tool_kind: if ball(p) { ToolKind::Ball } else { ToolKind::Flat }, ..Op::new(OpKind::Surface) },
             _ => {
                 // the lines the tool followed, kept as they are: the toolpath runs its tool along them again
@@ -234,11 +261,13 @@ pub fn from_program(text: &str, a: &Analysis, name: &str) -> Option<Recreated> {
                     chains.push(job.geometry.chains.len());
                     job.geometry.chains.push(Chain { pts, closed, ..Default::default() });
                 }
-                Op { side: Side::On, chains, ..Op::new(OpKind::Contour) }
+                // (with the cutter the program's tool list gives it: a ball leaves a round-bottomed groove)
+                Op { side: Side::On, chains, tool_kind: if ball(p) { ToolKind::Ball } else { ToolKind::Flat }, ..Op::new(OpKind::Contour) }
             }
         };
         op.name = title(&p.name);
-        op.tool = p.tool;
+        // (a program for a machine with no tool changer has no tool numbers: the job's tools are numbered from 1)
+        op.tool = p.tool.max(1);
         op.diameter = dia(p);
         op.tool_name = tool_name;
         op.depth = depth;
@@ -255,9 +284,9 @@ pub fn from_program(text: &str, a: &Analysis, name: &str) -> Option<Recreated> {
         job.ops.push(op);
         summary.push(Some((p.cut, p.to_line + 1 - p.from_line)));
     }
-    let drills = found.paths.iter().filter(|p| p.kind == "Drilling").count();
-    if drills > 1 {
-        notes.push("Each drilling toolpath is given every hole the program drills: untick or delete the ones a tool does not go to".into());
+    // (a program that tilts or turns the part as it cuts cannot be had again by a tool that stays upright)
+    if a.segments.iter().any(|s| s.kind != MoveKind::Rapid && s.rot_from.iter().chain(&s.rot_to).any(|r| r.abs() > 1e-3)) {
+        notes.push("The program turns or tilts the part while it cuts (rotary axes). The job is made as if the tool stayed upright over a part that stays still, so its model and toolpaths are only roughly the program's: check them before posting from the job".into());
     }
     if found.paths.iter().any(|p| p.kind == "3D milling") {
         notes.push("3D toolpaths are made again as Surface toolpaths over the recreated model, with the program's tool and feeds: their passes will not be the program's own".into());
@@ -320,6 +349,8 @@ fn through(text: &str, a: &Analysis, name: &str, found: &detect::Detected, machi
     let mut summary = Vec::new();
     let near = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
     let mut feeds: Vec<f64> = Vec::new();
+    // (whether any toolpath's side could be told from the program)
+    let mut sided = false;
     // heights: where it cuts, and where it starts each cut from (for a head that moves in Z)
     let (mut cut_z, mut high_z): (Vec<f64>, f64) = (Vec::new(), f64::MIN);
     for p in &found.paths {
@@ -379,6 +410,17 @@ fn through(text: &str, a: &Analysis, name: &str, found: &detect::Detected, machi
         op.name = title(&p.name);
         if machine == Through::Wire && !rings.is_empty() {
             op.wire_passes = ((again + rings.len()) as f64 / rings.len() as f64).round().max(1.0) as _;
+            // Which side of the line the wire runs on, where the program leaves its offset to the control: G41
+            // puts the wire on the left of the way it goes and G42 on the right, and the inside of an outline is
+            // on the left going round it counter-clockwise. With the side known, the passes are posted again
+            // each with its own offset; a cut on the line has no offsets, and so one pass.
+            let comp = (p.from_line..=p.to_line).filter_map(|l| a.lines.get(l)).find_map(|l| if l.has_code('G', 41.0) { Some(true) } else if l.has_code('G', 42.0) { Some(false) } else { None });
+            let first = op.chains.first().map(|c| &job.geometry.chains[*c]).filter(|c| c.closed);
+            if let (Some(left), Some(ring)) = (comp, first) {
+                let counter = ring.area() > 0.0;
+                op.side = if left == counter { Side::Inside } else { Side::Outside };
+                sided = true;
+            }
         }
         job.ops.push(op);
         summary.push(Some((p.cut, p.to_line + 1 - p.from_line)));
@@ -399,7 +441,11 @@ fn through(text: &str, a: &Analysis, name: &str, found: &detect::Detected, machi
                 w.feed = f;
             }
             job.wire = Some(w);
-            notes.push("The outlines are the lines the wire follows in the program. The wire's own offset is already in them, or is left to the control, so the toolpaths are set to cut on the line: set the side and the offsets if you post from the job".into());
+            notes.push(if sided {
+                "The outlines are the lines the wire follows in the program, which leaves the wire's offset to the control (G41, G42): the side each toolpath cuts on is taken from that, and its passes are posted again each with its own offset. Check the side before you post from the job".into()
+            } else {
+                "The outlines are the lines the wire follows in the program. The wire's own offset is already in them, so the toolpaths are set to cut on the line, in one pass: set the side and the offsets if you post from the job".into()
+            });
         }
         Through::Torch(kind) => {
             let mut t = super::torch::TorchJob::new(kind);
@@ -482,7 +528,9 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     let along: Vec<f64> = cuts.iter().filter(|s| (s.to[0] - s.from[0]).abs() > (s.to[2] - s.from[2]).abs()).flat_map(|s| [zr(s.from).1, zr(s.to).1]).collect();
     let widest = if along.is_empty() { cuts.iter().flat_map(|s| [zr(s.from).1, zr(s.to).1]).fold(0.0, f64::max) } else { along.iter().copied().fold(0.0, f64::max) };
     let bar = ((widest * 2.0 - 1e-6).ceil() / 2.0).max(0.5);
-    let back = cuts.iter().flat_map(|s| [s.from[0], s.to[0]]).fold(f64::MAX, f64::min);
+    // (as far back as any tool works, driven tools too: a hole drilled across the part behind the last turned
+    // diameter is still on the part, and the chuck is further back than that)
+    let back = a.segments.iter().filter(|s| s.kind != MoveKind::Rapid).flat_map(|s| [s.from[0], s.to[0]]).fold(f64::MAX, f64::min);
     let reach = cuts.iter().flat_map(|s| [s.from[0], s.to[0]]).fold(f64::MIN, f64::max);
     // (the front face is Z0, as lathe programs have it, where the program cuts behind it)
     let front = if back < -1e-9 { 0.0 } else { reach };
@@ -500,8 +548,11 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     let mut summary = Vec::new();
     let mut parted: Option<f64> = None;
     let mut unsized_drill = false;
+    // (work with driven tools, milling and drilling off the centre line, is not made again: said below)
+    let mut driven: Vec<String> = Vec::new();
     for p in &found.paths {
         if p.kind != "Turning" {
+            driven.push(title(&p.name));
             continue;
         }
         let mine: Vec<&&crate::gcode::interp::Segment> = turning.iter().filter(|s| s.line >= p.from_line && s.line <= p.to_line).collect();
@@ -669,15 +720,21 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
         }
         pts.push([front, v[n - 1]]);
         // (a taper comes back as many small steps: the corners between them that lie in a line are let go)
+        // A corner is let go only if it, and every corner let go before it since the last one kept, is within
+        // 0.03 mm of the straight line that replaces them. (Looking only at the newest corner lets a gentle
+        // curve be flattened a little at a time into one long chord, far from where the tool went.)
         let mut thin: Vec<[f64; 2]> = Vec::new();
+        let mut let_go: Vec<[f64; 2]> = Vec::new();
         for q in pts {
-            while thin.len() >= 2 {
+            if thin.len() >= 2 {
                 let (a, b) = (thin[thin.len() - 2], thin[thin.len() - 1]);
-                let off = ((b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0])).abs() / (q[0] - a[0]).hypot(q[1] - a[1]).max(1e-9);
-                if off < 0.03 && (q[0] - a[0]).hypot(q[1] - a[1]) > 1e-9 {
+                let long = (q[0] - a[0]).hypot(q[1] - a[1]);
+                let off = |m: &[f64; 2]| ((m[0] - a[0]) * (q[1] - a[1]) - (m[1] - a[1]) * (q[0] - a[0])).abs() / long.max(1e-9);
+                if long > 1e-9 && off(&b) < 0.03 && let_go.iter().all(|m| off(m) < 0.03) {
+                    let_go.push(b);
                     thin.pop();
                 } else {
-                    break;
+                    let_go.clear();
                 }
             }
             thin.push(q);
@@ -711,6 +768,9 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     notes.push(format!("The bar is taken to be {} mm in diameter, the biggest the program cuts at, and the part {:.1} mm long: {}", super::num(bar * 2.0).trim_end_matches('.'), t.length(), if parted.is_some() { "to where it is parted off" } else { "as far back as anything is cut" }));
     if unsized_drill {
         notes.push("A drill is not given a size in the program, so its hole is not in the profile: set the drill's diameter in its toolpath".into());
+    }
+    if !driven.is_empty() {
+        notes.push(format!("{} toolpath{} with driven tools {} not made again ({}): the job has the turning only. The program you opened still has {}", driven.len(), if driven.len() == 1 { "" } else { "s" }, if driven.len() == 1 { "is" } else { "are" }, driven.join(", "), if driven.len() == 1 { "it" } else { "them" }));
     }
     notes.push("A groove or a parting cut is taken to be as wide as the blade the program names, cut forward from the blade's edge nearest the chuck; a thread comes back as a plain diameter".into());
     t.ops = ops;
@@ -1261,13 +1321,26 @@ mod tests {
         // one toolpath, one outline, though the wire goes round it three times
         assert_eq!(r.job.ops.len(), 1);
         let op = &r.job.ops[0];
-        assert_eq!((op.name.as_str(), op.chains.len(), op.side), ("Punch", 1, Side::On));
+        // (the punch is cut round its outside, which the program's G42 on a counter-clockwise outline says)
+        assert_eq!((op.name.as_str(), op.chains.len(), op.side), ("Punch", 1, Side::Outside));
         assert!(op.wire_passes == 3, "{}", op.wire_passes);
         let outline = &r.job.geometry.chains[op.chains[0]];
         let s = span(outline);
         // (the program follows the true outline, the offsets being left to the control)
         assert!((s[0] - 100.0).abs() < 0.6 && (s[1] - 60.0).abs() < 0.6, "{:?} closed {}", s, outline.closed);
         assert!(r.notes.iter().any(|n| n.contains("the wire follows")));
+        // posted again from the job it is the same work: three passes round the outside
+        let again = crate::cam::post(&r.job).text;
+        assert_eq!(again.matches("( PASS ").count(), 3, "{again}");
+        assert!(again.contains("G42 D1"), "{again}");
+        // and a window, cut round its inside, comes back as an inside cut
+        let mut j = plate_with_a_window();
+        j.wire = Some(WireJob::default());
+        j.ops.push(Op { chains: vec![1], name: "Window".into(), side: Side::Inside, wire_passes: 2, ..Op::new(OpKind::Contour) });
+        let text = crate::cam::post(&j).text;
+        let a = crate::gcode::analyze(&text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        let r = from_program(&text, &a, "Sheet").expect("a wire job");
+        assert_eq!((r.job.ops[0].side, r.job.ops[0].wire_passes), (Side::Inside, 2), "{text}");
         // a mill's program that only mentions none of these machines is still a mill's
         assert!(through_machine("G21 G90\n(ROUGH POCKET)\nT1 M6\n").is_none());
         assert_eq!(through_machine("%\n(LASER CUT PARTS)\nG21\n"), Some(Through::Torch(crate::cam::torch::TorchKind::Laser)));

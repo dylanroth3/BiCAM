@@ -21,6 +21,12 @@ pub fn load(ext: &str, text: &str) -> Result<Geometry, String> {
     if g.chains.is_empty() && g.holes.is_empty() {
         return Err("Nothing that can be machined was found in the file".into());
     }
+    // (a point a hundred metres out, or one that is not a number at all, is a damaged file or a wrong unit:
+    // nothing made from it would be right, and working it out would take all the memory there is)
+    let far = g.chains.iter().flat_map(|c| c.pts.iter()).chain(g.holes.iter().map(|h| &h.at)).flatten().chain(g.holes.iter().map(|h| &h.diameter)).copied().find(|v| !v.is_finite() || v.abs() > super::FURTHEST);
+    if let Some(v) = far {
+        return Err(if v.is_finite() { format!("The drawing has a point {:.0} m from its origin, which is out of all reason. Look for a stray point or a wrong unit in the file", v.abs() / 1000.0) } else { "The drawing has a number in it that is not a number: the file is damaged".into() });
+    }
     Ok(g)
 }
 

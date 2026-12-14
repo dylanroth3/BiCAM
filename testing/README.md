@@ -32,6 +32,7 @@ and its model are recreated from it.
 | `two_offsets.nc`, `offsets_mill.nc` | Work offsets: Transform > Work offset, and reading offsets back. In the CAM layout `two_offsets.nc` should come back as two setups, G54 and G55, each with its own part and toolpaths, the parts side by side. |
 | `pallets.nc` | Pallet changes. In the CAM layout it should come back as two setups, Pallet 1 and Pallet 2. |
 | `grbl.nc` | A small router's program: no tool changer. |
+| `inch_no_units.nc` | An inch program with no G20: the checker warns that its units depend on the machine, and the picture is drawn as if it were millimetres. The status bar under the editor says **Units not stated: looks like inches**; click it, and **Write G20 at the top** says it in the program, and **Convert to millimetres** rewrites it (a 12.7 mm end mill, a 6.35 mm drill, pecks of 3.175). |
 
 ### lathe
 | File | Try |
@@ -43,6 +44,10 @@ and its model are recreated from it.
 | `camshaft.nc` | Free-form milling with a ball mill (5,800 lines; a few seconds to open). In the CAM layout the part should come back as a 3D model, a shaft with a cam on it, with a Free-form toolpath. |
 | `two_ends.nc` | A shaft turned from both ends, on G54 and G55. In the CAM layout it should come back as two setups under Setups, each with its own bar and profile. |
 | `offsets_lathe.nc` | Reading lathe tool offsets back. |
+| `swiss_pin.nc` | A sliding-headstock (Swiss-type) program: Z+ feeds the bar out, the cut-off blade is the bar's stop, and it ends M99. The view should show the pin the right way round. In the CAM layout it should come back with Sliding headstock ticked, a Bar feed first, and roughing and finishing in stretches that begin part of the way along. |
+| `swiss_long_shaft.nc` | A sliding-headstock shaft 350 mm long made on 200 mm of headstock travel: the bar is re-gripped once (look for `RE-GRIP THE BAR`), and after it the program's Z is less than the length along the part. The view should show the shaft whole. In the CAM layout it should come back with Re-grip the bar for a long part ticked. |
+| `swiss_two_channels.nc` | A sliding-headstock program in two channels (`$1`, `$2`, waits `!2L1` and `!1L1`): the back of the pin is faced and drilled at the sub-spindle in the second. The view should show the work on both ends. In the CAM layout a note should say that handing the part over is not made again. |
+| `citizen_m32_pin.nc` | A program in the words of a Citizen Cincom M32 (type V): channels `$1`, `$2` and `$3`, tools called `T0100` with `T01` on the first move, `M3 S1=`, `M23 S2=`, `M52` / `M53`. It should check with no errors or warnings, and in the CAM layout come back with Post for set to that lathe. Its codes have not been proved on a machine. |
 
 ### wire-edm, plasma-laser-waterjet
 | File | Try |

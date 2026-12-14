@@ -227,6 +227,12 @@ pub struct TurnOp {
     pub passes: u32,
     /// Turning stops this far along the part (a positive length); 0 turns its whole length.
     pub length: f64,
+    /// A sliding headstock: roughing and finishing begin this far along the part, where toolpaths
+    /// before them have finished what is in front of it.
+    pub start: f64,
+    /// Roughing: a last pass along the shape of the part takes down the steps the level passes leave
+    /// standing at each shoulder and along each slope, so that what is left on is the same all the way.
+    pub tidy: bool,
     /// Boring: the diameter of the hole already there (drilled, or cored).
     /// The bar starts from it and bores nothing smaller.
     pub hole: f64,
@@ -400,6 +406,8 @@ impl Default for TurnOp {
             thread_to: -15.0,
             passes: 6,
             length: 0.0,
+            start: 0.0,
+            tidy: true,
             hole: 10.0,
             nose: 0.4,
             comp: NoseComp::Off,
@@ -718,12 +726,63 @@ pub struct Swiss {
     pub back_max: f64,
     /// How far the headstock travels: the longest part.
     pub stroke: f64,
+    /// The guide bushing is fitted. Left out, the collet alone holds the bar, as a chuck would, and
+    /// the bar may stand out of it only so far.
+    pub bushing: bool,
+    /// With the bushing left out: the most the bar may stand out of the collet where it is cut, as so many
+    /// times its diameter.
+    pub out_max: f64,
+    /// Roughing works a stretch of the part at a time, each no longer than `back_max`, and a finishing
+    /// toolpath that follows it takes its turn at each stretch: nothing goes back to the front of the part.
+    pub stretches: bool,
+    /// The program runs again for the next part: it ends M99, with the cut-off blade left across
+    /// the end of the bar as its stop.
+    pub again: bool,
+    /// The tools are checked against where they sit on the gang.
+    pub gang_on: bool,
+    /// The gang's stations: the first station and how many there are of turning tools, of tools that
+    /// work on the end of the bar, of driven tools, and of the sub-spindle's own tools.
+    pub gang: [(u32, u32); 4],
+    /// A part longer than the headstock travels: the collet lets go of the bar, the headstock goes back
+    /// along it and takes a new hold, as often as the part needs.
+    pub regrip: bool,
+    /// The program is written in two channels: the main spindle's work in the first and the sub-spindle's
+    /// in the second, so that the back of one part is cut while the front of the next is.
+    pub channels: bool,
+    /// The number the first wait between the channels is given.
+    pub wait_from: u32,
 }
 
 impl Default for Swiss {
     fn default() -> Self {
-        Self { on: false, front: 3.0, back_max: 15.0, stroke: 200.0 }
+        Self { on: false, front: 3.0, back_max: 15.0, stroke: 200.0, bushing: true, out_max: 3.0, stretches: true, again: false, gang_on: false, gang: [(1, 6), (11, 4), (21, 4), (31, 4)], regrip: false, channels: false, wait_from: 1 }
     }
+}
+
+impl Swiss {
+    /// The longest stretch of the part worked at a time: as much turned bar as may be drawn back, less
+    /// the little a tool goes back past the start of its stretch to begin a pass.
+    pub fn stretch(&self) -> f64 {
+        (self.back_max - 0.5).max(2.0)
+    }
+
+    /// Where the headstock stands when it has taken a new hold of the bar: far enough out to draw the bar
+    /// back as far as it may be, and no more of its travel given up than that.
+    pub fn regrip_at(&self) -> f64 {
+        self.back_max.max(0.0).min(self.stroke.max(0.0) / 4.0)
+    }
+}
+
+/// The part cut into stretches for a sliding headstock, each no longer than turned bar may be drawn
+/// back: (from, to) as lengths along the part from its front face.
+pub fn cut_stretches(from: f64, far: f64, longest: f64) -> Vec<(f64, f64)> {
+    let all = far - from;
+    if all <= 1e-9 {
+        return Vec::new();
+    }
+    // (no more than a couple of hundred, however little may be drawn back: the check says where that is too long)
+    let n = ((all / longest.max(2.0) - 1e-9).ceil() as usize).clamp(1, 200);
+    (0..n).map(|k| (from + all * k as f64 / n as f64, from + all * (k + 1) as f64 / n as f64)).collect()
 }
 
 /// A turning job: the part's profile and what cuts it.
@@ -767,6 +826,24 @@ pub struct TurnJob {
     pub sub_close: String,
     pub sub_on: String,
     pub sub_off: String,
+    /// The codes that set the sub-spindle turning in step with the main one, and let it go again:
+    /// for taking hold of a part that is still turning.
+    pub sub_sync: String,
+    pub sub_unsync: String,
+    /// The code that puts the finished part out of the sub-spindle's collet. Empty: the program stops
+    /// for it to be taken out by hand.
+    pub sub_eject: String,
+    /// A sliding headstock re-gripping its bar: what is written before the collet opens, to have something
+    /// else hold the bar still, and after it has closed again. Empty: the guide bushing alone holds it.
+    pub regrip_hold: String,
+    pub regrip_free: String,
+    /// Two channels: the line that begins each one's part of the program, the line each waits for the other
+    /// with (`{n}` is the number of the wait), and the letter of the sub-spindle's own slide in the second.
+    pub ch1_head: String,
+    pub ch2_head: String,
+    pub ch1_wait: String,
+    pub ch2_wait: String,
+    pub ch2_slide: String,
     /// The part seen from its other end: its profile and bore with the back
     /// face at Z0, for work at the sub-spindle. Worked out with the profile.
     pub back_profile: Vec<f32>,
@@ -785,11 +862,141 @@ pub struct TurnJob {
     pub measured: Vec<super::offsets::LatheMeasured>,
     /// Set for a sliding-headstock lathe.
     pub swiss: Swiss,
+    /// The words this lathe's control wants, where they are not a Fanuc or Haas lathe's.
+    pub wording: Wording,
+}
+
+/// How a lathe's program is worded where its control wants other words than a Fanuc or Haas lathe's:
+/// what each phrase BiCAM writes is put as. With no name nothing is changed. In any of them a semicolon
+/// begins a new line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wording {
+    /// The lathe this wording is for, as the remark at the top of its programs names it. Empty: none.
+    pub name: String,
+    /// What begins each channel, in place of `G21 G18 G40 G97 G99`.
+    pub begin: String,
+    /// What sends the tools home, in place of `G28 U0. W0.`. Empty: left out.
+    pub home: String,
+    /// A tool called: `{t}` is its station, as two figures.
+    pub tool: String,
+    /// The word that puts the tool's offset on, written on the first move after the tool is called.
+    /// Empty: none.
+    pub offset: String,
+    /// The spindle set turning at `{s}` turns a minute: the main spindle's, then the sub-spindle's.
+    pub rpm: [String; 2],
+    /// The same at a constant surface speed of `{s}` m/min. Empty: the spindle is run at the turns a
+    /// minute that give that speed at the bar's diameter.
+    pub css: [String; 2],
+    /// The fastest the spindle may go at a constant surface speed, `{s}`. Empty: left out.
+    pub clamp: [String; 2],
+    /// The spindle stopped.
+    pub stop: [String; 2],
+    /// Coolant on, and off.
+    pub coolant: [String; 2],
+    /// A wait of `{s}` seconds.
+    pub dwell: String,
+    /// What ends the program in each channel: the main spindle's, then the sub-spindle's.
+    pub end: [String; 2],
+    /// Every channel the lathe's program has to have, each by the line that begins it. One the job gives
+    /// no work is written with `idle` under it.
+    pub channels: String,
+    pub idle: String,
+    /// Stations on a tool post this wording does not program: the first, and how many.
+    pub unused: (u32, u32),
+    /// Ticked once a program has been read against the machine's own handbook. Until then every program
+    /// is posted with a warning that it has not.
+    pub proved: bool,
+}
+
+impl Default for Wording {
+    fn default() -> Self {
+        let none = || [String::new(), String::new()];
+        Self { name: String::new(), begin: String::new(), home: String::new(), tool: String::new(), offset: String::new(), rpm: none(), css: none(), clamp: none(), stop: none(), coolant: none(), dwell: String::new(), end: none(), channels: String::new(), idle: String::new(), unused: (0, 0), proved: false }
+    }
+}
+
+impl Wording {
+    /// The lathes a wording is kept for, by name: the first is a Fanuc or Haas lathe, which has none.
+    pub const MAKES: [&'static str; 2] = ["Fanuc / Haas lathe", "Citizen Cincom M32 (type V)"];
+
+    pub fn on(&self) -> bool {
+        !self.name.trim().is_empty()
+    }
+
+    /// Which of [`Wording::MAKES`] this is.
+    pub fn make(&self) -> usize {
+        if self.name.trim().to_ascii_uppercase().starts_with("CITIZEN") { 1 } else { 0 }
+    }
+
+    /// A Citizen Cincom M32 of type V, on its Mitsubishi control: the gang tool post's program in `$1`,
+    /// the turret's in `$2`, which is given no work, and the back spindle's in `$3`. The codes are the ones
+    /// Citizen lists for its Cincom lathes; the machine's own handbook has the last word on every one.
+    pub fn citizen_m32() -> Self {
+        let pair = |a: &str, b: &str| [a.to_string(), b.to_string()];
+        Self {
+            name: "CITIZEN CINCOM M32".into(),
+            begin: "G40 G97 G99".into(),
+            home: String::new(),
+            tool: "T{t}00".into(),
+            offset: "T{t}".into(),
+            rpm: pair("M3 S1={s}", "M23 S2={s}"),
+            css: pair("", ""),
+            clamp: pair("", ""),
+            stop: pair("M5", "M25"),
+            coolant: pair("M52", "M53"),
+            dwell: "G4 U{s}".into(),
+            end: pair("M56;G999;N999;M2;M99", "G999;N999;M2;M99"),
+            channels: "$1 $2 $3".into(),
+            idle: "G999;N999;M2;M99".into(),
+            unused: (21, 10),
+            proved: false,
+        }
+    }
+}
+
+impl TurnJob {
+    /// The job set up for one of [`Wording::MAKES`]: its wording, the codes for its collets, its
+    /// sub-spindle and its channels, and what is known of the machine itself. Toolpaths are left alone.
+    pub fn set_make(&mut self, make: usize) {
+        let d = TurnJob::default();
+        if make == 1 {
+            self.wording = Wording::citizen_m32();
+            // (a sliding headstock that feeds 320 mm of bar at one chucking, both spindles to 8000 turns a minute)
+            let w = &mut self.swiss;
+            (w.on, w.bushing, w.again, w.channels, w.wait_from) = (true, true, true, true, 1);
+            w.stroke = 320.0;
+            self.max_rpm = 8000.0;
+            // (five turning tools on the gang tool post and five driven or sleeve positions beside them, ten
+            // stations on the turret, and five tools on the back tool post)
+            w.gang_on = true;
+            w.gang = [(1, 5), (11, 5), (11, 5), (31, 5)];
+            (self.chuck_open, self.chuck_close) = ("M7".into(), "M6".into());
+            (self.sub_open, self.sub_close) = ("M16".into(), "M15".into());
+            (self.sub_sync, self.sub_unsync) = ("G114.1 H1 D-2;M77".into(), "G113".into());
+            self.sub_eject = "M16;M10;G4 U0.5;M11".into();
+            (self.catcher_out, self.catcher_in) = ("M32".into(), "M33".into());
+            (self.ch1_head, self.ch2_head) = ("$1".into(), "$3".into());
+            (self.ch1_wait, self.ch2_wait) = ("!3L{n}".into(), "!1L{n}".into());
+            self.ch2_slide = "Z".into();
+        } else {
+            self.wording = Wording::default();
+            (self.chuck_open, self.chuck_close) = (d.chuck_open, d.chuck_close);
+            (self.sub_open, self.sub_close) = (d.sub_open, d.sub_close);
+            (self.sub_sync, self.sub_unsync) = (d.sub_sync, d.sub_unsync);
+            self.sub_eject = d.sub_eject;
+            (self.catcher_out, self.catcher_in) = (d.catcher_out, d.catcher_in);
+            (self.ch1_head, self.ch2_head) = (d.ch1_head, d.ch2_head);
+            (self.ch1_wait, self.ch2_wait) = (d.ch1_wait, d.ch2_wait);
+            self.ch2_slide = d.ch2_slide;
+            self.swiss.gang = d.swiss.gang;
+        }
+    }
 }
 
 impl Default for TurnJob {
     fn default() -> Self {
-        Self { axis: 0, flip: false, bar: 0.0, face_stock: 1.0, max_rpm: 3000.0, coolant: true, ops: Vec::new(), profile: Vec::new(), bore: Vec::new(), tail_body: 30.0, tail_in: "M21".into(), tail_out: "M22".into(), steady_on: String::new(), steady_off: String::new(), chuck_open: "M11".into(), chuck_close: "M10".into(), catcher_out: "M36".into(), catcher_in: "M37".into(), sub_open: "M111".into(), sub_close: "M110".into(), sub_on: "G14".into(), sub_off: "G15".into(), back_profile: Vec::new(), back_bore: Vec::new(), back_stock: 0.5, machine: LatheMachine::default(), setter_down: String::new(), setter_up: String::new(), setter_call: "G65 P9011 B{b} T{t}{h}".into(), measured: Vec::new(), swiss: Swiss::default() }
+        Self { axis: 0, flip: false, bar: 0.0, face_stock: 1.0, max_rpm: 3000.0, coolant: true, ops: Vec::new(), profile: Vec::new(), bore: Vec::new(), tail_body: 30.0, tail_in: "M21".into(), tail_out: "M22".into(), steady_on: String::new(), steady_off: String::new(), chuck_open: "M11".into(), chuck_close: "M10".into(), catcher_out: "M36".into(), catcher_in: "M37".into(), sub_open: "M111".into(), sub_close: "M110".into(), sub_on: "G14".into(), sub_off: "G15".into(), sub_sync: "G199".into(), sub_unsync: "G198".into(), sub_eject: String::new(), regrip_hold: String::new(), regrip_free: String::new(), ch1_head: "$1".into(), ch2_head: "$2".into(), ch1_wait: "!2L{n}".into(), ch2_wait: "!1L{n}".into(), ch2_slide: "Z".into(), back_profile: Vec::new(), back_bore: Vec::new(), back_stock: 0.5, machine: LatheMachine::default(), setter_down: String::new(), setter_up: String::new(), setter_call: "G65 P9011 B{b} T{t}{h}".into(), measured: Vec::new(), swiss: Swiss::default(), wording: Wording::default() }
     }
 }
 
@@ -885,6 +1092,8 @@ impl TurnJob {
         t.profile = if self.back_profile.is_empty() { turned(&self.profile) } else { self.back_profile.clone() };
         t.bore = if self.back_profile.is_empty() { turned(&self.bore) } else { self.back_bore.clone() };
         t.face_stock = self.back_stock.max(0.0);
+        // (the sub-spindle's collet holds the part as a chuck would: there is no bushing there to draw it back into)
+        t.swiss.on = false;
         t
     }
 
@@ -1498,6 +1707,9 @@ pub struct Support {
     /// Collisions avoided: how far back from the front face tools may go before they would be at the
     /// chuck's jaws.
     pub jaws: Option<f64>,
+    /// A sliding headstock: the stretch of the part a turning toolpath is to keep to this time, as
+    /// lengths along it from the front face.
+    pub stretch: Option<(f64, f64)>,
 }
 
 impl TurnJob {
@@ -1537,6 +1749,30 @@ pub fn plan_with(op: &TurnOp, job: &TurnJob, g: Option<&Geometry>) -> TurnPlan {
 
 /// Plan a toolpath, allowing for whatever else is holding the part.
 pub fn plan_in(op: &TurnOp, job: &TurnJob, g: Option<&Geometry>, held: &Support) -> TurnPlan {
+    let mut p = plan_fixed(op, job, g, held);
+    if job.swiss.on {
+        stay_fed_out(&mut p, op.kind);
+    }
+    p
+}
+
+/// On a sliding headstock a toolpath that has done does not go back to the front of the part, as it
+/// would on a fixed one: that would draw everything it has just turned back into the guide bushing.
+/// Its tool goes clear across and the bar stays where it is. A tool that works on the end of the bar
+/// has to come out of its hole, so those are left as they are.
+fn stay_fed_out(p: &mut TurnPlan, kind: TurnKind) {
+    if kind.is_axial() || kind.is_live() {
+        return;
+    }
+    let Some(last) = p.steps.iter().rposition(|s| !s.rapid) else { return };
+    // (a facing tool backs off the face it has just cut before it goes out across it)
+    let stay = p.steps[last].z + if kind == TurnKind::Face { 1.0 } else { 0.0 };
+    for s in &mut p.steps[last + 1..] {
+        s.z = s.z.min(stay);
+    }
+}
+
+fn plan_fixed(op: &TurnOp, job: &TurnJob, g: Option<&Geometry>, held: &Support) -> TurnPlan {
     let mut p = TurnPlan::default();
     if op.kind.is_support() {
         return p;
@@ -1601,30 +1837,144 @@ pub fn plan_in(op: &TurnOp, job: &TurnJob, g: Option<&Geometry>, held: &Support)
             let lowest = reach.iter().take((far / CELL) as usize + 1).copied().fold(f32::MAX, f32::min) as f64 + lx;
             // (the tailstock's centre is in the way of anything smaller than this at the face)
             let lowest = guard.map_or(lowest, |gd| lowest.max(gd));
-            let mut r = bar - depth;
             let mut any = false;
-            loop {
-                let r_cut = r.max(lowest);
-                // along from the front until the part, with what is to be left on it, is in the way
-                let stop = (0..reach.len()).find(|k| reach[*k] as f64 + lx > r_cut + 1e-9 || at(*k) < -far + 1e-9);
-                let z_end = match stop {
+            // along from the front until the part, with what is to be left on it, is in the way
+            // (`slack`: how much of what is to be left on may be cut into, for a pass that runs along at the size of
+            // the part itself not to be stopped by a profile that is a hair bigger further on)
+            let pass_end = |r_cut: f64, slack: f64| -> f64 {
+                let stop = (0..reach.len()).find(|k| reach[*k] as f64 + lx > r_cut + slack || at(*k) < -far + 1e-9);
+                match stop {
                     Some(0) => 0.0 + lz,
                     Some(k) if at(k) < -far + 1e-9 => -far,
                     Some(k) => at(k) + lz,
                     None => -far,
-                };
-                if z_end < front - 0.5 {
-                    go(&mut p, front, r_cut, true);
-                    go(&mut p, z_end, r_cut, false);
+                }
+            };
+            // (a sliding headstock: a stretch of the part at a time, each no longer than turned bar may be drawn
+            // back, since every pass goes back to where its stretch began. A fixed headstock: the whole of it)
+            // (and a sliding headstock's roughing may begin part of the way along, behind what is already finished)
+            let begin_at = if job.swiss.on { op.start.clamp(0.0, far) } else { 0.0 };
+            // (on to where a later stretch begins: what took the tool back to the start of the stretch before is
+            // left out, and it goes up clear of the bar before it goes along)
+            let onward = |p: &mut TurnPlan, z: f64, r: f64| {
+                if p.steps.last().is_some_and(|s| s.rapid) {
+                    p.steps.pop();
+                }
+                if let Some(now) = p.steps.last().copied() {
+                    p.steps.push(Step { z: now.z, r, rapid: true });
+                }
+                p.steps.push(Step { z, r, rapid: true });
+            };
+            let stretches = match held.stretch {
+                Some(s) => vec![(s.0.max(begin_at), s.1.min(far))],
+                None if job.swiss.on && job.swiss.stretches && job.swiss.bushing => cut_stretches(begin_at, far, job.swiss.stretch()),
+                None => vec![(begin_at, far)],
+            };
+            for (from, to) in stretches {
+                if to <= from + 1e-9 {
+                    continue;
+                }
+                let first = from <= 1e-9;
+                // a later stretch begins a little way back in what the one before it has cut away
+                let begin = if first { front } else { -from + 0.5 };
+                // (and is roughed down to the smallest it is itself, not to the smallest the part is in front of it)
+                let lowest = if first { lowest } else { lowest.max(reach.get(((from / CELL) as usize).min(reach.len().saturating_sub(1))).map_or(0.0, |r| *r as f64) + lx) };
+                let mut r = bar - depth;
+                // (where the tool stands before a pass of a later stretch: clear of the bar, then of the pass before)
+                let mut above: Option<f64> = None;
+                // (how far each level pass of this stretch went, and at what radius: what they leave standing is
+                // told from these)
+                let mut went: Vec<(f64, f64)> = Vec::new();
+                loop {
+                    let r_cut = r.max(lowest);
+                    let z_end = pass_end(r_cut, if first { 1e-9 } else { 0.02 }).max(-to);
+                    // (a pass at the size of the bar, or outside it, would cut nothing)
+                    if r_cut < bar - 1e-9 && if first { z_end < front - 0.5 } else { z_end < -from - 0.02 } {
+                        if first {
+                            go(&mut p, begin, r_cut, true);
+                        } else {
+                            // (down at a feed: what is in front of this stretch is only taken to have been cut away)
+                            if above.is_none() {
+                                // (straight on from the stretch before, without going back to where that one began:
+                                // clear of the bar first, then along)
+                                onward(&mut p, begin, bar + 0.5);
+                            }
+                            go(&mut p, begin, r_cut, false);
+                            above = Some(r_cut + 0.5);
+                        }
+                        went.push((z_end, r_cut));
+                        go(&mut p, z_end, r_cut, false);
+                        // out at 45 degrees, then back
+                        go(&mut p, z_end + 0.5, r_cut + 0.5, false);
+                        go(&mut p, begin, r_cut + 0.5, true);
+                        any = true;
+                    }
+                    if r <= lowest + 1e-9 {
+                        break;
+                    }
+                    r -= depth;
+                }
+                // ---- a last pass along the shape of the part. A level pass stops at the first shoulder or slope
+                // that is in its way, so each leaves a step standing there, up to a depth of cut high: this takes
+                // the steps down to what is to be left on, so that the finishing cut is the same all the way ----
+                if !op.tidy {
+                    continue;
+                }
+                // (what is to be left: the part with `lx` on it, a shoulder `lz` nearer the front; nothing below
+                // what the level passes go down to)
+                let shift = (lz / CELL - 1e-9).ceil().max(0.0) as usize;
+                let want = |k: usize| (reach[(k + shift).min(reach.len() - 1)] as f64 + lx).max(lowest);
+                // (what is there now at a station: the lowest level pass that went right across it, or the bar)
+                let there = |k: usize| went.iter().filter(|w| w.0 <= -(k as f64 + 0.5) * CELL + 1e-9).map(|w| w.1).fold(bar, f64::min);
+                let last = ((to.min(far) / CELL - 0.5).ceil().max(0.0) as usize).min(reach.len());
+                let first_k = ((from / CELL - 0.5).ceil().max(0.0) as usize).min(last);
+                // the runs of stations with more than a little too much left on them, runs a short way apart taken as one
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for k in first_k..last {
+                    if there(k) - want(k) > 0.05 {
+                        match runs.last_mut() {
+                            Some(run) if k - run.1 <= (2.0 / CELL) as usize => run.1 = k,
+                            _ => runs.push((k, k)),
+                        }
+                    }
+                }
+                for (k0, k1) in runs {
+                    let vals: Vec<f64> = (k0..=k1).map(want).collect();
+                    let line: Vec<[f64; 2]> = trace(&vals, at(k0), true).into_iter().map(|q| [q[0].max(-to.min(far)), q[1]]).collect();
+                    let Some(q0) = line.first().copied() else { continue };
+                    // to just in front of the run, clear of what is there, and down at a feed
+                    let z_in = (q0[0] + 0.5).min(begin);
+                    if !first && above.is_none() {
+                        onward(&mut p, begin, bar + 0.5);
+                    } else if p.steps.len() >= 2 && p.steps[p.steps.len() - 1].rapid && !p.steps[p.steps.len() - 2].rapid {
+                        // (straight on from where the pass before ended, without going back to where it began)
+                        p.steps.pop();
+                    }
+                    let clear = match p.steps.last().copied() {
+                        Some(now) => {
+                            let clear = (q0[1] + 0.5).max(now.r);
+                            if clear > now.r + 1e-9 {
+                                go(&mut p, now.z, clear, true);
+                            }
+                            clear
+                        }
+                        None => {
+                            // (nothing has been cut yet: to the front of the stretch first, then along)
+                            go(&mut p, begin, q0[1] + 0.5, true);
+                            q0[1] + 0.5
+                        }
+                    };
+                    go(&mut p, z_in, clear, true);
+                    for q in &line {
+                        go(&mut p, q[0], q[1], false);
+                    }
+                    let end = line.last().copied().unwrap_or(q0);
                     // out at 45 degrees, then back
-                    go(&mut p, z_end + 0.5, r_cut + 0.5, false);
-                    go(&mut p, front, r_cut + 0.5, true);
+                    go(&mut p, end[0] + 0.5, end[1] + 0.5, false);
+                    go(&mut p, begin, end[1] + 0.5, true);
+                    above = Some(end[1] + 0.5);
                     any = true;
                 }
-                if r <= lowest + 1e-9 {
-                    break;
-                }
-                r -= depth;
             }
             go(&mut p, front, clear_r, true);
             if !any {
@@ -1651,7 +2001,43 @@ pub fn plan_in(op: &TurnOp, job: &TurnJob, g: Option<&Geometry>, held: &Support)
             if op.comp == NoseComp::Control {
                 p.comp = Some("G42");
             }
+            // (a sliding headstock working a stretch at a time: only as much of the line as lies in the stretch)
+            let (from, to) = held.stretch.unwrap_or((0.0, f64::MAX));
+            // (or from where the toolpath itself is told to begin: what is in front of that is another's work)
+            let begin_at = if job.swiss.on { op.start.clamp(0.0, far) } else { 0.0 };
+            let own_start = begin_at > 1e-9 && from <= begin_at + 1e-9;
+            let from = from.max(begin_at);
+            let at_z = |line: &[[f64; 2]], z: f64| -> Option<(usize, [f64; 2])> {
+                // the first place the line goes past `z`, and the point on it there
+                let k = line.iter().position(|q| q[0] < z - 1e-9)?;
+                if k == 0 {
+                    return Some((0, line[0]));
+                }
+                let (a, b) = (line[k - 1], line[k]);
+                let t = if (a[0] - b[0]).abs() < 1e-12 { 1.0 } else { (a[0] - z) / (a[0] - b[0]) };
+                Some((k, [z, a[1] + (b[1] - a[1]) * t]))
+            };
+            let mut line = line;
+            let cut_short = if let Some((k, q)) = at_z(&line, -to) {
+                line.truncate(k);
+                line.push(q);
+                true
+            } else {
+                false
+            };
+            let later = from > 1e-9;
+            if later {
+                let Some((k, q)) = at_z(&line, -from) else { return p };
+                // down on to what the stretch before finished, from just clear of it (from clear of the bar, where
+                // this is not known to have been roughed)
+                go(&mut p, q[0], if own_start { (q[1] + 0.5).max(bar + 0.5) } else { q[1] + 0.5 }, true);
+                go(&mut p, q[0], q[1], false);
+                for q in &line[k..] {
+                    go(&mut p, q[0], q[1], false);
+                }
+            }
             match guard {
+                _ if later => {}
                 Some(gd) => {
                     // the centre is in the middle of the face: start outside it
                     let Some(k) = line.iter().position(|q| q[1] >= gd) else {
@@ -1676,8 +2062,8 @@ pub fn plan_in(op: &TurnOp, job: &TurnJob, g: Option<&Geometry>, held: &Support)
                 p.note = Some(format!("Stops {} mm along, short of the steady", num(far).trim_end_matches('.')));
             }
             let end = line.last().copied().unwrap_or([0.0, 0.0]);
-            // off the part square to it, then away
-            go(&mut p, end[0], (end[1] + 1.0).max(bar + 0.5), false);
+            // off the part square to it, then away (at the end of a stretch that is not the last, only clear of what it cut)
+            go(&mut p, end[0], if cut_short { end[1] + 1.0 } else { (end[1] + 1.0).max(bar + 0.5) }, false);
             go(&mut p, front, clear_r, true);
         }
         TurnKind::Groove => {
@@ -2432,23 +2818,46 @@ pub fn plan_in(op: &TurnOp, job: &TurnJob, g: Option<&Geometry>, held: &Support)
 /// go and which side the nose radius is allowed for on. A tool cannot stand off in front of
 /// the bar, either: going there would draw the bar back into the guide bushing, so no Z
 /// goes further that way than `front`.
-pub fn swiss_text(text: &str, front: f64) -> String {
-    let mut out = String::with_capacity(text.len() + 64);
+pub fn swiss_text(text: &str, front: f64, back: &[(usize, usize)]) -> String {
+    swiss_said(&swiss_lines(text, front, back, &[]))
+}
+
+/// The lines of a sliding headstock's program as its text, with the remark that says what its Z is
+/// under the line that names the program.
+fn swiss_said(lines: &[String]) -> String {
+    let mut out = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum::<usize>() + 80);
     let mut said = false;
-    for line in text.lines() {
+    for line in lines {
+        out.push_str(line);
+        out.push('\n');
+        if line.starts_with('O') && !said {
+            out.push_str("( SWISS: Z+ FEEDS THE BAR OUT. Z0 IS THE FRONT FACE AT THE TOOLS )\n");
+            said = true;
+        }
+    }
+    out
+}
+
+/// Each line of a fixed-headstock program turned into a sliding headstock's, line for line. `back` is the
+/// lines that are the sub-spindle's work; `shifts` says from which line Z is how much less than the length
+/// along the part, where the headstock has taken a new hold of the bar further back.
+fn swiss_lines(text: &str, front: f64, back: &[(usize, usize)], shifts: &[(usize, f64)]) -> Vec<String> {
+    let mut all = Vec::with_capacity(text.lines().count());
+    for (n, line) in text.lines().enumerate() {
+        let mut out = String::with_capacity(line.len() + 4);
+        // (at the sub-spindle there is no bushing to hold the part back from: it goes as far off as it is sent, and
+        // its Z is its own)
+        let at_back = back.iter().any(|(a, b)| n >= *a && n < *b);
+        let front = if at_back { f64::MAX } else { front };
+        let less = if at_back { 0.0 } else { shifts.iter().rev().find(|s| s.0 <= n).map_or(0.0, |s| s.1) };
         // remarks are left as they are, and so are lines with nothing to turn round
         if line.trim_start().starts_with('(') || line.trim() == "%" || line.starts_with('O') {
-            out.push_str(line);
-            out.push('\n');
-            if line.starts_with('O') && !said {
-                out.push_str("( SWISS: Z+ FEEDS THE BAR OUT. Z0 IS THE FRONT FACE AT THE TOOLS )\n");
-                said = true;
-            }
+            all.push(line.to_string());
             continue;
         }
         if line.trim() == "G28 U0. W0." {
             // the tools go home across; the headstock stays where it is
-            out.push_str("G28 U0.\n");
+            all.push("G28 U0.".to_string());
             continue;
         }
         let (code, remark) = match line.find('(') {
@@ -2461,7 +2870,7 @@ pub fn swiss_text(text: &str, front: f64) -> String {
             .map(|w| {
                 let (letter, rest) = w.split_at(1);
                 match (letter, rest.parse::<f64>()) {
-                    ("Z", Ok(v)) => format!("Z{}", num(if v.min(front) == 0.0 { 0.0 } else { -(v.min(front)) })),
+                    ("Z", Ok(v)) => format!("Z{}", num(if -(v.min(front)) - less == 0.0 { 0.0 } else { -(v.min(front)) - less })),
                     ("K", Ok(v)) if arc => format!("K{}", num(if v == 0.0 { 0.0 } else { -v })),
                     _ => match w {
                         "G2" => "G3".to_string(),
@@ -2480,47 +2889,480 @@ pub fn swiss_text(text: &str, front: f64) -> String {
             out.push(' ');
             out.push_str(remark);
         }
-        out.push('\n');
+        all.push(out);
+    }
+    all
+}
+
+/// The line one channel of a two-channel program waits for the other with: the `n`th wait of the program.
+fn wait_line(turn: &TurnJob, channel: usize, n: u32) -> String {
+    let code = if channel == 0 { &turn.ch1_wait } else { &turn.ch2_wait };
+    if code.trim().is_empty() {
+        "M0 ( WAIT HERE FOR THE OTHER CHANNEL )\n".to_string()
+    } else {
+        format!("{}\n", code.trim().replace("{n}", &(turn.swiss.wait_from + n).to_string()))
+    }
+}
+
+/// A program put into the words its lathe's control wants: see [`Wording`]. The lines are the finished
+/// program's, as BiCAM writes it for a Fanuc or Haas lathe.
+fn worded(turn: &TurnJob, lines: &[String]) -> Vec<String> {
+    let w = &turn.wording;
+    let (h1, h2) = (turn.ch1_head.trim(), turn.ch2_head.trim());
+    let blocks = |t: &str| -> Vec<String> { t.split([';', '\n']).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect() };
+    let all: Vec<&str> = w.channels.split_whitespace().collect();
+    let place = |head: &str| all.iter().position(|a| *a == head).unwrap_or(usize::MAX);
+    let has = |head: &str| !head.is_empty() && lines.iter().any(|l| l.trim() == head);
+    let second = has(h2);
+    // (the channels that are given no work, in the order the lathe has them: each is written before the first
+    // channel with work that comes after it, or at the end)
+    let mut idle: Vec<&str> = all.iter().copied().filter(|a| *a != h1 && !(second && *a == h2)).collect();
+    let station = |word: &str| -> Option<u32> {
+        let d = word.strip_prefix('T')?;
+        (d.len() == 4 && d.chars().all(|c| c.is_ascii_digit()) && d[..2] == d[2..]).then(|| d[..2].parse().ok()).flatten()
+    };
+    let value = |words: &[&str], letter: char| words.iter().find_map(|x| x.strip_prefix(letter).and_then(|v| v.parse::<f64>().ok()));
+    let bar = (turn.bar_radius() * 2.0).max(0.1);
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 24);
+    // which spindle's channel this is, whether the first channel has begun, and the tool whose offset is still to go on
+    let (mut c, mut begun, mut named) = (0usize, false, false);
+    let mut offset: Option<u32> = None;
+    let mut top = turn.max_rpm.max(10.0);
+    for (n, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t == "%" {
+            if n + 1 == lines.len() {
+                for head in std::mem::take(&mut idle) {
+                    out.push(head.to_string());
+                    out.extend(blocks(&w.idle));
+                }
+            }
+            out.push(line.clone());
+            continue;
+        }
+        let (code, remark) = match t.find('(') {
+            Some(k) => (t[..k].trim(), t[k..].trim()),
+            None => (t, ""),
+        };
+        // (the program's number and name, and under it which lathe it is worded for)
+        if !named && code.starts_with('O') && code[1..].chars().next().is_some_and(|x| x.is_ascii_digit()) {
+            named = true;
+            out.push(line.clone());
+            out.push(format!("( POST: {} )", plain(&w.name)));
+            continue;
+        }
+        if code.is_empty() {
+            out.push(line.clone());
+            continue;
+        }
+        if !h1.is_empty() && t == h1 {
+            (c, begun) = (0, true);
+            out.push(line.clone());
+            continue;
+        }
+        if second && t == h2 {
+            for head in idle.iter().copied().filter(|a| place(a) < place(h2)).collect::<Vec<_>>() {
+                out.push(head.to_string());
+                out.extend(blocks(&w.idle));
+                idle.retain(|a| *a != head);
+            }
+            c = 1;
+            offset = None;
+            out.push(line.clone());
+            continue;
+        }
+        if t.starts_with('!') || t.starts_with('$') {
+            out.push(line.clone());
+            continue;
+        }
+        // (a lathe whose programs are in channels has the first one's head even when nothing is handed over)
+        if !begun {
+            begun = true;
+            if !h1.is_empty() && all.contains(&h1) {
+                out.push(h1.to_string());
+            }
+        }
+        let words: Vec<&str> = code.split_whitespace().collect();
+        let whole: Option<Vec<String>> = if code == "G21 G18 G40 G97 G99" {
+            Some(blocks(&w.begin))
+        } else if code == "G28 U0. W0." || code == "G28 U0." {
+            Some(blocks(&w.home))
+        } else if let (1, Some(st), false) = (words.len(), station(words[0]), w.tool.trim().is_empty()) {
+            offset = (!w.offset.trim().is_empty()).then_some(st);
+            Some(blocks(&w.tool.replace("{t}", &format!("{st:02}"))))
+        } else if let (2, "G50", Some(s)) = (words.len(), words[0], value(&words, 'S')) {
+            top = s.max(10.0);
+            Some(blocks(&w.clamp[c].replace("{s}", &format!("{s:.0}"))))
+        } else if let (true, Some(v)) = (words.contains(&"G96") && !w.rpm[c].trim().is_empty(), value(&words, 'S')) {
+            if w.css[c].trim().is_empty() {
+                // (no constant surface speed: the turns a minute that give it at the bar's diameter, to the nearest ten)
+                let rpm = ((v * 1000.0 / (std::f64::consts::PI * bar)).min(top).min(turn.max_rpm.max(10.0)) / 10.0).round() * 10.0;
+                Some(blocks(&w.rpm[c].replace("{s}", &format!("{:.0}", rpm.max(10.0)))))
+            } else {
+                Some(blocks(&w.css[c].replace("{s}", &format!("{v:.0}"))))
+            }
+        } else if let (true, Some(v)) = (words.contains(&"G97") && words.iter().any(|x| *x == "M3" || *x == "M4") && !w.rpm[c].trim().is_empty(), value(&words, 'S')) {
+            Some(blocks(&w.rpm[c].replace("{s}", &format!("{v:.0}"))))
+        } else if (code == "M99" || code == "M30") && !w.end[c].trim().is_empty() {
+            Some(blocks(&w.end[c]))
+        } else if let (2, "G4", Some(s), false) = (words.len(), words[0], value(&words, 'P'), w.dwell.trim().is_empty()) {
+            Some(blocks(&w.dwell.replace("{s}", num(s).trim_end_matches('.'))))
+        } else {
+            None
+        };
+        if let Some(mut block) = whole {
+            if !remark.is_empty() {
+                match block.last_mut() {
+                    Some(last) => *last = format!("{last} {remark}"),
+                    None => block.push(remark.to_string()),
+                }
+            }
+            out.extend(block);
+            continue;
+        }
+        // ---- word by word: the spindle stopped, coolant, and the offset of a tool just called ----
+        let mut said: Vec<String> = Vec::with_capacity(words.len() + 1);
+        for x in &words {
+            match *x {
+                "M5" if !w.stop[c].trim().is_empty() => said.push(w.stop[c].trim().to_string()),
+                "M8" if w.on() => said.extend((!w.coolant[0].trim().is_empty()).then(|| w.coolant[0].trim().to_string())),
+                "M9" if w.on() => said.extend((!w.coolant[1].trim().is_empty()).then(|| w.coolant[1].trim().to_string())),
+                _ => said.push(x.to_string()),
+            }
+        }
+        let moves = matches!(words[0], "G0" | "G1" | "G2" | "G3") && words.iter().any(|x| x.starts_with('X') || x.starts_with('Z'));
+        if let (true, Some(st)) = (moves, offset) {
+            offset = None;
+            let at = said.iter().position(|x| x.starts_with('M')).unwrap_or(said.len());
+            said.insert(at, w.offset.trim().replace("{t}", &format!("{st:02}")));
+        }
+        // (a code with more than one line to it)
+        let mut block = blocks(&said.join(" "));
+        if !remark.is_empty() {
+            match block.last_mut() {
+                Some(last) => *last = format!("{last} {remark}"),
+                None => block.push(remark.to_string()),
+            }
+        }
+        out.extend(block);
     }
     out
 }
 
-/// What a sliding headstock cannot do with this program: draw bar it has fed out back into
+/// What a lathe's wording cannot say of this job, and that it has not been proved on the machine.
+fn wording_notes(turn: &TurnJob, two: bool) -> Vec<String> {
+    let w = &turn.wording;
+    let name = Wording::MAKES[w.make()];
+    let mut notes = Vec::new();
+    if !w.proved {
+        notes.push(format!("Post: the codes of the {name} post have not been proved on the machine. Read the program against the lathe's own programming manual before it runs; then tick Checked against the machine's manual, under Machine"));
+    }
+    if turn.hands_over() && !two {
+        notes.push(format!("Post: on a {name} the sub-spindle's work is a channel of its own: tick Sliding headstock and Two channels, under Machine"));
+    }
+    let mut told: Vec<u32> = Vec::new();
+    for (index, op) in turn.ops.iter().enumerate().filter(|(_, o)| o.enabled) {
+        if gang_group(turn, index).is_none() {
+            continue;
+        }
+        if op.kind.is_live() {
+            notes.push(format!("Post: {} is done with a driven tool, and the {name} post has no words for driven tools and the C axis yet: its lines are still a Haas lathe's", op.name));
+        }
+        let (first, count) = w.unused;
+        if count > 0 && op.tool >= first && op.tool < first + count && !told.contains(&op.tool) {
+            told.push(op.tool);
+            notes.push(format!("Post: {} is given T{:02}, and {} are on a tool post the {name} post does not program: give it a station it does", op.name, op.tool, gang_range(w.unused)));
+        }
+    }
+    notes
+}
+
+/// A sliding headstock's program put into its two channels. Up to `body` it is the program's name and its
+/// remarks, from `tail` its end; the lines in `second` are the sub-spindle's, and all the rest between are
+/// the main spindle's. Each channel has the same end; where the program does not run again, each waits
+/// for the other before it.
+fn two_channels(turn: &TurnJob, lines: &[String], body: usize, tail: usize, second: &[(usize, usize)], waits: u32) -> Vec<String> {
+    let (body, tail) = (body.min(lines.len()), tail.min(lines.len()));
+    let in_second = |n: usize| second.iter().any(|(a, b)| n >= *a && n < *b);
+    let head = |code: &str, n: usize| if code.trim().is_empty() { format!("( CHANNEL {} )", n) } else { code.trim().to_string() };
+    let again = turn.swiss.again;
+    let mut out: Vec<String> = lines[..body].to_vec();
+    // ---- the first: the main spindle and its tools ----
+    out.push(head(&turn.ch1_head, 1));
+    out.extend((body..tail).filter(|n| !in_second(*n)).map(|n| lines[n].clone()));
+    if !again {
+        out.push(wait_line(turn, 0, waits).trim_end().to_string());
+    }
+    out.extend(lines[tail..].iter().filter(|l| l.trim() != "%").cloned());
+    // ---- the second: the sub-spindle, on its own slide ----
+    out.push(head(&turn.ch2_head, 2));
+    out.push("G21 G18 G40 G97 G99".to_string());
+    let slide = turn.ch2_slide.trim();
+    for n in (body..tail).filter(|n| in_second(*n)) {
+        let line = &lines[n];
+        // (the sub-spindle's slide is the second channel's own axis, by whatever letter that channel has it)
+        if slide.is_empty() || slide == "B" || line.trim_start().starts_with('(') {
+            out.push(line.clone());
+        } else {
+            out.push(line.split(' ').map(|w| match w.strip_prefix('B') { Some(v) if v.parse::<f64>().is_ok() => format!("{}{}", slide, v), _ => w.to_string() }).collect::<Vec<_>>().join(" "));
+        }
+    }
+    if again {
+        out.push("M99".to_string());
+    } else {
+        out.push(wait_line(turn, 1, waits).trim_end().to_string());
+        out.extend(["M5", "G28 U0. W0.", "M30"].map(String::from));
+    }
+    out.push("%".to_string());
+    out
+}
+
+/// A sliding headstock takes a new hold of its bar, where the toolpath whose text begins at `start_at`
+/// goes further along the part than the headstock can feed the bar out from the hold it has. The tools go
+/// clear across; the bar is fed out to where the toolpath begins; the collet opens, the headstock goes back
+/// along the bar, and the collet closes on it there. From then on the program's Z is that much less than
+/// the length along the part: `shift`, and `shifts` from which line. Returns how many lines were put in.
+#[allow(clippy::too_many_arguments)]
+fn regrip(o: &mut String, start_at: usize, before: usize, turn: &TurnJob, clear_x: f64, shift: &mut f64, shifts: &mut Vec<(usize, f64)>, grips: &mut Vec<f64>) -> usize {
+    let w = turn.swiss;
+    // how far along the part the toolpath begins, and the furthest along it goes
+    let along: Vec<f64> = o[start_at..]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('('))
+        .flat_map(|l| l.split('(').next().unwrap_or("").split_whitespace().filter_map(|w| w.strip_prefix('Z').and_then(|v| v.parse::<f64>().ok())).map(|z| -z).collect::<Vec<_>>())
+        .collect();
+    let Some(first) = along.first().copied() else { return 0 };
+    let far = along.iter().copied().fold(f64::MIN, f64::max);
+    let mut block: Vec<String> = Vec::new();
+    let by_hand = |block: &mut Vec<String>, code: &str, what: &str| block.push(if code.trim().is_empty() { format!("M0 ( {} )", what) } else { code.trim().to_string() });
+    for _ in 0..64 {
+        if far - *shift <= w.stroke + 1e-6 {
+            break;
+        }
+        // (the bar out to where the toolpath begins, or as far as the headstock can put it from the hold it has)
+        let at = first.max(0.0).min(*shift + w.stroke);
+        let next = at - w.regrip_at();
+        if next <= *shift + 1.0 {
+            // (nothing to be had from it: the toolpath begins too near where the hold already is. The check says so)
+            break;
+        }
+        block.push("( RE-GRIP THE BAR: THE COLLET LETS GO OF IT, AND THE HEADSTOCK GOES BACK ALONG IT TO TAKE A NEW HOLD )".to_string());
+        // (said here whatever was said before: nothing is to be in the bar's way when the collet lets go)
+        block.push(format!("G0 X{}", num(clear_x)));
+        block.push(format!("G0 Z{}", num(-at)));
+        if !turn.regrip_hold.trim().is_empty() {
+            block.push(turn.regrip_hold.trim().to_string());
+        }
+        by_hand(&mut block, &turn.chuck_open, "OPEN THE COLLET");
+        block.push("G4 P0.5".to_string());
+        shifts.push((before + block.len(), next));
+        block.push(format!("( RE-GRIPPED: FROM HERE Z IS {} LESS THAN THE LENGTH ALONG THE PART )", num(next)));
+        block.push(format!("G0 Z{}", num(-at)));
+        by_hand(&mut block, &turn.chuck_close, "CLOSE THE COLLET");
+        block.push("G4 P0.5".to_string());
+        if !turn.regrip_free.trim().is_empty() {
+            block.push(turn.regrip_free.trim().to_string());
+        }
+        grips.push(at);
+        *shift = next;
+    }
+    if block.is_empty() {
+        return 0;
+    }
+    let mut text = block.join("\n");
+    text.push('\n');
+    o.insert_str(start_at, &text);
+    block.len()
+}
+
+/// What a sliding headstock cannot do with this program: draw bar it has turned back into
 /// its guide bushing by more than a little, feed out further than it travels, or use the
-/// things only a fixed-headstock lathe has. `text` is the program before it is turned round.
-fn check_swiss(turn: &TurnJob, text: &str, spans: &[(usize, usize, usize)]) -> Vec<String> {
+/// things only a fixed-headstock lathe has. With the bushing left out: cut further from the
+/// collet than the bar will stand. `text` is the program before it is turned round.
+fn check_swiss(turn: &TurnJob, text: &str, spans: &[(usize, usize, usize)], shifts: &[(usize, f64)]) -> Vec<String> {
     let w = turn.swiss;
     let mut notes = Vec::new();
     let lines = crate::gcode::parse::parse_program(text);
     let run = crate::gcode::interp::run(&lines, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Lathe, rapid_rate: 5000.0 });
-    // how far the bar has been fed out at most so far (as a length along the part, from its front face)
-    let mut fed = 0.0f64;
+    let bar = turn.bar_radius();
+    // how far along the part (from its front face) the bar has been turned smaller than it came,
+    // and the furthest it has been fed out
+    let mut turned = 0.0f64;
+    // (how far out the headstock has to be for it, and which toolpath has it there: less than the bar is out by
+    // whatever the headstock has gone back along the bar to take a new hold)
+    let mut fed: Option<(usize, f64)> = None;
+    let less = |line: usize| shifts.iter().rev().find(|s| s.0 <= line).map_or(0.0, |s| s.1);
+    // (and how far back past where it can go a toolpath would take it, once it has a hold further back)
+    let mut behind: Vec<(usize, f64)> = Vec::new();
+    // one warning a toolpath, however many stretches it comes in
+    let mut told: Vec<usize> = Vec::new();
+    let mut far_out: Option<(usize, f64)> = None;
     for (index, from, to) in spans {
         let op = &turn.ops[*index];
-        if turn.on_back(*index) {
+        if turn.on_back(*index) || op.kind.is_support() {
             continue;
         }
-        let mut worst = 0.0f64;
-        let mut furthest = 0.0f64;
-        for s in run.segments.iter().filter(|s| s.line >= *from && s.line < *to && s.kind != crate::gcode::interp::MoveKind::Rapid) {
-            for z in [s.from[0], s.to[0]] {
-                // cutting here, this much of the bar is out past the tools
-                let out = (-z).max(0.0);
-                furthest = furthest.max(out);
-                worst = worst.max(fed - out);
+        // the most turned bar this toolpath draws back: while it cuts, and while it only moves
+        let (mut cutting, mut moving) = (0.0f64, 0.0f64);
+        for s in run.segments.iter().filter(|s| s.line >= *from && s.line < *to) {
+            let cuts = s.kind != crate::gcode::interp::MoveKind::Rapid;
+            // with the tools here, this much of the bar is out past them
+            let out = [(-s.from[0]).max(0.0), (-s.to[0]).max(0.0)];
+            // (where a move begins is where the one before it ended, and is that one's doing)
+            let held = less(s.line);
+            if held > 0.0 {
+                // (the headstock where this move ends: no further back than a tool may stand off in front of the bar)
+                let short = -w.front.max(0.0) - ((-s.to[0]).max(-w.front.max(0.0)) - held);
+                if short > 1e-6 {
+                    match behind.iter_mut().find(|b| b.0 == *index) {
+                        Some(b) => b.1 = b.1.max(short),
+                        None => behind.push((*index, short)),
+                    }
+                }
+            }
+            for o in [out[1]] {
+                if cuts {
+                    cutting = cutting.max(turned - o);
+                    if fed.is_none_or(|f| o - held > f.1) {
+                        fed = Some((*index, o - held));
+                    }
+                    if far_out.is_none_or(|f| o > f.1) {
+                        far_out = Some((*index, o));
+                    }
+                } else {
+                    moving = moving.max(turned - o);
+                }
+            }
+            // (a cut into the outside of the bar, behind its front face, leaves it smaller there than the bushing)
+            let r = s.to[1].hypot(s.to[2]).min(s.from[1].hypot(s.from[2]));
+            if cuts && !op.kind.is_axial() && r < bar - 0.01 && out[0].max(out[1]) > 0.05 {
+                turned = turned.max(out[0].max(out[1]));
             }
         }
-        if worst > w.back_max + 1e-6 {
-            notes.push(format!("Swiss: {} cuts {:.1} mm back from where the bar had already been fed out to, so that much turned bar is drawn back into the guide bushing: more than the {:.0} mm allowed. Put the toolpaths in order from the front of the part backwards, or let it finish each stretch before feeding on", op.name, worst, w.back_max));
+        if !w.bushing || told.contains(index) {
+            continue;
         }
-        fed = fed.max(furthest);
+        if cutting > w.back_max + 1e-6 && cutting >= moving - 1e-6 {
+            told.push(*index);
+            notes.push(format!("Swiss: {} cuts {:.1} mm back from where the bar had already been fed out to, so that much turned bar is drawn back into the guide bushing: more than the {:.0} mm allowed. Put the toolpaths in order from the front of the part backwards, or let it finish each stretch before feeding on", op.name, cutting, w.back_max));
+        } else if moving > w.back_max + 1e-6 {
+            told.push(*index);
+            notes.push(format!("Swiss: {} draws {:.1} mm of turned bar back into the guide bushing to get to where it cuts: more than the {:.0} mm allowed. {}", op.name, moving, w.back_max, if op.kind.is_axial() { "A tool that works on the end of the bar has the whole of the bar drawn back off it: do that work before the outside is turned" } else { "Put the toolpaths in order from the front of the part backwards" }));
+        }
     }
-    if fed > w.stroke + 1e-6 {
-        notes.push(format!("Swiss: the bar is fed out {:.1} mm, further than the headstock's {:.0} mm of travel", fed, w.stroke));
+    if !w.bushing {
+        // nothing holds the bar at the tools: it may stand out of the collet only so far where it is cut
+        let most = w.out_max.max(0.5) * bar * 2.0;
+        if let Some((index, out)) = far_out.filter(|f| f.1 > most + 1e-6) {
+            notes.push(format!("Swiss: {} cuts {:.1} mm out from the collet with no guide bushing to hold the bar there: more than {} times its {} mm diameter. Fit the bushing, or make the part in a fixed-headstock way with something to hold its end", turn.ops[index].name, out, num(w.out_max).trim_end_matches('.'), num(bar * 2.0).trim_end_matches('.')));
+        }
     }
-    let unsuited: Vec<&str> = turn.ops.iter().filter(|o| o.enabled && (matches!(o.kind, TurnKind::TailIn | TurnKind::TailOut | TurnKind::SteadyOn | TurnKind::SteadyOff) || TurnKind::MACHINE.contains(&o.kind))).map(|o| o.name.as_str()).collect();
+    if let Some((index, out)) = fed.filter(|f| f.1 > w.stroke + 1e-6) {
+        if w.regrip && w.bushing {
+            notes.push(format!("Swiss: {} has the headstock {:.1} mm out, further than its {:.0} mm of travel: the bar can be re-gripped between one toolpath and the next, or between the stretches of roughing and finishing, but not part of the way through anything else{}", turn.ops[index].name, out, w.stroke, if w.stretches { "" } else { ". Turn on Rough and finish a stretch at a time" }));
+        } else {
+            notes.push(format!("Swiss: the bar is fed out {:.1} mm, further than the headstock's {:.0} mm of travel{}", out, w.stroke, if w.bushing { ": turn on Re-grip the bar, in the lathe's sliding headstock settings, to have it take a new hold of the bar part of the way along" } else { "" }));
+        }
+    }
+    for (index, short) in behind {
+        notes.push(format!("Swiss: {} works nearer the front of the part than the headstock can reach once the bar has been re-gripped: it would have to go {:.1} mm further back than it can. Do that work before the toolpaths that take the bar out past the headstock's travel", turn.ops[index].name, short));
+    }
+    if w.gang_on {
+        // every tool in a position of the gang that takes its kind
+        let mut told: Vec<u32> = Vec::new();
+        for (index, op) in turn.ops.iter().enumerate().filter(|(_, o)| o.enabled) {
+            let Some(g) = gang_group(turn, index) else { continue };
+            let (first, count) = w.gang[g];
+            if (op.tool < first || op.tool >= first + count) && !told.contains(&op.tool) {
+                told.push(op.tool);
+                notes.push(format!("Swiss: {} is given T{:02}, which is not one of the gang's positions for {}: {}. Number the tools for the gang, or change the station", op.name, op.tool, GANG[g], gang_range(w.gang[g])));
+            }
+        }
+    }
+    let unsuited: Vec<&str> = turn.ops.iter().filter(|o| o.enabled && matches!(o.kind, TurnKind::TailIn | TurnKind::TailOut | TurnKind::SteadyOn | TurnKind::SteadyOff)).map(|o| o.name.as_str()).collect();
     if !unsuited.is_empty() {
-        notes.push(format!("Swiss: {} {} written as for a fixed-headstock lathe: check {} against your machine, where the guide bushing does the work of a tailstock or steady and the sub-spindle has its own ways", unsuited.join(", "), if unsuited.len() == 1 { "is" } else { "are" }, if unsuited.len() == 1 { "it" } else { "them" }));
+        notes.push(format!("Swiss: {} {} written as for a fixed-headstock lathe: check {} against your machine, where the guide bushing does the work of a tailstock or steady", unsuited.join(", "), if unsuited.len() == 1 { "is" } else { "are" }, if unsuited.len() == 1 { "it" } else { "them" }));
+    }
+    notes
+}
+
+/// What each row of a sliding headstock's gang holds.
+pub const GANG: [&str; 4] = ["turning tools", "tools that work on the end of the bar", "driven tools", "the sub-spindle's tools"];
+
+fn gang_range(row: (u32, u32)) -> String {
+    match row.1 {
+        0 => "there are none".into(),
+        1 => format!("T{:02}", row.0),
+        n => format!("T{:02} to T{:02}", row.0, row.0 + n - 1),
+    }
+}
+
+/// Which row of the gang the toolpath at `index` takes its tool from: turning tools (0), tools
+/// that work on the end of the bar (1), driven tools (2) or the sub-spindle's own (3). None for
+/// an entry that cuts nothing, and for the bar feed, whose stop is the cut-off blade.
+pub fn gang_group(turn: &TurnJob, index: usize) -> Option<usize> {
+    let op = turn.ops.get(index)?;
+    if op.kind.is_support() || op.kind == TurnKind::Probe {
+        return None;
+    }
+    Some(if turn.on_back(index) {
+        3
+    } else if op.kind.is_live() {
+        2
+    } else if op.kind.is_axial() {
+        1
+    } else {
+        0
+    })
+}
+
+/// Give every tool a position on the gang, in the row for its kind and in the order the tools are
+/// first used. Says which could not be placed: a row with more tools than positions.
+pub fn gang_renumber(turn: &mut TurnJob) -> Vec<String> {
+    let rows = turn.swiss.gang;
+    // (row, the station it had) -> the station it gets
+    let mut given: Vec<((usize, u32), u32)> = Vec::new();
+    let mut used = [0u32; 4];
+    let mut notes = Vec::new();
+    for index in 0..turn.ops.len() {
+        if !turn.ops[index].enabled {
+            continue;
+        }
+        let Some(g) = gang_group(turn, index) else { continue };
+        let was = turn.ops[index].tool;
+        let new = match given.iter().find(|x| x.0 == (g, was)) {
+            Some(x) => Some(x.1),
+            None => {
+                // (the next position of the row that no other row's tool has been given: rows may share positions)
+                let mut found = None;
+                while found.is_none() && used[g] < rows[g].1 {
+                    used[g] += 1;
+                    let at = rows[g].0 + used[g] - 1;
+                    if !given.iter().any(|x| x.1 == at && x.0.0 != g) {
+                        found = Some(at);
+                    }
+                }
+                if let Some(at) = found {
+                    given.push(((g, was), at));
+                }
+                found
+            }
+        };
+        match new {
+            Some(t) => turn.ops[index].tool = t,
+            None => {
+                let line = format!("Swiss: there are more {} than the gang has positions for ({}): {} keeps T{:02}", GANG[g], gang_range(rows[g]), turn.ops[index].name, was);
+                if !notes.contains(&line) {
+                    notes.push(line);
+                }
+            }
+        }
+    }
+    // (a tool-setting entry that names one station follows it to its new place)
+    for op in turn.ops.iter_mut().filter(|o| o.kind == TurnKind::ToolSet && o.tool != 0) {
+        if let Some(x) = given.iter().find(|x| x.0.1 == op.tool) {
+            op.tool = x.1;
+        }
     }
     notes
 }
@@ -2756,13 +3598,31 @@ pub fn post(job: &Job) -> super::Posted {
     if job.post.info { o.push_str(&super::output::info_header(job)); }
     o.push_str(&format!("( {} MM DIA BAR, Z0 ON THE FINISHED FACE )\n", num(turn.bar_radius() * 2.0).trim_end_matches('.')));
     let mut listed = Vec::new();
-    for op in turn.ops.iter().filter(|o| o.enabled && o.kind != TurnKind::ToolSet) {
+    // (a sliding headstock has no bar stop of its own: its cut-off blade is the stop)
+    for op in turn.ops.iter().filter(|o| o.enabled && o.kind != TurnKind::ToolSet && !(turn.swiss.on && o.kind == TurnKind::BarFeed)) {
         if !listed.contains(&op.tool) {
             listed.push(op.tool);
             o.push_str(&format!("(T{:02}{:02} {})\n", op.tool, op.tool, plain(&op.tool_name)));
         }
     }
-    o.push_str("G21 G18 G40 G97 G99\nG28 U0. W0.\n");
+    let swiss = turn.swiss.on;
+    // (two channels: the main spindle's work in the first and the sub-spindle's in the second, each waiting for the
+    // other where the part is handed over. Only where a part is handed over at all)
+    let two = swiss && turn.swiss.channels && turn.hands_over();
+    // which lines of the program are the second channel's, and how many waits have been written
+    let mut second: Vec<(usize, usize)> = Vec::new();
+    let mut waits = 0u32;
+    // (a bar that is re-gripped: by how much Z is less than the length along the part, from which line on, and
+    // how far out the bar was each time)
+    let regrips = swiss && turn.swiss.regrip && turn.swiss.bushing;
+    let mut shift = 0.0f64;
+    let mut shifts: Vec<(usize, f64)> = Vec::new();
+    let mut grips: Vec<f64> = Vec::new();
+    // (where what the machine does begins: all before it is the program's name and its remarks)
+    let body = o.lines().count();
+    // (a sliding headstock's program that runs again begins with its cut-off blade across the end of the bar, as
+    // the part before left it: the tools do not go home first)
+    o.push_str(if swiss && turn.swiss.again { "G21 G18 G40 G97 G99\n" } else { "G21 G18 G40 G97 G99\nG28 U0. W0.\n" });
     // (a job with more than one setup has each on its own work offset: this program says which is its own)
     if job.setups.len() > 1 {
         o.push_str(&format!("G{}\n", job.wcs.clamp(54, 59)));
@@ -2773,11 +3633,96 @@ pub fn post(job: &Job) -> super::Posted {
     let beside = ((turn.bar_radius() * 2.0 + 50.0).max(turn.tail_body + 40.0), 2.0);
     let x = |r: f64| num(r * 2.0);
     let back_side = turn.as_back();
+    // on a sliding headstock a tool that has done goes clear across, a little way off the bar, and the
+    // headstock stays where it is; at the sub-spindle, and on a fixed headstock, it goes right away
+    let clear_x = turn.bar_radius() * 2.0 + 4.0;
+    let leave = |o: &mut String, home: (f64, f64), back: bool| {
+        if swiss && !back {
+            // (unless the toolpath's own last move has already put it there)
+            let line = format!("G0 X{}", num(clear_x));
+            if o.lines().last() != Some(line.as_str()) {
+                o.push_str(&line);
+                o.push('\n');
+            }
+        } else {
+            o.push_str(&format!("G0 X{} Z{}\n", num(home.0), num(home.1)));
+        }
+    };
     // (the drawing or model the toolpaths that follow a shape are given: a setup's own part of it, where it has one of several)
     let source: std::borrow::Cow<Geometry> = if job.placement.only.is_some() { std::borrow::Cow::Owned(job.lathe_source()) } else { std::borrow::Cow::Borrowed(job.source.as_ref().unwrap_or(&job.geometry)) };
-    for (index, op) in turn.ops.iter().enumerate().filter(|(_, o)| o.enabled) {
-        let before = o.lines().count();
+    // ---- the order of work. On a sliding headstock a roughing toolpath and the finishing toolpath after it take
+    // turns at each stretch of the part, so that neither goes back over what the other has turned ----
+    let len_of = |o: &TurnOp| if o.length > 0.0 { o.length.min(turn.length()) } else { turn.length() };
+    let start_of = |o: &TurnOp| if swiss { o.start.clamp(0.0, len_of(o)) } else { 0.0 };
+    let mut order: Vec<(usize, Option<(f64, f64)>)> = Vec::new();
+    let on: Vec<usize> = turn.ops.iter().enumerate().filter(|(_, o)| o.enabled).map(|(i, _)| i).collect();
+    let mut k = 0;
+    while k < on.len() {
+        let i = on[k];
+        if swiss && turn.swiss.stretches && turn.swiss.bushing && turn.ops[i].kind == TurnKind::Rough && !turn.on_back(i) && k + 1 < on.len() && turn.ops[on[k + 1]].kind == TurnKind::Finish {
+            let j = on[k + 1];
+            let all = cut_stretches(start_of(&turn.ops[i]).min(start_of(&turn.ops[j])), len_of(&turn.ops[i]).max(len_of(&turn.ops[j])), turn.swiss.stretch());
+            if all.len() > 1 {
+                let mut any = false;
+                for (n, (a, b)) in all.iter().enumerate() {
+                    // (finishing stops a little short of where the roughing stopped, clear of the wall it left, and
+                    // the next stretch begins there)
+                    let fine = (if n == 0 { 0.0 } else { a - 0.2 }, if n + 1 == all.len() { f64::MAX } else { b - 0.2 });
+                    let held = Support { stretch: Some((*a, *b)), ..turn.support_at(i) };
+                    if plan_in(&turn.ops[i], turn, Some(&source), &held).steps.iter().any(|s| !s.rapid) {
+                        any = true;
+                        order.push((i, Some((*a, *b))));
+                        order.push((j, Some(fine)));
+                    } else if let Some((last, Some(was))) = order.last_mut().filter(|l| l.0 == j) {
+                        // (a stretch with nothing to rough: the finishing carries straight on along it)
+                        *last = j;
+                        was.1 = fine.1;
+                    } else {
+                        order.push((j, Some(fine)));
+                    }
+                }
+                if !any {
+                    // (nothing to rough anywhere: the roughing toolpath says so, once, as it would have)
+                    let whole = order.iter().position(|l| l.0 == j).unwrap_or(order.len());
+                    order.truncate(whole);
+                    order.push((i, None));
+                    order.push((j, None));
+                } else {
+                    // (a stretch that lies outside what the finishing toolpath is to cut)
+                    order.retain(|l| l.0 != j || l.1.is_none() || plan_in(&turn.ops[j], turn, Some(&source), &Support { stretch: l.1, ..turn.support_at(j) }).steps.iter().any(|s| !s.rapid));
+                }
+                k += 2;
+                continue;
+            }
+        }
+        // (a roughing or finishing toolpath on its own that goes further along than the headstock travels: a stretch
+        // at a time too, so that the bar can be re-gripped between one stretch and the next)
+        if regrips && turn.swiss.stretches && matches!(turn.ops[i].kind, TurnKind::Rough | TurnKind::Finish) && !turn.on_back(i) && len_of(&turn.ops[i]) > turn.swiss.stroke {
+            let all = cut_stretches(start_of(&turn.ops[i]), len_of(&turn.ops[i]), turn.swiss.stretch());
+            let from = order.len();
+            for (n, (a, b)) in all.iter().enumerate() {
+                let part = if turn.ops[i].kind == TurnKind::Finish { (if n == 0 { 0.0 } else { *a }, if n + 1 == all.len() { f64::MAX } else { *b }) } else { (*a, *b) };
+                if plan_in(&turn.ops[i], turn, Some(&source), &Support { stretch: Some(part), ..turn.support_at(i) }).steps.iter().any(|s| !s.rapid) {
+                    order.push((i, Some(part)));
+                }
+            }
+            if order.len() > from {
+                k += 1;
+                continue;
+            }
+        }
+        order.push((i, None));
+        k += 1;
+    }
+    for (index, stretch) in order {
+        let op = &turn.ops[index];
+        let mut before = o.lines().count();
+        // (where in the text this entry begins: what re-grips the bar for it is put in there)
+        let start_at = o.len();
         let mut held = turn.support_at(index);
+        held.stretch = stretch;
+        // (at the sub-spindle the part is the other way round, and nothing else holds it)
+        let on_back = turn.on_back(index);
         // ---- collisions avoided: tools stop short of the chuck's jaws, by how far they are to stay away and a
         // millimetre for the tool's own nose ----
         // (the toolpaths that work their way along the whole part: roughing and finishing its outside. On a sliding
@@ -2897,8 +3842,12 @@ pub fn post(job: &Job) -> super::Posted {
             if stand.1 < front {
                 o.push_str(&format!("G65 P9810 Z{} F{}\n", num(front), feed));
             }
-            o.push_str(&format!("G99\nG0 X{} Z{}\n", num(home.0), num(home.1)));
+            o.push_str("G99\n");
+            leave(&mut o, home, on_back);
             summary[index] = Some((0.0, o.lines().count() - before));
+            if two && on_back {
+                second.push((before, o.lines().count()));
+            }
             continue;
         }
         if op.kind.is_support() {
@@ -2939,6 +3888,94 @@ pub fn post(job: &Job) -> super::Posted {
                     }
                     o.push_str("M5\n");
                     by_hand(&mut o, &turn.steady_on, format!("FIT THE STEADY AT Z{} ON THE {} MM DIAMETER", num(z), num(turn.radius(z) * 2.0).trim_end_matches('.')));
+                }
+                TurnKind::SubPickup if two => {
+                    // two channels. The first: its tools clear across, then it waits until the second is ready for the
+                    // part, and again until the sub-spindle has hold of it
+                    o.push_str(&format!("G0 X{}\n", num(clear_x)));
+                    o.push_str(&wait_line(turn, 0, waits));
+                    o.push_str(&wait_line(turn, 0, waits + 1));
+                    // the second: when the first is ready its sub-spindle is set turning in step, comes up on its own
+                    // slide with its collet open, the last of the way at a feed, takes hold, and says so
+                    let from = o.lines().count();
+                    o.push_str(&format!("( {} )\n", plain(&op.name)));
+                    o.push_str(&wait_line(turn, 1, waits));
+                    by_hand(&mut o, &turn.sub_open, "OPEN THE SUB-SPINDLE COLLET".into());
+                    by_hand(&mut o, &turn.sub_sync, "SET THE SUB-SPINDLE TURNING IN STEP WITH THE MAIN SPINDLE".into());
+                    o.push_str(&format!("G98\nG0 B{}\nG1 B{} F500.\n", num(op.at_z + 10.0), num(op.at_z)));
+                    by_hand(&mut o, &turn.sub_close, "CLOSE THE SUB-SPINDLE COLLET".into());
+                    o.push_str("G99\n");
+                    o.push_str(&wait_line(turn, 1, waits + 1));
+                    second.push((from, o.lines().count()));
+                    waits += 2;
+                }
+                TurnKind::SubReturn if two => {
+                    // the first channel says when the part is parted off. The second waits for that, takes its
+                    // sub-spindle right back with the part, lets it turn on its own, and carries on at the back of the
+                    // part while the first goes on to the next
+                    o.push_str(&wait_line(turn, 0, waits));
+                    let from = o.lines().count();
+                    o.push_str(&format!("( {} )\n", plain(&op.name)));
+                    o.push_str(&wait_line(turn, 1, waits));
+                    o.push_str("G53 G0 B0.\n");
+                    by_hand(&mut o, &turn.sub_unsync, "LET THE SUB-SPINDLE TURN ON ITS OWN".into());
+                    o.push_str(&format!("( BACK FACE AT Z{} )\n", num(-turn.length())));
+                    second.push((from, o.lines().count()));
+                    waits += 1;
+                }
+                TurnKind::MainSpindle if two => {
+                    // (all of it the second channel's: the sub-spindle stopped, and the finished part put out of it)
+                    o.push_str("M5\n");
+                    by_hand(&mut o, &turn.sub_eject, "TAKE THE FINISHED PART OUT OF THE SUB-SPINDLE".into());
+                }
+                TurnKind::SubPickup if swiss => {
+                    // the tools clear across and the bar left where it is, still turning; the sub-spindle is set
+                    // turning in step with it, comes up on its B axis with its collet open, the last of the way at
+                    // a feed, and takes hold. The part is then held at both ends: part it off next
+                    o.push_str(&format!("G0 X{}\n", num(clear_x)));
+                    by_hand(&mut o, &turn.sub_open, "OPEN THE SUB-SPINDLE COLLET".into());
+                    by_hand(&mut o, &turn.sub_sync, "SET THE SUB-SPINDLE TURNING IN STEP WITH THE MAIN SPINDLE".into());
+                    o.push_str(&format!("G98\nG0 B{}\nG1 B{} F500.\n", num(op.at_z + 10.0), num(op.at_z)));
+                    by_hand(&mut o, &turn.sub_close, "CLOSE THE SUB-SPINDLE COLLET".into());
+                    o.push_str("G99\n");
+                }
+                TurnKind::SubReturn if swiss => {
+                    // back home with the part it has been left holding, turning on its own again, and the
+                    // program carries on at the sub-spindle
+                    o.push_str("G0 B0.\n");
+                    by_hand(&mut o, &turn.sub_unsync, "LET THE SUB-SPINDLE TURN ON ITS OWN".into());
+                    by_hand(&mut o, &turn.sub_on, "CARRY ON AT THE SUB-SPINDLE".into());
+                    o.push_str(&format!("( BACK FACE AT Z{} )\n", num(-turn.length())));
+                }
+                TurnKind::MainSpindle if swiss => {
+                    // the sub-spindle stopped, the finished part put out of its collet, and back to the main spindle
+                    o.push_str("M5\n");
+                    by_hand(&mut o, &turn.sub_eject, "TAKE THE FINISHED PART OUT OF THE SUB-SPINDLE".into());
+                    by_hand(&mut o, &turn.sub_off, "BACK TO THE MAIN SPINDLE".into());
+                }
+                TurnKind::BarFeed if swiss => {
+                    // the cut-off blade, across the end of the bar where it parted the last piece off, is the bar's
+                    // stop: the collet opens, the headstock goes back along the bar to where the next piece begins,
+                    // and the collet closes on it there
+                    let blade = turn.ops.iter().find(|x| x.enabled && x.kind == TurnKind::PartOff).map(|x| x.tool);
+                    if blade.is_none() {
+                        notes.push(format!("{}: there is no Part off toolpath, whose blade is the stop for the bar on a sliding headstock: station {} is used as the stop", op.name, op.tool));
+                    }
+                    let blade = blade.unwrap_or(op.tool);
+                    // (the blade is put across even where the part before left it there: other tools on the same
+                    // slide may have been used since)
+                    o.push_str(&format!("( THE CUT-OFF BLADE IS THE STOP FOR THE BAR: THE END OF THE BAR MUST BE BEHIND IT )\nT{:02}{:02}\nG0 X-1.\n", blade, blade));
+                    by_hand(&mut o, &turn.chuck_open, "OPEN THE COLLET".into());
+                    o.push_str("G4 P0.5\n");
+                    if shift != 0.0 {
+                        // (the hold it takes now is at the front of a new piece: Z is the length along the part again)
+                        shifts.push((o.lines().count(), 0.0));
+                        o.push_str("( RE-GRIPPED: FROM HERE Z IS 0. LESS THAN THE LENGTH ALONG THE PART )\n");
+                        shift = 0.0;
+                    }
+                    o.push_str(&format!("G0 Z{}\n", num(turn.face_stock.max(0.0))));
+                    by_hand(&mut o, &turn.chuck_close, "CLOSE THE COLLET".into());
+                    o.push_str(&format!("G4 P0.5\nG0 X{}\n", num(clear_x)));
                 }
                 TurnKind::SubPickup => {
                     // the tool away, both chucks still; the sub-spindle comes up on its B axis with its
@@ -2984,8 +4021,6 @@ pub fn post(job: &Job) -> super::Posted {
             spans.push((index, before, o.lines().count()));
             continue;
         }
-        // (at the sub-spindle the part is the other way round, and nothing else holds it)
-        let on_back = turn.on_back(index);
         let (plan, home) = if on_back {
             (plan_in(op, &back_side, Some(&source), &Support::default()), away)
         } else {
@@ -3007,9 +4042,13 @@ pub fn post(job: &Job) -> super::Posted {
                 o.push('\n');
             }
             // tool stopped, spindle let go, and back to feeds by the turn for whatever comes next
-            o.push_str(&format!("M135\nM155\nG99\nG0 X{} Z{}\n", num(home.0), num(home.1)));
+            o.push_str("M135\nM155\nG99\n");
+            leave(&mut o, home, on_back);
             if turn.coolant {
                 o.push_str("M9\n");
+            }
+            if regrips && !on_back {
+                before += regrip(&mut o, start_at, before, turn, clear_x, &mut shift, &mut shifts, &mut grips);
             }
             summary[index] = Some((plan.live_length, o.lines().count() - before));
             spans.push((index, before, o.lines().count()));
@@ -3018,9 +4057,20 @@ pub fn post(job: &Job) -> super::Posted {
         if plan.steps.is_empty() {
             continue;
         }
+        // (a toolpath that takes its turn at each stretch is announced each time: every stretch reads as a toolpath of
+        // its own, to whoever reads the program and to a job made from it again)
         if job.post.info { o.push_str(&super::output::info_turn(op, index + 1)); }
-        o.push_str(&format!("( {} )\n", plain(&op.name)));
+        match stretch {
+            Some((a, b)) => o.push_str(&format!("( {}, {} TO {} MM ALONG )\n", plain(&op.name), num(a.max(start_of(op))).trim_end_matches('.'), num(b.min(len_of(op))).trim_end_matches('.'))),
+            None => o.push_str(&format!("( {} )\n", plain(&op.name))),
+        }
         o.push_str(&format!("T{:02}{:02}\n", op.tool, op.tool));
+        // a sliding headstock that runs again leaves its cut-off blade across the end of the bar, as the stop for it
+        let stays = swiss && turn.swiss.again && op.kind == TurnKind::PartOff && !on_back;
+        let steps: &[Step] = match plan.steps.iter().rposition(|s| !s.rapid) {
+            Some(last) if stays => &plan.steps[..=last],
+            _ => &plan.steps,
+        };
         if matches!(op.kind, TurnKind::Drill | TurnKind::Centre | TurnKind::Thread | TurnKind::ThreadIn | TurnKind::Tap | TurnKind::Ream | TurnKind::Knurl) {
             // on centre, or in step with the thread: a fixed speed
             o.push_str(&format!("G97 S{:.0} M3\n", op.rpm.clamp(10.0, turn.max_rpm.max(10.0))));
@@ -3032,9 +4082,19 @@ pub fn post(job: &Job) -> super::Posted {
         let mut feed = Some(op.feed.max(0.005));
         let mut coolant = turn.coolant;
         // the control's compensation comes on with the first cutting move and off with the last move away
-        let comp_on = plan.comp.and_then(|_| plan.steps.iter().position(|s| !s.rapid));
-        let comp_off = plan.comp.and_then(|_| plan.steps.iter().rposition(|s| s.rapid));
-        for (n, s) in plan.steps.iter().enumerate() {
+        let comp_on = plan.comp.and_then(|_| steps.iter().position(|s| !s.rapid));
+        let comp_off = plan.comp.and_then(|_| steps.iter().rposition(|s| s.rapid));
+        for (n, s) in steps.iter().enumerate() {
+            if n == 0 && swiss && !on_back && s.rapid {
+                // (the bar first, with the tool still clear of it across; then the tool)
+                let mut first = format!("G0 Z{}", num(s.z));
+                if std::mem::take(&mut coolant) {
+                    first.push_str(" M8");
+                }
+                o.push_str(&first);
+                o.push('\n');
+                at = Some(Step { z: s.z, r: f64::INFINITY, rapid: true });
+            }
             let mut line = String::from(if s.rapid { "G0" } else { "G1" });
             if comp_on == Some(n) {
                 line = format!("{} G1", plan.comp.unwrap_or("G42"));
@@ -3093,15 +4153,23 @@ pub fn post(job: &Job) -> super::Posted {
                 // a last pass at full depth to clean up
                 o.push_str(&format!("X{}\n", x(*passes.last().unwrap())));
             }
-            o.push_str(&format!("G0 X{} Z{}\n", num(home.0), num(home.1)));
-        } else {
-            o.push_str(&format!("G0 X{} Z{}\n", num(home.0), num(home.1)));
+            leave(&mut o, home, on_back);
+        } else if !stays {
+            leave(&mut o, home, on_back);
         }
         if turn.coolant {
             o.push_str("M9\n");
         }
-        summary[index] = Some((length, o.lines().count() - before));
-            spans.push((index, before, o.lines().count()));
+        if regrips && !on_back {
+            before += regrip(&mut o, start_at, before, turn, clear_x, &mut shift, &mut shifts, &mut grips);
+        }
+        let so_far = summary[index].unwrap_or((0.0, 0));
+        summary[index] = Some((so_far.0 + length, so_far.1 + o.lines().count() - before));
+        spans.push((index, before, o.lines().count()));
+    }
+    if two {
+        // (all that is done while the sub-spindle has the part is the second channel's)
+        second.extend(spans.iter().filter(|s| turn.on_back(s.0)).map(|s| (s.1, s.2)));
     }
     // left holding the part at the end?
     let last = turn.support_at(turn.ops.len());
@@ -3111,20 +4179,69 @@ pub fn post(job: &Job) -> super::Posted {
     if last.steady.is_some() {
         notes.push("The steady is still on at the end of the program: add Steady off".into());
     }
-    o.push_str("M5\nG28 U0. W0.\nM30\n%\n");
+    if swiss && turn.swiss.again {
+        // (round again for the next part: the spindle left turning, and the blade across the end of the bar)
+        if !turn.ops.iter().any(|x| x.enabled && x.kind == TurnKind::BarFeed) {
+            notes.push("Swiss: the program runs again for the next part, but nothing feeds the bar on for it: put a Bar feed first in the list".into());
+        }
+        if !turn.ops.iter().any(|x| x.enabled && x.kind == TurnKind::PartOff) {
+            notes.push("Swiss: the program runs again for the next part, but nothing parts this one off: add a Part off".into());
+        }
+    }
+    // (a lathe whose every program is in channels has them whether anything is handed over or not)
+    if turn.swiss.channels && swiss && !two && !turn.wording.on() {
+        notes.push("Swiss: the program is to be in two channels, but nothing is handed over to the sub-spindle, so there is nothing for the second: it is written as one. Add Sub-spindle pick up and Sub-spindle take over".into());
+    }
+    if two {
+        // each channel calls its tools while the other is cutting, so a station cannot be in both
+        let calls = |back: bool| -> Vec<u32> { turn.ops.iter().enumerate().filter(|(i, x)| x.enabled && turn.on_back(*i) == back && gang_group(turn, *i).is_some()).map(|(_, x)| x.tool).collect() };
+        let (main, sub) = (calls(false), calls(true));
+        let mut both: Vec<u32> = Vec::new();
+        for t in sub.iter().filter(|t| main.contains(t)) {
+            if !both.contains(t) {
+                both.push(*t);
+            }
+        }
+        if !both.is_empty() {
+            let named = both.iter().map(|t| format!("T{t:02}")).collect::<Vec<_>>().join(", ");
+            notes.push(format!("Swiss: in two channels {named} {} called at both spindles, and each channel calls its tools while the other is cutting: give the sub-spindle's toolpaths stations of their own", if both.len() == 1 { "is" } else { "are" }));
+        }
+    }
+    // (where the end of the program begins)
+    let tail = o.lines().count();
+    if swiss && turn.swiss.again {
+        o.push_str("M99\n%\n");
+    } else {
+        o.push_str("M5\nG28 U0. W0.\nM30\n%\n");
+    }
     // (a sliding headstock has a guide bushing where a chuck would be: its own checks, not the chuck's)
     if turn.machine.on && !turn.swiss.on {
         notes.extend(check_machine(turn, &o, &spans));
     }
     if turn.swiss.on {
-        notes.extend(check_swiss(turn, &o, &spans));
+        notes.extend(check_swiss(turn, &o, &spans, &shifts));
     }
     // what the lathe's own offsets say is wrong for this job, where they have been read back
     if !turn.measured.is_empty() {
         notes.extend(turn.measured_report().into_iter().filter(|l| l.1).map(|l| format!("Offsets: {}", l.0)));
     }
+    if turn.wording.on() {
+        notes.extend(wording_notes(turn, two));
+    }
     if turn.swiss.on {
-        o = swiss_text(&o, turn.swiss.front.max(0.0));
+        // (what is done at the sub-spindle is turned round too, but is not held back to the front of a bushing)
+        let back: Vec<(usize, usize)> = spans.iter().filter(|s| turn.on_back(s.0)).map(|s| (s.1, s.2)).collect();
+        let mut lines = swiss_lines(&o, turn.swiss.front.max(0.0), &back, &shifts);
+        if two {
+            lines = two_channels(turn, &lines, body, tail, &second, waits);
+        }
+        // (and in the words the lathe's own control wants, where they are not a Fanuc or Haas lathe's)
+        if turn.wording.on() {
+            lines = worded(turn, &lines);
+        }
+        o = swiss_said(&lines);
+    } else if turn.wording.on() {
+        o = worded(turn, &o.lines().map(String::from).collect::<Vec<_>>()).join("\n") + "\n";
     }
     // (what the user has written into the post themselves applies to a lathe program too)
     super::Posted { text: job.post_edit.apply(&o), notes, summary, gain: None }
@@ -4255,6 +5372,106 @@ mod tests {
         assert!(cut.iter().all(|s| s.r >= 10.0 - 1e-6 || s.z > -0.01));
     }
 
+    /// What a plan's cuts leave standing at each station along the part: the smallest radius any cutting move
+    /// passes it at, or the bar where none does.
+    fn left_by(plan: &TurnPlan, bar: f64, stations: usize) -> Vec<f64> {
+        let mut left = vec![bar; stations];
+        for w in plan.steps.windows(2).filter(|w| !w[1].rapid) {
+            let n = (((w[1].z - w[0].z).abs() / (CELL / 4.0)).ceil() as usize).max(1);
+            for s in 0..=n {
+                let f = s as f64 / n as f64;
+                let (z, r) = (w[0].z + (w[1].z - w[0].z) * f, w[0].r + (w[1].r - w[0].r) * f);
+                if z < -1e-9 {
+                    let k = (-z / CELL) as usize;
+                    if k < stations {
+                        left[k] = left[k].min(r);
+                    }
+                }
+            }
+        }
+        left
+    }
+
+    #[test]
+    fn roughing_takes_the_steps_at_each_shoulder_and_slope_down_to_size() {
+        // the most left on over what was asked for, away from the last little way in front of a shoulder (where
+        // what is left on its face stands)
+        let over = |t: &TurnJob, op: &TurnOp, held: &Support, from: f64, to: f64| -> (f64, f64) {
+            let plan = plan_in(op, t, None, held);
+            assert!(plan.note.is_none(), "{:?}", plan.note);
+            let reach = t.reach();
+            let left = left_by(&plan, t.bar_radius(), reach.len());
+            let (mut most, mut least) = (f64::MIN, f64::MAX);
+            for k in ((from / CELL) as usize + 2)..((to / CELL) as usize).min(reach.len()).saturating_sub(8) {
+                // (the shoulder a little way behind is what is kept off)
+                let asked = reach[(k + 6).min(reach.len() - 1)] as f64 + op.leave_x;
+                most = most.max(left[k] - asked);
+                least = least.min(left[k] - (reach[k] as f64 + op.leave_x));
+            }
+            (most, least)
+        };
+        let none = Support::default();
+        // ---- a stepped shaft: 20 for 30 mm, then 30 to 50 mm; a 32 mm bar, 2 mm a pass ----
+        let j = shaft();
+        let t = j.turn.as_ref().unwrap();
+        let rough = TurnOp::new(TurnKind::Rough);
+        assert!(rough.tidy);
+        // (the level passes alone leave the 30 diameter at the bar's 32: 0.8 mm more on the radius than asked for)
+        let (most, least) = over(t, &TurnOp { tidy: false, ..rough.clone() }, &none, 0.0, 50.0);
+        assert!(most > 0.7 && least > -1e-6, "{most} {least}");
+        let (most, least) = over(t, &rough, &none, 0.0, 50.0);
+        assert!(most < 0.06 && least > -1e-6, "{most} {least}");
+        // (the pass along the shape is one more cut along the 30 diameter, at 30.4, and nothing is cut twice)
+        let plan = plan(&rough, t);
+        let at_30: Vec<&Step> = plan.steps.iter().filter(|s| !s.rapid && (s.r - 15.2).abs() < 1e-6).collect();
+        assert!(at_30.iter().any(|s| (s.z + 50.0).abs() < 0.06), "{:?}", plan.steps.iter().filter(|s| !s.rapid).map(|s| (s.z, s.r)).collect::<Vec<_>>());
+        // (and every rapid stays clear of what is there when it is made)
+        let mut left = vec![t.bar_radius(); t.reach().len()];
+        for w in plan.steps.windows(2) {
+            let n = (((w[1].z - w[0].z).abs() / (CELL / 4.0)).ceil() as usize).max(1);
+            for s in 0..=n {
+                let f = s as f64 / n as f64;
+                let (z, r) = (w[0].z + (w[1].z - w[0].z) * f, w[0].r + (w[1].r - w[0].r) * f);
+                if z < -1e-9 && ((-z / CELL) as usize) < left.len() {
+                    let k = (-z / CELL) as usize;
+                    if w[1].rapid {
+                        assert!(r > left[k] + 0.3, "a rapid at Z{z} X{} through what stands at {}", r * 2.0, left[k] * 2.0);
+                    } else {
+                        left[k] = left[k].min(r);
+                    }
+                }
+            }
+        }
+        // ---- a taper: the staircase the level passes leave along it is taken off ----
+        let t = tapered();
+        let (most, _) = over(&t, &TurnOp { tidy: false, ..rough.clone() }, &none, 0.0, 40.0);
+        assert!(most > 0.5, "{most}");
+        let (most, least) = over(&t, &rough, &none, 0.0, 40.0);
+        assert!(most < 0.12 && least > -0.08, "{most} {least}");
+        // ---- a sliding headstock, a stretch at a time: each stretch is left the same ----
+        let j = pin(&[TurnKind::Rough]);
+        let t = j.turn.as_ref().unwrap();
+        for (a, b) in cut_stretches(0.0, 80.0, t.swiss.stretch()) {
+            let held = Support { stretch: Some((a, b)), ..Support::default() };
+            let plan = plan_in(&rough, t, None, &held);
+            if plan.steps.is_empty() {
+                continue;
+            }
+            let (most, least) = over(t, &rough, &held, a, b);
+            assert!(most < 0.06 && least > -1e-6, "{a} to {b}: {most} {least}");
+            // (and nothing in it goes back in front of where the stretch began by more than its half millimetre)
+            assert!(plan.steps.iter().all(|s| a < 1e-9 || s.z <= -a + 0.5 + 1e-9), "{a} to {b}: {:?}", plan.steps);
+        }
+        // (the whole of it in one toolpath comes to the same)
+        let whole = plan_in(&rough, t, None, &none);
+        let left = left_by(&whole, t.bar_radius(), t.reach().len());
+        let reach = t.reach();
+        for k in 2..reach.len() - 8 {
+            let asked = reach[(k + 6).min(reach.len() - 1)] as f64 + rough.leave_x;
+            assert!(left[k] - asked < 0.06 && left[k] - (reach[k] as f64 + rough.leave_x) > -1e-6, "station {k}: {} left, {} asked", left[k], asked);
+        }
+    }
+
     #[test]
     fn grooves_threads_holes_and_parting() {
         let j = shaft();
@@ -4687,7 +5904,7 @@ mod tests {
     fn a_sliding_headstock_feeds_the_bar_out_along_z() {
         // the text itself: Z changes sign, arcs go the other way round, the nose's side changes, nothing stands off in front
         let fixed = "%\nO1000 (PART)\n(T0101 TOOL)\nG28 U0. W0.\nG0 X36. Z50.\nG42 G1 X20. Z0. F0.1 ( IN )\nG1 Z-30.\nG2 X24. Z-32. I2. K0.\nG3 X28. Z-34. I0. K-2.\nG40 G0 X82. Z3.\nM30\n%\n";
-        let t = swiss_text(fixed, 3.0);
+        let t = swiss_text(fixed, 3.0, &[]);
         assert_eq!(t, "%\nO1000 (PART)\n( SWISS: Z+ FEEDS THE BAR OUT. Z0 IS THE FRONT FACE AT THE TOOLS )\n(T0101 TOOL)\nG28 U0.\nG0 X36. Z-3.\nG41 G1 X20. Z0. F0.1 ( IN )\nG1 Z30.\nG3 X24. Z32. I2. K0.\nG2 X28. Z34. I0. K2.\nG40 G0 X82. Z-3.\nM30\n%\n");
         // ---- a job: face, one pass along the whole shaft, and part off
         let mut j = shaft();
@@ -4741,6 +5958,659 @@ mod tests {
         t.ops.insert(2, TurnOp::new(TurnKind::TailIn));
         t.ops.push(TurnOp::new(TurnKind::TailOut));
         assert!(post(&j).notes.iter().any(|n| n.contains("written as for a fixed-headstock lathe")));
+    }
+
+    /// A stepped pin of the kind a sliding headstock makes: 6 mm for 30, 8 mm for 30, 10 mm for 20.
+    fn pin(kinds: &[TurnKind]) -> Job {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[80.0, 0.0], [80.0, 3.0], [50.0, 3.0], [50.0, 4.0], [20.0, 4.0], [20.0, 5.0], [0.0, 5.0], [0.0, 0.0]], closed: false });
+        let mut j = Job { geometry: g, ..Default::default() };
+        let mut t = TurnJob::default();
+        t.rebuild(&j.geometry);
+        t.swiss.on = true;
+        t.ops = kinds.iter().map(|k| TurnOp::new(*k)).collect();
+        j.turn = Some(t);
+        j
+    }
+
+    /// Every Z a program's moves name, in order, with the line each is on. Remarks are left out.
+    fn z_words(text: &str) -> Vec<(usize, f64)> {
+        text.lines().enumerate().filter(|(_, l)| !l.starts_with('(')).flat_map(|(n, l)| l.split_whitespace().filter_map(|w| w.strip_prefix('Z').and_then(|v| v.parse::<f64>().ok())).map(|z| (n, z)).collect::<Vec<_>>()).collect()
+    }
+
+    #[test]
+    fn a_sliding_headstock_roughs_and_finishes_a_stretch_at_a_time() {
+        let mut j = pin(&[TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::PartOff]);
+        let p = post(&j);
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        let text = &p.text;
+        check(text);
+        // 80 mm in stretches of no more than 15: six of them. Each is roughed, then finished, before the bar is fed on
+        let said: Vec<&str> = text.lines().filter(|l| l.ends_with("MM ALONG )")).collect();
+        assert_eq!(said, ["( ROUGH TURN, 0 TO 13.3333 MM ALONG )", "( FINISH TURN, 0 TO 13.1333 MM ALONG )", "( ROUGH TURN, 13.3333 TO 26.6667 MM ALONG )", "( FINISH TURN, 13.1333 TO 26.4667 MM ALONG )", "( ROUGH TURN, 26.6667 TO 40 MM ALONG )", "( FINISH TURN, 26.4667 TO 39.8 MM ALONG )", "( ROUGH TURN, 40 TO 53.3333 MM ALONG )", "( FINISH TURN, 39.8 TO 53.1333 MM ALONG )", "( ROUGH TURN, 53.3333 TO 66.6667 MM ALONG )", "( FINISH TURN, 53.1333 TO 66.4667 MM ALONG )", "( ROUGH TURN, 66.6667 TO 80 MM ALONG )", "( FINISH TURN, 66.4667 TO 80 MM ALONG )"]);
+        // a later stretch is roughed down to its own size: the 8 mm diameter to 8.4, the 10 mm to 10.4
+        assert!(text.contains("( ROUGH TURN, 40 TO 53.3333 MM ALONG )\nT0101\nG50 S3000\nG96 S200 M3\nG0 Z39.5 M8\nG0 X13.\nG1 X8.4 F0.25\nG1 Z53.3333\n") && text.contains("G1 X10.4 F0.25\nG1 Z80.\n"), "{text}");
+        // each turn a toolpath takes is announced as that toolpath, with its settings
+        assert_eq!(text.matches("( TOOLPATH 2: ROUGH TURN").count(), 6);
+        assert_eq!(text.matches("( TOOLPATH 3: FINISH TURN").count(), 6);
+        // the bar is never drawn back further than a stretch and the little a tool starts in front of it
+        let mut fed = f64::MIN;
+        for (n, z) in z_words(text) {
+            assert!(fed - z <= 13.3333 + 3.0 + 1e-6, "line {}: Z{z} after Z{fed}\n{text}", n + 1);
+            fed = fed.max(z);
+        }
+        assert!((fed - 83.0).abs() < 1e-6, "{fed}");
+        // a tool that has done goes clear across and no further: nothing goes home between toolpaths
+        assert!(!text.contains("Z-50."), "{text}");
+        assert_eq!(text.matches("G0 X16.\nM9\n").count(), 14, "{text}");
+        // the bar first, with the tool still clear of it, then the tool
+        assert!(text.contains("G0 Z12.8333 M8\nG0 X13.\nG1 X8. F0.25\nG1 Z26.6667\n"), "{text}");
+        // it is the same part: as much comes off as on a fixed headstock, to the same sizes
+        let fixed = {
+            let mut f = j.clone();
+            f.turn.as_mut().unwrap().swiss.on = false;
+            post(&f)
+        };
+        let (a, b) = (check(&fixed.text), check(text));
+        let far = |an: &crate::gcode::Analysis| an.segments.iter().filter(|s| s.kind != MoveKind::Rapid).map(|s| s.from[0].min(s.to[0])).fold(f64::MAX, f64::min);
+        assert!((far(&a) - far(&b)).abs() < 1e-6, "{} {}", far(&a), far(&b));
+        let least = |an: &crate::gcode::Analysis, z: f64| an.segments.iter().filter(|s| s.kind != MoveKind::Rapid && s.from[0].min(s.to[0]) <= z && s.from[0].max(s.to[0]) >= z && (s.from[0] - s.to[0]).abs() > 1.0).map(|s| s.to[2].abs().min(s.from[2].abs())).fold(f64::MAX, f64::min);
+        for z in [-5.0, -20.0, -28.0, -45.0, -70.0] {
+            assert!((least(&a, z) - least(&b, z)).abs() < 2e-3, "at {z}: {} {}", least(&a, z), least(&b, z));
+        }
+        // ---- told not to, each toolpath runs the whole length on its own: the roughing then goes back to the
+        // front for every pass, which is said ----
+        j.turn.as_mut().unwrap().swiss.stretches = false;
+        let p = post(&j);
+        assert!(!p.text.contains("MM ALONG )"));
+        assert!(p.notes.iter().any(|n| n.starts_with("Swiss: Rough turn draws 29.9 mm of turned bar back into the guide bushing to get to where it cuts")), "{:?}", p.notes);
+        // a roughing toolpath on its own still works in stretches
+        let t = j.turn.as_mut().unwrap();
+        t.swiss.stretches = true;
+        t.ops.remove(2);
+        let p = post(&j);
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        // (straight on from one stretch to the next: out clear of the bar, and down at a feed where the next begins)
+        assert!(p.text.contains("G1 X7.4 Z12.8333\nG0 X13.\nG1 X8.\nG1 Z26.6667\n"), "{}", p.text);
+    }
+
+    #[test]
+    fn a_sliding_headstock_toolpath_can_begin_part_of_the_way_along() {
+        // the front 20 mm turned and threaded while it is still close to the bushing, then the rest
+        let mut j = pin(&[TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::Thread, TurnKind::Rough, TurnKind::Finish, TurnKind::PartOff]);
+        let t = j.turn.as_mut().unwrap();
+        (t.ops[1].length, t.ops[2].length) = (20.0, 20.0);
+        (t.ops[4].start, t.ops[5].start) = (20.0, 20.0);
+        t.swiss.back_max = 25.0;
+        let p = post(&j);
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        check(&p.text);
+        // the second roughing comes down at a feed just in front of where it begins, and the finishing where the first stopped
+        assert!(p.text.contains("( ROUGH TURN, 20 TO 40 MM ALONG )\nT0101\nG50 S3000\nG96 S200 M3\nG0 Z19.5 M8\nG0 X13.\nG1 X8. F0.25\nG1 Z29.9\n"), "{}", p.text);
+        assert!(p.text.contains("( FINISH TURN, 20 TO 39.8 MM ALONG )\nT0202\nG50 S3000\nG96 S250 M3\nG0 Z20. M8\nG0 X13.\nG1 X6. F0.1\nG1 Z30.\n"), "{}", p.text);
+        // threading goes back to the front for every pass: with less allowed, that is said
+        j.turn.as_mut().unwrap().swiss.back_max = 15.0;
+        let notes = post(&j).notes;
+        assert!(notes.iter().any(|n| n.starts_with("Swiss: Thread draws 20.0 mm of turned bar back into the guide bushing to get to where it cuts: more than the 15 mm allowed")), "{notes:?}");
+        // threaded last, the whole of the part would be drawn back
+        let t = j.turn.as_mut().unwrap();
+        let thread = t.ops.remove(3);
+        t.ops.insert(5, thread);
+        let notes = post(&j).notes;
+        assert!(notes.iter().any(|n| n.starts_with("Swiss: Thread draws 80.0 mm of turned bar back")), "{notes:?}");
+        // where a toolpath begins is a sliding headstock's setting: a fixed headstock's program takes no notice of it
+        let t = j.turn.as_mut().unwrap();
+        t.swiss.on = false;
+        let with = post(&j).text;
+        let t = j.turn.as_mut().unwrap();
+        (t.ops[3].start, t.ops[4].start) = (0.0, 0.0);
+        assert_eq!(with, post(&j).text);
+    }
+
+    #[test]
+    fn a_sliding_headstock_runs_part_after_part() {
+        let mut j = pin(&[TurnKind::BarFeed, TurnKind::Face, TurnKind::Finish, TurnKind::PartOff]);
+        // ---- once through: the tools sent home at each end ----
+        let p = post(&j);
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        assert!(p.text.contains("G21 G18 G40 G97 G99\nG28 U0.\n") && p.text.ends_with("M9\nM5\nG28 U0.\nM30\n%\n"), "{}", p.text);
+        // the cut-off blade is the bar's stop: across the end of the bar, the collet opened, the headstock back to
+        // where the next piece begins with its millimetre to face off, and the collet closed. No stop of its own
+        assert!(p.text.contains("T0606\nG0 X-1.\nM11\nG4 P0.5\nG0 Z-1.\nM10\nG4 P0.5\nG0 X16.\n"), "{}", p.text);
+        assert!(!p.text.contains("BAR STOP") && !p.text.contains("T2222"), "{}", p.text);
+        check(&p.text);
+        // ---- round again: no going home, the blade left across the end of the bar, and M99 ----
+        j.turn.as_mut().unwrap().swiss.again = true;
+        let p = post(&j);
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        assert!(!p.text.contains("G28") && !p.text.contains("M30"), "{}", p.text);
+        assert!(p.text.ends_with("G0 Z83. M8\nG0 X16.\nG1 X-1. F0.05\nM9\nM99\n%\n"), "{}", p.text);
+        let a = check(&p.text);
+        assert!(a.diagnostics.iter().all(|d| !d.message.contains("M99")), "{:?}", a.diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>());
+        // it needs something to feed the bar on, and something to part the piece off
+        let t = j.turn.as_mut().unwrap();
+        t.ops[0].enabled = false;
+        assert!(post(&j).notes.iter().any(|n| n.contains("nothing feeds the bar on")));
+        let t = j.turn.as_mut().unwrap();
+        t.ops[0].enabled = true;
+        t.ops[3].enabled = false;
+        let notes = post(&j).notes;
+        assert!(notes.iter().any(|n| n.contains("nothing parts this one off")) && notes.iter().any(|n| n.contains("there is no Part off toolpath, whose blade is the stop")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_sliding_headstock_hands_over_to_its_sub_spindle() {
+        let kinds = [TurnKind::Face, TurnKind::Finish, TurnKind::SubPickup, TurnKind::PartOff, TurnKind::SubReturn, TurnKind::Face, TurnKind::Drill, TurnKind::MainSpindle];
+        let j = pin(&kinds);
+        let p = post(&j);
+        let text = &p.text;
+        assert!(!p.notes.iter().any(|n| n.starts_with("Swiss:")), "{:?}", p.notes);
+        // the sub-spindle set turning in step, brought up and closed on the part; the part cut off; the sub-spindle
+        // back with it and on its own again; the back worked; the part put out
+        let order: Vec<usize> = ["M111\nG199\n", "G1 B-300. F500.\nM110\n", "( PART OFF )", "G0 B0.\nG198\nG14\n", "( BACK FACE AT Z-80. )", "( DRILL )", "M5\nM0 ( TAKE THE FINISHED PART OUT OF THE SUB-SPINDLE )\nG15\n"].iter().map(|w| text.find(w).unwrap_or_else(|| panic!("no {w:?} in\n{text}"))).collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}\n{text}");
+        // the spindles are not stopped for it: the part is taken hold of turning
+        let between = &text[text.find("( SUB-SPINDLE PICK UP )").unwrap()..text.find("( PART OFF )").unwrap()];
+        assert!(!between.contains("M5\n"), "{between}");
+        // at the sub-spindle too, Z+ brings more of the part on to the tool: the drill goes in to Z20, and tools
+        // there go right away between toolpaths, as nothing holds them to a bushing
+        let back = &text[text.find("G14\n").unwrap()..];
+        assert!(back.contains("G0 X0. Z-2.5 M8\nG1 Z4.5 F0.12\n") && back.contains("G1 Z20.\n") && back.contains("G0 X62. Z-50.\n"), "{back}");
+        // the simulator draws that work on the back end of the part, where a fixed headstock's program has it
+        let fixed = {
+            let mut f = j.clone();
+            f.turn.as_mut().unwrap().swiss.on = false;
+            post(&f)
+        };
+        let drilled = |text: &str| {
+            let a = check(text);
+            let from = text.lines().position(|l| l == "( DRILL )").unwrap();
+            let cuts: Vec<f64> = a.segments.iter().filter(|s| s.kind != MoveKind::Rapid && s.line > from).flat_map(|s| [s.from[0], s.to[0]]).collect();
+            (cuts.iter().copied().fold(f64::MAX, f64::min), cuts.iter().copied().fold(f64::MIN, f64::max))
+        };
+        let (a, b) = (drilled(&fixed.text), drilled(text));
+        assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6 && (b.0 + 80.0).abs() < 3.0 && (b.1 + 60.0).abs() < 1e-6, "{a:?} {b:?}");
+        // the machine's own code for putting the part out
+        let mut j = j;
+        j.turn.as_mut().unwrap().sub_eject = "M17".into();
+        assert!(post(&j).text.contains("M5\nM17\nG15\n"));
+    }
+
+    #[test]
+    fn a_sliding_headstock_with_two_channels_cuts_at_both_spindles_at_once() {
+        use crate::gcode::Severity;
+        let kinds = [TurnKind::BarFeed, TurnKind::Face, TurnKind::Finish, TurnKind::SubPickup, TurnKind::PartOff, TurnKind::SubReturn, TurnKind::Face, TurnKind::Drill, TurnKind::MainSpindle];
+        let mut j = pin(&kinds);
+        let one = post(&j);
+        j.turn.as_mut().unwrap().swiss.channels = true;
+        let p = post(&j);
+        // ---- the back is faced by the tool that faces the front: with both channels running it cannot be in both ----
+        assert_eq!(p.notes.iter().filter(|n| n.starts_with("Swiss:")).collect::<Vec<_>>(), ["Swiss: in two channels T01 is called at both spindles, and each channel calls its tools while the other is cutting: give the sub-spindle's toolpaths stations of their own"]);
+        assert!(!one.notes.iter().any(|n| n.contains("called at both spindles")), "{:?}", one.notes);
+        {
+            let t = j.turn.as_mut().unwrap();
+            t.ops[6].tool = 7;
+            assert!(!post(&j).notes.iter().any(|n| n.starts_with("Swiss:")));
+            j.turn.as_mut().unwrap().ops[6].tool = 1;
+        }
+        // ---- the program's name and remarks, then the main spindle's channel, then the sub-spindle's ----
+        let (first, second) = p.text.split_once("\n$2\n").unwrap_or_else(|| panic!("{}", p.text));
+        assert!(first.contains("(T0505 10MM DRILL)\n$1\nG21 G18 G40 G97 G99\nG28 U0.\n( TOOLPATH 1: BAR FEED )"), "{first}");
+        // (nothing of the sub-spindle's in the first, nothing of the main spindle's in the second, and no swapping
+        // of spindles in either: each channel has its own)
+        for code in ["M111", "M110", "G199", "G198", "G14", "G15", "( DRILL )", "BACK FACE", " B-", "G0 B"] {
+            assert!(!first.contains(code), "{code} in the first channel:\n{first}");
+        }
+        for code in ["( PART OFF )", "( BAR FEED )", "M11\n", "G14", "G15", " B-", "G0 B"] {
+            assert!(!second.contains(code), "{code} in the second channel:\n{second}");
+        }
+        // ---- the first: its tools clear, waits until the sub-spindle is ready and until it has hold, parts off,
+        // says so, and waits at the end for the second to have done ----
+        let order: Vec<usize> = ["( SUB-SPINDLE PICK UP )\nG0 X16.\n!2L1\n!2L2\n", "( PART OFF )", "G1 X-1. F0.05\n", "!2L3\n", "!2L4\nM5\nG28 U0.\nM30"].iter().map(|w| first.find(w).unwrap_or_else(|| panic!("no {w:?} in\n{first}"))).collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}\n{first}");
+        // ---- the second: waits for the first, takes hold on its own slide with the spindles in step, says so, waits
+        // for the part to be cut off, goes right back with it, and works the back of it ----
+        assert!(second.starts_with("G21 G18 G40 G97 G99\n( SUB-SPINDLE PICK UP )\n!1L1\nM111\nG199\nG98\nG0 Z-290.\nG1 Z-300. F500.\nM110\nG99\n!1L2\n( SUB-SPINDLE TAKE OVER )\n!1L3\nG53 G0 Z0.\nG198\n( BACK FACE AT Z-80. )\n"), "{second}");
+        assert!(second.contains("( DRILL )\nT0505\nG97 S1200 M3\nG0 X0. Z-2.5 M8\nG1 Z4.5 F0.12\n"), "{second}");
+        assert!(second.ends_with("M5\nM0 ( TAKE THE FINISHED PART OUT OF THE SUB-SPINDLE )\n!1L4\nM5\nG28 U0. W0.\nM30\n%\n"), "{second}");
+        // (every wait in one channel has its fellow in the other)
+        let waits = |text: &str, mark: &str| -> Vec<String> { text.lines().filter_map(|l| l.strip_prefix(mark)).map(String::from).collect() };
+        assert_eq!(waits(first, "!2L"), vec!["1", "2", "3", "4"]);
+        assert_eq!(waits(second, "!1L"), vec!["1", "2", "3", "4"]);
+        // ---- it reads clean, and cuts what the same job in one channel cuts, at the same places on the part ----
+        let (a, b) = (check(&p.text), check(&one.text));
+        assert!(a.diagnostics.iter().all(|d| d.severity != Severity::Warning), "{:?}", a.diagnostics.iter().map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+        let cuts = |a: &crate::gcode::Analysis| -> Vec<([f64; 3], [f64; 3])> { a.segments.iter().filter(|s| s.kind != MoveKind::Rapid).map(|s| (s.from, s.to)).collect() };
+        let (a, b) = (cuts(&a), cuts(&b));
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((0..3).all(|k| (x.0[k] - y.0[k]).abs() < 1e-6 && (x.1[k] - y.1[k]).abs() < 1e-6), "{x:?} {y:?}");
+        }
+        // (the drill is in the back end of the part, 60 to 80 mm along)
+        assert!(a.iter().any(|s| (s.1[0] + 60.0).abs() < 1e-6 && s.1[2].abs() < 1e-6), "{a:?}");
+        // ---- run again for the next part: each channel goes round on its own, with no wait at the end, so the
+        // first is on with the next part while the second is still at the back of this one ----
+        j.turn.as_mut().unwrap().swiss.again = true;
+        let p = post(&j);
+        let (first, second) = p.text.split_once("\n$2\n").unwrap();
+        assert!(first.ends_with("!2L3\nM99") && second.ends_with("M0 ( TAKE THE FINISHED PART OUT OF THE SUB-SPINDLE )\nM99\n%\n"), "{}", p.text);
+        assert_eq!((waits(first, "!2L").len(), waits(second, "!1L").len()), (3, 3));
+        assert!(check(&p.text).diagnostics.iter().all(|d| d.severity != Severity::Warning));
+        // ---- a control that has other words for it ----
+        {
+            let t = j.turn.as_mut().unwrap();
+            (t.ch1_head, t.ch2_head, t.ch1_wait, t.ch2_wait, t.ch2_slide) = ("( PATH 1 )".into(), "( PATH 2 )".into(), "M{n}".into(), "M{n}".into(), "A".into());
+            t.swiss.wait_from = 500;
+        }
+        let p = post(&j);
+        let (first, second) = p.text.split_once("\n( PATH 2 )\n").unwrap_or_else(|| panic!("{}", p.text));
+        assert!(first.contains("\n( PATH 1 )\nG21") && first.contains("G0 X16.\nM500\nM501\n") && first.ends_with("M502\nM99"), "{first}");
+        assert!(second.contains("( SUB-SPINDLE PICK UP )\nM500\n") && second.contains("G0 A-290.\nG1 A-300. F500.\nM110\nG99\nM501\n") && second.contains("M502\nG53 G0 A0.\n"), "{second}");
+        // ---- nothing handed over: there is nothing for a second channel, and it is said ----
+        let mut j = pin(&[TurnKind::Face, TurnKind::Finish, TurnKind::PartOff]);
+        j.turn.as_mut().unwrap().swiss.channels = true;
+        let p = post(&j);
+        assert!(!p.text.contains("$1") && !p.text.contains("$2"));
+        assert!(p.notes.iter().any(|n| n.starts_with("Swiss: the program is to be in two channels, but nothing is handed over to the sub-spindle")), "{:?}", p.notes);
+    }
+
+    #[test]
+    fn a_sliding_headstock_can_run_without_its_bushing() {
+        // a groove cut after the bar has been fed right out: with the bushing fitted, 80 mm of turned bar would go back in
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[40.0, 0.0], [40.0, 5.0], [30.0, 5.0], [30.0, 3.5], [27.0, 3.5], [27.0, 5.0], [0.0, 5.0], [0.0, 0.0]], closed: false });
+        let mut j = Job { geometry: g, ..Default::default() };
+        let mut t = TurnJob::default();
+        t.rebuild(&j.geometry);
+        t.swiss.on = true;
+        t.ops = [TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::Groove, TurnKind::PartOff].iter().map(|k| TurnOp::new(*k)).collect();
+        j.turn = Some(t);
+        let notes = post(&j).notes;
+        assert!(notes.iter().any(|n| n.starts_with("Swiss: Groove") && n.contains("guide bushing")), "{notes:?}");
+        // left out, the collet holds the bar as a chuck would: it may go back and forth, and nothing is worked in stretches
+        let t = j.turn.as_mut().unwrap();
+        t.swiss.bushing = false;
+        t.swiss.out_max = 4.0;
+        let p = post(&j);
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        assert!(!p.text.contains("MM ALONG )") && p.text.contains("NO GUIDE BUSHING") && p.text.contains("( SWISS: Z+ FEEDS THE BAR OUT"), "{}", p.text);
+        check(&p.text);
+        // but the bar is held only at the collet: 43 mm out of it is more than three times its 12 mm
+        j.turn.as_mut().unwrap().swiss.out_max = 3.0;
+        let notes = post(&j).notes;
+        assert!(notes.iter().any(|n| n.starts_with("Swiss: Part off cuts 43.0 mm out from the collet with no guide bushing to hold the bar there: more than 3 times its 12 mm diameter")), "{notes:?}");
+    }
+
+    /// A long stepped pin, longer than a sliding headstock travels: 6 mm for 150, 8 mm for 150, 10 mm for 50.
+    fn long_pin(kinds: &[TurnKind]) -> Job {
+        let mut g = Geometry::default();
+        g.chains.push(Chain { pts: vec![[350.0, 0.0], [350.0, 3.0], [200.0, 3.0], [200.0, 4.0], [50.0, 4.0], [50.0, 5.0], [0.0, 5.0], [0.0, 0.0]], closed: false });
+        let mut j = Job { geometry: g, ..Default::default() };
+        let mut t = TurnJob::default();
+        t.rebuild(&j.geometry);
+        t.swiss.on = true;
+        t.ops = kinds.iter().map(|k| TurnOp::new(*k)).collect();
+        j.turn = Some(t);
+        j
+    }
+
+    #[test]
+    fn the_setup_sheet_times_a_sliding_headstocks_toolpaths_wherever_their_lines_are() {
+        // each toolpath's time is all of its stretches, and they add up to most of the run and to no more than it
+        let told = |j: &Job, n: usize| {
+            let whole = check(&post(j).text).stats.time;
+            let each = crate::cam::output::lathe_times(j);
+            assert_eq!(each.len(), n, "{each:?}");
+            assert!(each.iter().all(|t| *t > 0.2), "{each:?}");
+            let sum: f64 = each.iter().sum();
+            // (the sheet's list is to a thousandth of a second each)
+            assert!(sum <= whole + 0.01 && sum > 0.8 * whole, "{sum} of {whole}: {each:?}");
+            each
+        };
+        // ---- a stretch at a time: roughing and finishing take their turns ----
+        let mut j = pin(&[TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::PartOff]);
+        let each = told(&j, 4);
+        // (roughing a 10 mm bar to 6 and 8 mm over 80 mm takes far longer than the face or parting off)
+        assert!(each[1] > each[0] && each[1] > each[3], "{each:?}");
+        // ---- the same whether the remarks are in the program or not, and with a post of one's own ----
+        j.post.info = true;
+        assert_eq!(told(&j, 4), each);
+        j.post.info = false;
+        j.post_edit.start = "( MY SHOP )\nG4 X1.".into();
+        assert_eq!(crate::cam::output::lathe_times(&j), each);
+        j.post_edit = Default::default();
+        // ---- on a fixed headstock the same toolpaths are timed as they were ----
+        let mut fixed = j.clone();
+        fixed.turn.as_mut().unwrap().swiss.on = false;
+        let plain = crate::cam::output::lathe_times(&fixed);
+        assert_eq!(plain.len(), 4);
+        // ---- a long part, re-gripped: the re-grip is no toolpath's time, and the sheet says what it needs ----
+        let mut j = long_pin(&[TurnKind::BarFeed, TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::PartOff]);
+        j.turn.as_mut().unwrap().swiss.regrip = true;
+        let html = crate::cam::output::setup_sheet(&j);
+        assert!(html.contains("the bar re-gripped once (only the guide bushing holds it still while the collet is open)"), "{html}");
+        assert!(!html.contains("two channels"));
+        told(&j, 4);
+        j.turn.as_mut().unwrap().swiss.stroke = 90.0;
+        j.turn.as_mut().unwrap().regrip_hold = "M68".into();
+        let html = crate::cam::output::setup_sheet(&j);
+        assert!(html.contains("the bar re-gripped 4 times (M68 holds it still while the collet is open)"), "{html}");
+        told(&j, 4);
+        // ---- two channels: the sub-spindle's toolpaths are timed from the second channel ----
+        let mut j = pin(&[TurnKind::BarFeed, TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::SubPickup, TurnKind::PartOff, TurnKind::SubReturn, TurnKind::Face, TurnKind::MainSpindle]);
+        let one = crate::cam::output::lathe_times(&j);
+        j.turn.as_mut().unwrap().swiss.channels = true;
+        let html = crate::cam::output::setup_sheet(&j);
+        assert!(html.contains("two channels, the sub-spindle&#39;s work in the second") || html.contains("two channels, the sub-spindle's work in the second"), "{html}");
+        let two = crate::cam::output::lathe_times(&j);
+        assert_eq!(two.len(), one.len());
+        // (the cuts are the same in one channel or two: only the moves to and from them differ)
+        for (a, b) in one.iter().zip(&two) {
+            assert!((a - b).abs() < 0.25 * a.max(*b) + 1.0, "{one:?} against {two:?}");
+        }
+        assert!(two.iter().all(|t| *t > 0.2), "{two:?}");
+    }
+
+    #[test]
+    fn a_sliding_headstock_re_grips_the_bar_for_a_long_part() {
+        // every Z the main spindle's lines name is within the headstock's travel
+        let within = |text: &str, stroke: f64| z_words(text).iter().all(|(_, z)| *z >= -3.0 - 1e-9 && *z <= stroke + 1e-9);
+        let cuts = |text: &str| -> Vec<([f64; 3], [f64; 3])> { check(text).segments.iter().filter(|s| s.kind != crate::gcode::interp::MoveKind::Rapid).map(|s| (s.from, s.to)).collect() };
+        // ---- a 350 mm pin on a headstock that travels 200: without re-gripping it cannot be made, and is told so ----
+        let mut j = long_pin(&[TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::PartOff]);
+        let p = post(&j);
+        assert!(p.notes.iter().any(|n| n.contains("further than the headstock's 200 mm of travel: turn on Re-grip the bar")), "{:?}", p.notes);
+        assert!(!p.text.contains("RE-GRIP"));
+        // ---- re-gripped: once, when the next stretch would take the headstock past its travel ----
+        j.turn.as_mut().unwrap().swiss.regrip = true;
+        let p = post(&j);
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        assert_eq!(p.text.matches("( RE-GRIP THE BAR").count(), 1, "{}", p.text);
+        // (the tools clear, the bar out to where the next stretch begins, the collet open, the headstock back to where
+        // it can still draw the bar back as far as it may, the collet closed: and Z is 180.5 less from there)
+        let block = "( FINISH TURN, 181.8 TO 195.8 MM ALONG )";
+        let at = p.text.find("( RE-GRIP THE BAR").unwrap();
+        assert!(p.text[..at].contains(block) && !p.text[at..].contains(block));
+        assert!(p.text[at..].starts_with("( RE-GRIP THE BAR: THE COLLET LETS GO OF IT, AND THE HEADSTOCK GOES BACK ALONG IT TO TAKE A NEW HOLD )\nG0 X16.\nG0 Z195.5\nM11\nG4 P0.5\n( RE-GRIPPED: FROM HERE Z IS 180.5 LESS THAN THE LENGTH ALONG THE PART )\nG0 Z15.\nM10\nG4 P0.5\n"), "{}", &p.text[at..at + 400]);
+        assert!(within(&p.text, 200.0), "{}", p.text);
+        // (the stretch after it: 196 to 210 mm along is Z15.5 to Z29.5 now)
+        assert!(p.text[at..].contains("( ROUGH TURN, 196 TO 210 MM ALONG )\nT0101\nG50 S3000\nG96 S200 M3\nG0 Z15. M8\nG0 X13.\nG1 X8.4 F0.25\nG1 Z29.5\n"), "{}", &p.text[at..at + 900]);
+        // (and the part is parted off 353 mm along: Z172.5)
+        assert!(p.text.trim_end().ends_with("G0 Z172.5 M8\nG0 X16.\nG1 X-1. F0.05\nG0 X16.\nM9\nM5\nG28 U0.\nM30\n%"), "{}", &p.text[p.text.len() - 200..]);
+        // ---- what it cuts is what a headstock that travelled far enough would cut, to the last move ----
+        let mut far = j.clone();
+        far.turn.as_mut().unwrap().swiss.stroke = 1000.0;
+        let whole = post(&far);
+        assert!(whole.notes.is_empty() && !whole.text.contains("RE-GRIP"), "{:?}", whole.notes);
+        let (a, b) = (cuts(&p.text), cuts(&whole.text));
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((0..3).all(|k| (x.0[k] - y.0[k]).abs() < 1e-6 && (x.1[k] - y.1[k]).abs() < 1e-6), "{x:?} {y:?}");
+        }
+        assert!((check(&p.text).stats.cut_bounds.unwrap().0[0] + 353.0).abs() < 1e-6);
+        // ---- what holds the bar still while the collet is open, where the bushing is not to be left to ----
+        {
+            let t = j.turn.as_mut().unwrap();
+            (t.regrip_hold, t.regrip_free) = ("M78".into(), "M79".into());
+        }
+        let p = post(&j);
+        assert!(p.text.contains("G0 Z195.5\nM78\nM11\nG4 P0.5\n( RE-GRIPPED: FROM HERE Z IS 180.5 LESS THAN THE LENGTH ALONG THE PART )\nG0 Z15.\nM10\nG4 P0.5\nM79\n"), "{}", p.text);
+        // ---- a shorter travel: as many new holds as the part needs ----
+        j.turn.as_mut().unwrap().swiss.stroke = 90.0;
+        let p = post(&j);
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        assert_eq!(p.text.matches("( RE-GRIPPED: ").count(), 4, "{}", p.text);
+        assert!(within(&p.text, 90.0));
+        assert_eq!(cuts(&p.text).len(), b.len());
+        j.turn.as_mut().unwrap().swiss.stroke = 200.0;
+        // ---- a finishing toolpath on its own, and a roughing one on its own: a stretch at a time too ----
+        for kind in [TurnKind::Finish, TurnKind::Rough] {
+            let mut j = long_pin(&[TurnKind::Face, kind, TurnKind::PartOff]);
+            j.turn.as_mut().unwrap().swiss.regrip = true;
+            let p = post(&j);
+            assert!(p.notes.is_empty(), "{kind:?}: {:?}", p.notes);
+            assert_eq!(p.text.matches("( RE-GRIPPED: ").count(), 1, "{kind:?}");
+            assert!(within(&p.text, 200.0), "{kind:?}");
+            // (and the 8 mm diameter is cut all the way to where the bar is left as it came, 300 mm along)
+            let a = check(&p.text);
+            let r = if kind == TurnKind::Finish { 4.0 } else { 4.2 };
+            assert!(a.segments.iter().any(|s| s.kind != crate::gcode::interp::MoveKind::Rapid && (s.to[2] - r).abs() < 1e-3 && s.to[0] < -299.0), "{kind:?}");
+            // (without stretches there is nowhere to take a new hold, and it is told so)
+            j.turn.as_mut().unwrap().swiss.stretches = false;
+            let p = post(&j);
+            assert!(p.notes.iter().any(|n| n.contains("further than its 200 mm of travel") && n.contains("Turn on Rough and finish a stretch at a time")), "{kind:?}: {:?}", p.notes);
+        }
+        // ---- work at the front of the part once the hold is further back: the headstock cannot reach it ----
+        let mut j = long_pin(&[TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::Thread, TurnKind::PartOff]);
+        {
+            let t = j.turn.as_mut().unwrap();
+            t.swiss.regrip = true;
+            (t.ops[3].thread_from, t.ops[3].thread_to, t.ops[3].pitch) = (0.0, -15.0, 1.0);
+        }
+        let p = post(&j);
+        assert!(p.notes.iter().any(|n| n.starts_with("Swiss: Thread works nearer the front of the part than the headstock can reach once the bar has been re-gripped")), "{:?}", p.notes);
+        // ---- with no bushing the collet is all that holds the bar: it is not let go of ----
+        let mut j = long_pin(&[TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::PartOff]);
+        {
+            let t = j.turn.as_mut().unwrap();
+            (t.swiss.regrip, t.swiss.bushing) = (true, false);
+        }
+        assert!(!post(&j).text.contains("RE-GRIP"));
+    }
+
+    #[test]
+    fn tools_take_their_places_on_a_gang() {
+        let mut j = pin(&[TurnKind::Face, TurnKind::Drill, TurnKind::Rough, TurnKind::Finish, TurnKind::CrossDrill, TurnKind::SubPickup, TurnKind::PartOff, TurnKind::SubReturn, TurnKind::Drill, TurnKind::MainSpindle]);
+        // as the toolpaths come: T1 faces and roughs, T2 finishes, T5 drills, T10 is the driven drill, T6 parts off
+        assert!(!post(&j).notes.iter().any(|n| n.contains("gang")));
+        j.turn.as_mut().unwrap().swiss.gang_on = true;
+        let notes = post(&j).notes;
+        assert!(notes.iter().any(|n| n == "Swiss: Drill is given T05, which is not one of the gang's positions for tools that work on the end of the bar: T11 to T14. Number the tools for the gang, or change the station"), "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with("Swiss: Cross drill is given T10, which is not one of the gang's positions for driven tools: T21 to T24")), "{notes:?}");
+        assert_eq!(notes.iter().filter(|n| n.contains("gang")).count(), 2, "{notes:?}");
+        // numbered for the gang: each row filled in the order its tools are first used, and toolpaths that shared a tool still do
+        let t = j.turn.as_mut().unwrap();
+        assert!(gang_renumber(t).is_empty());
+        assert_eq!(t.ops.iter().map(|o| o.tool).collect::<Vec<_>>(), [1, 11, 1, 2, 21, 0, 3, 0, 31, 0].iter().zip(&t.ops).map(|(n, o)| if *n == 0 { o.tool } else { *n }).collect::<Vec<_>>());
+        let p = post(&j);
+        assert!(!p.notes.iter().any(|n| n.contains("gang")), "{:?}", p.notes);
+        assert!(p.text.contains("(T1111 10MM DRILL)") && p.text.contains("(T3131 10MM DRILL)") && p.text.contains("(T0303 3MM PART OFF BLADE)"), "{}", p.text);
+        // a row too short for its tools: the ones that fit are placed, and the rest are named
+        let t = j.turn.as_mut().unwrap();
+        t.swiss.gang[0] = (1, 2);
+        let left = gang_renumber(t);
+        assert_eq!(left, ["Swiss: there are more turning tools than the gang has positions for (T01 to T02): Part off keeps T03"]);
+        assert!(post(&j).notes.iter().any(|n| n.starts_with("Swiss: Part off is given T03, which is not one of the gang's positions for turning tools: T01 to T02")));
+    }
+
+    /// The sample program for a sliding headstock is what this job posts: a pin turned at the front, threaded
+    /// there, turned behind that and cut off, part after part. (Run with BICAM_WRITE_SAMPLES set to write it again.)
+    #[test]
+    fn the_sliding_headstock_samples_are_what_their_jobs_post() {
+        // ---- a pin, made part after part ----
+        let mut pin_job = pin(&[TurnKind::BarFeed, TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::Thread, TurnKind::Rough, TurnKind::Finish, TurnKind::PartOff]);
+        pin_job.name = "SWISS PIN".into();
+        {
+            let t = pin_job.turn.as_mut().unwrap();
+            // (the bar is the part's biggest diameter, as it is on these lathes: that much of it is left as it came)
+            t.bar = 10.0;
+            t.rebuild(&pin_job.geometry);
+            t.swiss.again = true;
+            t.swiss.back_max = 25.0;
+            (t.ops[2].length, t.ops[3].length) = (20.0, 20.0);
+            t.ops[4].pitch = 1.0;
+            (t.ops[5].start, t.ops[6].start) = (20.0, 20.0);
+            (t.ops[5].length, t.ops[6].length) = (60.0, 60.0);
+        }
+        // ---- a shaft longer than the headstock travels: the bar is re-gripped part of the way along it ----
+        let mut shaft_job = long_pin(&[TurnKind::BarFeed, TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::PartOff]);
+        shaft_job.name = "SWISS LONG SHAFT".into();
+        shaft_job.program = 1001;
+        {
+            let t = shaft_job.turn.as_mut().unwrap();
+            t.bar = 10.0;
+            t.rebuild(&shaft_job.geometry);
+            (t.swiss.again, t.swiss.regrip) = (true, true);
+            t.swiss.back_max = 25.0;
+        }
+        // ---- a pin whose back end is faced and drilled at the sub-spindle, in a second channel, while the front
+        // of the next is turned in the first ----
+        let mut both_job = pin(&[TurnKind::BarFeed, TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::SubPickup, TurnKind::PartOff, TurnKind::SubReturn, TurnKind::Face, TurnKind::Drill, TurnKind::MainSpindle]);
+        both_job.name = "SWISS TWO CHANNELS".into();
+        both_job.program = 1002;
+        {
+            let t = both_job.turn.as_mut().unwrap();
+            t.bar = 10.0;
+            t.rebuild(&both_job.geometry);
+            (t.swiss.again, t.swiss.channels) = (true, true);
+            t.swiss.back_max = 25.0;
+            (t.ops[8].width, t.ops[8].depth) = (4.0, 12.0);
+            t.ops[8].tool_name = "4MM DRILL".into();
+            // (each channel has tools of its own: the gang's rows give the sub-spindle's theirs)
+            t.swiss.gang_on = true;
+            assert!(gang_renumber(t).is_empty());
+        }
+        for (file, j) in [("swiss_pin.nc", pin_job), ("swiss_long_shaft.nc", shaft_job), ("swiss_two_channels.nc", both_job)] {
+            let p = post(&j);
+            assert!(p.notes.is_empty(), "{file}: {:?}", p.notes);
+            let a = check(&p.text);
+            assert!(a.diagnostics.iter().all(|d| d.severity != crate::gcode::Severity::Warning), "{file}: {:?}", a.diagnostics.iter().map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
+            let path = format!("{}/samples/{}", env!("CARGO_MANIFEST_DIR"), file);
+            if std::env::var_os("BICAM_WRITE_SAMPLES").is_some() {
+                std::fs::write(&path, &p.text).unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n"), p.text, "samples/{file} is not what the job posts: run this test with BICAM_WRITE_SAMPLES set");
+        }
+    }
+
+    /// A pin for a Citizen Cincom M32: turned at the gang tool post, picked off, and faced and drilled
+    /// on its back end at the back spindle.
+    fn citizen_pin() -> Job {
+        let mut j = pin(&[TurnKind::BarFeed, TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::SubPickup, TurnKind::PartOff, TurnKind::SubReturn, TurnKind::Face, TurnKind::Drill, TurnKind::MainSpindle]);
+        j.name = "CITIZEN M32 PIN".into();
+        j.program = 1003;
+        let t = j.turn.as_mut().unwrap();
+        t.bar = 10.0;
+        t.rebuild(&j.geometry);
+        t.set_make(1);
+        t.swiss.back_max = 25.0;
+        (t.ops[8].width, t.ops[8].depth) = (4.0, 12.0);
+        t.ops[8].tool_name = "4MM DRILL".into();
+        assert!(gang_renumber(t).is_empty());
+        j
+    }
+
+    #[test]
+    fn a_citizen_m32_program_is_in_its_controls_words() {
+        use crate::gcode::Severity;
+        let unproved = "Post: the codes of the Citizen Cincom M32 (type V) post have not been proved on the machine";
+        let j = citizen_pin();
+        let p = post(&j);
+        // ---- it says of every program that its codes have not been proved, and nothing else is wrong ----
+        assert!(p.notes.len() == 1 && p.notes[0].starts_with(unproved), "{:?}", p.notes);
+        let t = &p.text;
+        // ---- whose words they are, the three channels in turn, and the end of each ----
+        assert!(t.contains("O1003 (CITIZEN M32 PIN)\n( SWISS: Z+ FEEDS THE BAR OUT. Z0 IS THE FRONT FACE AT THE TOOLS )\n( POST: CITIZEN CINCOM M32 )\n"), "{t}");
+        let (first, rest) = t.split_once("\n$2\n").unwrap_or_else(|| panic!("{t}"));
+        let (turret, back) = rest.split_once("\n$3\n").unwrap_or_else(|| panic!("{t}"));
+        assert!(first.contains("(T3232 4MM DRILL)\n$1\nG40 G97 G99\n( TOOLPATH 1: BAR FEED )"), "{first}");
+        assert!(first.ends_with("!3L3\nM56\nG999\nN999\nM2\nM99"), "{first}");
+        assert_eq!(turret, "G999\nN999\nM2\nM99");
+        assert!(back.starts_with("G40 G97 G99\n( SUB-SPINDLE PICK UP )\n!1L1\n") && back.ends_with("M25\nM16\nM10\nG4 U0.5\nM11\nG999\nN999\nM2\nM99\n%\n"), "{back}");
+        // ---- the bar fed on against the cut-off blade: the tool called, its offset on the first move, the collet ----
+        assert!(first.contains("T0300\nG0 X-1. T03\nM7\nG4 U0.5\nG0 Z-1.\nM6\nG4 U0.5\nG0 X14.\n"), "{first}");
+        // ---- the spindle by its number, at the turns a minute that give 200 m/min on a 10 mm bar, and coolant ----
+        assert!(first.contains("T0100\nM3 S1=6370\nG0 Z0. T01 M52\n") && first.contains("G0 X14.\nM53\n"), "{first}");
+        // ---- the part handed over: the waits are with the third channel, and the back spindle's own codes ----
+        assert!(first.contains("( SUB-SPINDLE PICK UP )\nG0 X14.\n!3L1\n!3L2\n"), "{first}");
+        assert!(back.contains("!1L1\nM16\nG114.1 H1 D-2\nM77\nG98\nG0 Z-290.\nG1 Z-300. F500.\nM15\nG99\n!1L2\n( SUB-SPINDLE TAKE OVER )\n!1L3\nG53 G0 Z0.\nG113\n( BACK FACE AT Z-80. )\n"), "{back}");
+        assert!(back.contains("T3100\nM23 S2=6370\nG0 X14. Z0. T31 M52\n") && back.contains("T3200\nM23 S2=1200\nG0 X0. Z-2.5 T32 M52\n"), "{back}");
+        // ---- none of a Fanuc or Haas lathe's words are left in it ----
+        for line in t.lines().filter(|l| !l.starts_with('(')) {
+            let words: Vec<&str> = line.split('(').next().unwrap_or("").split_whitespace().collect();
+            assert!(!words.iter().any(|w| matches!(*w, "G28" | "G50" | "G96" | "G21" | "M8" | "M9" | "M30" | "M111" | "M110" | "G199" | "G198" | "G14" | "G15")), "{line}");
+            assert!(!words.iter().any(|w| w.len() == 5 && w.starts_with('T') && w[1..3] == w[3..5]), "{line}");
+            assert!(!words.contains(&"M3") || line.contains("S1="), "{line}");
+        }
+        assert!(!back.split('\n').any(|l| l == "M5" || l.starts_with("M3 ")), "{back}");
+        // ---- BiCAM reads its own program: nothing to say of it, and the cuts are where the same job's are in Haas words ----
+        let a = check(t);
+        assert_eq!(a.diagnostics.iter().filter(|d| d.severity != Severity::Info).map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>(), Vec::new());
+        let cuts = |text: &str| -> Vec<([f64; 3], [f64; 3])> { check(text).segments.iter().filter(|s| s.kind != crate::gcode::interp::MoveKind::Rapid).map(|s| (s.from, s.to)).collect() };
+        let mut plain_words = j.clone();
+        plain_words.turn.as_mut().unwrap().wording = Wording::default();
+        let haas = post(&plain_words);
+        assert!(haas.text.contains("G96 S200 M3") && haas.text.contains("\n$3\n") && !haas.text.contains("POST:"));
+        assert_eq!(cuts(t), cuts(&haas.text));
+        assert!(cuts(t).len() > 40);
+        // ---- the sample is this program ----
+        let path = format!("{}/samples/citizen_m32_pin.nc", env!("CARGO_MANIFEST_DIR"));
+        if std::env::var_os("BICAM_WRITE_SAMPLES").is_some() {
+            std::fs::write(&path, t).unwrap();
+        }
+        assert_eq!(&std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n"), t, "samples/citizen_m32_pin.nc is not what the job posts: run this test with BICAM_WRITE_SAMPLES set");
+        // ---- read against the machine's manual and ticked: the warning goes ----
+        let mut proved = j.clone();
+        proved.turn.as_mut().unwrap().wording.proved = true;
+        assert!(post(&proved).notes.is_empty());
+        // ---- a constant surface speed, where the lathe's words for it have been given ----
+        let mut css = proved.clone();
+        {
+            let w = &mut css.turn.as_mut().unwrap().wording;
+            (w.css[0], w.clamp[0]) = ("G96 S1={s} M3".into(), "G50 S{s}".into());
+        }
+        let c = post(&css).text;
+        assert!(c.contains("T0100\nG50 S8000\nG96 S1=200 M3\nG0 Z0. T01 M52\n") && c.contains("M23 S2=6370"), "{c}");
+        // ---- a tool on the turret, which this post writes no program for, and a driven tool: both are said ----
+        let mut odd = proved.clone();
+        {
+            let t = odd.turn.as_mut().unwrap();
+            t.ops[2].tool = 22;
+            t.ops.insert(4, TurnOp::new(TurnKind::CrossDrill));
+        }
+        let notes = post(&odd).notes;
+        assert!(notes.iter().any(|n| n == "Post: Rough turn is given T22, and T21 to T30 are on a tool post the Citizen Cincom M32 (type V) post does not program: give it a station it does"), "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with("Post: Cross drill is done with a driven tool, and the Citizen Cincom M32 (type V) post has no words for driven tools")), "{notes:?}");
+        // ---- nothing handed over: the three channels are there all the same, two of them with no work ----
+        let mut lone = pin(&[TurnKind::BarFeed, TurnKind::Face, TurnKind::Finish, TurnKind::PartOff]);
+        lone.turn.as_mut().unwrap().set_make(1);
+        // (the tools as they come are not all in the gang's rows, which is said until they are numbered for it)
+        assert!(post(&lone).notes.iter().any(|n| n.starts_with("Swiss: Part off is given T06, which is not one of the gang's positions")));
+        assert!(gang_renumber(lone.turn.as_mut().unwrap()).is_empty());
+        let p = post(&lone);
+        assert!(p.notes.len() == 1 && p.notes[0].starts_with(unproved), "{:?}", p.notes);
+        assert!(p.text.contains("\n$1\nG40 G97 G99\n") && p.text.ends_with("M53\nM56\nG999\nN999\nM2\nM99\n$2\nG999\nN999\nM2\nM99\n$3\nG999\nN999\nM2\nM99\n%\n"), "{}", p.text);
+        assert_eq!(check(&p.text).diagnostics.iter().filter(|d| d.severity != Severity::Info).count(), 0);
+        // ---- handed over but not in channels: said, for the back spindle's work has to be in its own ----
+        let mut flat = proved.clone();
+        flat.turn.as_mut().unwrap().swiss.channels = false;
+        assert!(post(&flat).notes.iter().any(|n| n.contains("the sub-spindle's work is a channel of its own")), "{:?}", post(&flat).notes);
+        // ---- back to a Fanuc or Haas lathe: its own codes again, and the program as it was before ----
+        let mut back_again = j.clone();
+        back_again.turn.as_mut().unwrap().set_make(0);
+        let t = back_again.turn.as_ref().unwrap();
+        assert!(!t.wording.on() && t.chuck_open == "M11" && t.sub_close == "M110" && t.ch2_head == "$2" && t.ch1_wait == "!2L{n}" && t.swiss.gang == Swiss::default().gang);
+        let p = post(&back_again);
+        assert!(p.text.contains("G96 S200 M3") && p.text.contains("\n$2\nG21 G18 G40 G97 G99\n") && !p.text.contains("S1="), "{}", p.text);
+        // ---- a job kept from before there were wordings opens as it was, and one with a wording is kept whole ----
+        let mut old = serde_json::to_value(&back_again).unwrap();
+        old["turn"].as_object_mut().unwrap().remove("wording");
+        assert_eq!(serde_json::from_value::<Job>(old).unwrap().turn.unwrap().wording, Wording::default());
+        let kept: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!(kept.turn.as_ref().unwrap().wording, Wording::citizen_m32());
+        assert_eq!(post(&kept).text, post(&j).text);
+    }
+
+    #[test]
+    fn gang_rows_that_share_positions_give_each_tool_its_own() {
+        // (on the Citizen the gang tool post's driven positions also take sleeves for drills: T11 to T15 for both)
+        let mut j = pin(&[TurnKind::Face, TurnKind::Drill, TurnKind::Finish, TurnKind::CrossDrill, TurnKind::PartOff]);
+        let t = j.turn.as_mut().unwrap();
+        t.set_make(1);
+        assert_eq!(t.swiss.gang[1], t.swiss.gang[2]);
+        assert!(gang_renumber(t).is_empty());
+        let tools: Vec<u32> = t.ops.iter().map(|o| o.tool).collect();
+        assert_eq!(tools, [1, 11, 2, 12, 3]);
     }
 
     fn t_width(j: &Job, k: TurnKind) -> f64 {

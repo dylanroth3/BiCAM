@@ -4,7 +4,7 @@
 //! must be much the same work. Each of these failed before 2026-12-06.
 
 use bicam::cam::{self, Job};
-use bicam::gcode::interp::Options;
+use bicam::gcode::interp::{MoveKind, Options};
 use bicam::gcode::reference::Dialect;
 use bicam::gcode::{analyze_with, Analysis, Checks, Severity};
 
@@ -64,7 +64,7 @@ fn trip(name: &str) -> Trip {
 /// A program's own toolpaths do not collide with, or cut into, the model made from them.
 #[test]
 fn a_recreated_job_finds_no_fault_with_its_own_program() {
-    for name in ["mill.nc", "mastercam.nc", "recreate_example.nc", "grbl.nc", "pallets.nc", "two_offsets.nc", "lathe.nc", "lathe_wrong_order.nc", "mill_turn.nc", "wire_punch.nc", "laser_sheet.nc", "plasma_sheet.nc", "waterjet_sheet.nc", "two_ends.nc", "driven_tools.nc", "camshaft.nc"] {
+    for name in ["mill.nc", "mastercam.nc", "recreate_example.nc", "grbl.nc", "pallets.nc", "two_offsets.nc", "lathe.nc", "lathe_wrong_order.nc", "mill_turn.nc", "wire_punch.nc", "laser_sheet.nc", "plasma_sheet.nc", "waterjet_sheet.nc", "two_ends.nc", "driven_tools.nc", "camshaft.nc", "swiss_pin.nc", "swiss_long_shaft.nc"] {
         let t = trip(name);
         assert!(t.hits.is_empty(), "{name}: collisions in the program as opened: {:?}", t.hits);
         for (posted, again) in t.all() {
@@ -73,6 +73,66 @@ fn a_recreated_job_finds_no_fault_with_its_own_program() {
             assert_eq!(again.count(Severity::Error), 0, "{name}: errors in what is posted again: {:?}", again.diagnostics.iter().filter(|d| d.severity == Severity::Error).map(|d| &d.message).collect::<Vec<_>>());
         }
     }
+}
+
+/// A sliding headstock's program that takes a new hold of its bar part of the way along comes back as a job
+/// for the whole length of the part, set to re-grip, and what it posts again does so too.
+#[test]
+fn a_re_gripped_program_comes_back_whole() {
+    use bicam::cam::turn::TurnKind;
+    let t = trip("swiss_long_shaft.nc");
+    let turn = t.made.job.turn.as_ref().expect("a lathe job");
+    assert!(turn.swiss.on && turn.swiss.again && turn.swiss.regrip, "{:?}", turn.swiss);
+    // the part is 350 mm long, though no Z in the program is over the headstock's 200 mm: what comes after the new
+    // hold is put where it is on the part
+    assert!(sample("swiss_long_shaft.nc").lines().filter(|l| !l.starts_with('(')).flat_map(|l| l.split_whitespace()).filter_map(|w| w.strip_prefix('Z').and_then(|v| v.parse::<f64>().ok())).all(|z| z <= 200.0));
+    assert!((turn.bar_radius() - 5.0).abs() < 1e-6 && (turn.length() - 350.0).abs() < 0.1, "{} {}", turn.bar_radius(), turn.length());
+    for (z, r) in [(-75.0, 3.0), (-225.0, 4.0), (-325.0, 5.0)] {
+        assert!((turn.radius(z) - r).abs() < 0.02, "radius {:.3} at Z{z}", turn.radius(z));
+    }
+    assert!(t.made.notes.iter().any(|n| n.starts_with("The program takes a new hold of the bar once")), "{:?}", t.made.notes);
+    assert_eq!(turn.ops.first().map(|o| o.kind), Some(TurnKind::BarFeed));
+    assert_eq!(turn.ops.last().map(|o| o.kind), Some(TurnKind::PartOff));
+    // posted again: it takes a new hold too, and nothing is said against it
+    assert!(t.posted.notes.is_empty(), "{:?}", t.posted.notes);
+    assert!(t.posted.text.contains("( RE-GRIPPED: FROM HERE Z IS ") && t.posted.text.ends_with("M99\n%\n"), "{}", t.posted.text);
+    assert_eq!(t.again.count(Severity::Error), 0);
+    let reach = |a: &Analysis| a.segments.iter().filter(|s| s.kind != MoveKind::Rapid).flat_map(|s| [s.from[0], s.to[0]]).fold(f64::MAX, f64::min);
+    assert!((reach(&t.opened) - reach(&t.again)).abs() < 0.6, "{} {}", reach(&t.opened), reach(&t.again));
+}
+
+/// A two-channel program is read, and says what does not come back: the hand-over to the sub-spindle.
+#[test]
+fn a_two_channel_program_is_read_and_says_what_is_not_made_again() {
+    let t = trip("swiss_two_channels.nc");
+    assert_eq!(t.opened.count(Severity::Error), 0);
+    let turn = t.made.job.turn.as_ref().expect("a lathe job");
+    assert!(turn.swiss.on && turn.swiss.again && !turn.swiss.channels, "{:?}", turn.swiss);
+    assert!(t.made.notes.iter().any(|n| n.starts_with("The program is in two channels") && n.contains("is not made again")), "{:?}", t.made.notes);
+    // (the drill in the back of the part is drawn there: 68 to 80 mm along)
+    assert!(t.opened.segments.iter().any(|s| s.kind != MoveKind::Rapid && s.to[2].abs() < 1e-6 && (s.to[0] + 68.0).abs() < 1e-6), "{:?}", t.opened.segments.iter().filter(|s| s.kind != MoveKind::Rapid && s.to[2].abs() < 1e-6).map(|s| s.to[0]).collect::<Vec<_>>());
+}
+
+/// A program worded for a Citizen comes back as a job for that lathe, and is posted in its words again.
+#[test]
+fn a_citizen_program_comes_back_as_a_job_for_that_lathe() {
+    let t = trip("citizen_m32_pin.nc");
+    // (BiCAM reads the program it wrote: the spindle named with its speed, the channels, the Citizen's own codes)
+    assert_eq!((t.opened.count(Severity::Error), t.opened.count(Severity::Warning)), (0, 0), "{:?}", t.opened.diagnostics.iter().map(|d| (d.line + 1, &d.message)).collect::<Vec<_>>());
+    let turn = t.made.job.turn.as_ref().expect("a lathe job");
+    assert!(turn.wording.make() == 1 && !turn.wording.proved && turn.swiss.on && turn.swiss.again, "{:?}", turn.wording);
+    assert!(turn.chuck_open == "M7" && turn.sub_close == "M15" && turn.ch2_head == "$3" && turn.max_rpm == 8000.0);
+    assert!(t.made.notes.iter().any(|n| n.starts_with("The program is worded for a Citizen Cincom M32 (type V)")), "{:?}", t.made.notes);
+    // (speeds come back as the turns a minute the program has)
+    assert!(turn.ops.iter().any(|o| (o.rpm - 6370.0).abs() < 1.0), "{:?}", turn.ops.iter().map(|o| o.rpm).collect::<Vec<_>>());
+    // (the 4 mm hole in the back of the part is drawn there: 68 to 80 mm along)
+    assert!(t.opened.segments.iter().any(|s| s.kind != MoveKind::Rapid && s.to[2].abs() < 1e-6 && (s.to[0] + 68.0).abs() < 1e-6));
+    // ---- posted again: the Citizen's words, every channel, and still unproved ----
+    let text = &t.posted.text;
+    assert!(text.contains("( POST: CITIZEN CINCOM M32 )") && text.contains("\n$1\nG40 G97 G99\n") && text.contains("\n$2\nG999\n") && text.contains("\n$3\n"), "{text}");
+    assert!(text.contains("M3 S1=6370") && text.contains(" M52") && !text.contains("G96") && !text.contains("M8\n"), "{text}");
+    assert!(t.posted.notes.iter().any(|n| n.starts_with("Post: the codes of the Citizen Cincom M32 (type V) post have not been proved")), "{:?}", t.posted.notes);
+    assert_eq!(t.again.count(Severity::Error), 0);
 }
 
 /// What is posted from a recreated milling job is much the same work as the program it came from.
@@ -373,4 +433,42 @@ fn a_recreated_sheet_job_pierces_in_the_scrap() {
         let (was, now) = (t.opened.stats.feed_len, t.again.stats.feed_len);
         assert!((now - was).abs() < was * 0.01, "{name}: {was:.1} mm of cutting became {now:.1}");
     }
+}
+
+/// A sliding headstock's program comes back as a sliding headstock's job: its bar as big as the program says,
+/// fed on against the cut-off blade, each stretch of roughing and finishing beginning where the program has it,
+/// and as much turned bar allowed back into the bushing as the program itself draws back. What it posts again
+/// is a sliding headstock's program with no fault found in it.
+#[test]
+fn a_sliding_headstock_program_comes_back_as_one() {
+    use bicam::cam::turn::TurnKind;
+    let t = trip("swiss_pin.nc");
+    let turn = t.made.job.turn.as_ref().expect("a lathe job");
+    assert!(turn.swiss.on && turn.swiss.again && turn.swiss.bushing, "{:?}", turn.swiss);
+    // the 10 mm bar is left as it came from 60 mm along: nothing cuts at it, and the program's remark says how big it is
+    assert!((turn.bar_radius() - 5.0).abs() < 1e-6 && (turn.length() - 80.0).abs() < 0.1, "{} {}", turn.bar_radius(), turn.length());
+    for (z, r) in [(-25.0, 3.0), (-45.0, 4.0), (-70.0, 5.0)] {
+        assert!((turn.radius(z) - r).abs() < 0.02, "radius {:.3} at Z{z}", turn.radius(z));
+    }
+    assert!((turn.face_stock - 1.0).abs() < 1e-6, "{}", turn.face_stock);
+    let kinds: Vec<TurnKind> = turn.ops.iter().map(|o| o.kind).collect();
+    assert_eq!(kinds, [TurnKind::BarFeed, TurnKind::Face, TurnKind::Rough, TurnKind::Finish, TurnKind::Thread, TurnKind::Rough, TurnKind::Finish, TurnKind::Rough, TurnKind::Finish, TurnKind::PartOff]);
+    // each stretch is a toolpath under its own name, beginning and ending where the program has it
+    assert!(turn.ops.iter().all(|o| !o.name.to_lowercase().contains("along")), "{:?}", turn.ops.iter().map(|o| &o.name).collect::<Vec<_>>());
+    let runs: Vec<(f64, f64)> = turn.ops.iter().filter(|o| matches!(o.kind, TurnKind::Rough | TurnKind::Finish)).map(|o| (o.start, o.length)).collect();
+    for (got, want) in runs.iter().zip([(0.0, 20.0), (0.0, 20.0), (19.5, 40.0), (20.0, 39.8), (39.5, 60.0), (39.8, 60.0)]) {
+        assert!((got.0 - want.0).abs() < 0.06 && (got.1 - want.1).abs() < 0.06, "{runs:?}");
+    }
+    // the program goes back 20.2 mm to finish what it has just roughed: that much is allowed, and said
+    assert!((turn.swiss.back_max - 21.0).abs() < 1e-6, "{}", turn.swiss.back_max);
+    assert!(t.made.notes.iter().any(|n| n.contains("sliding headstock's")) && t.made.notes.iter().any(|n| n.contains("draws 20.2 mm of turned bar back")) && t.made.notes.iter().any(|n| n.starts_with("A Bar feed is put first")), "{:?}", t.made.notes);
+    // posted again: a sliding headstock's program that goes round, with nothing to say against it
+    let text = &t.posted.text;
+    assert!(t.posted.notes.is_empty(), "{:?}", t.posted.notes);
+    assert!(text.contains("( SWISS: Z+ FEEDS THE BAR OUT") && text.ends_with("M99\n%\n") && text.contains("T0606\nG0 X-1.\nM11\nG4 P0.5\nG0 Z-1.\nM10\n"), "{text}");
+    assert_eq!(t.again.count(Severity::Error), 0);
+    // and it is the same work: as far along the bar, and every stretch still begun behind what is finished
+    let far = |a: &Analysis| a.segments.iter().filter(|s| s.kind != bicam::gcode::interp::MoveKind::Rapid).map(|s| s.from[0].min(s.to[0])).fold(f64::MAX, f64::min);
+    assert!((far(&t.opened) - far(&t.again)).abs() < 0.01, "{} {}", far(&t.opened), far(&t.again));
+    assert!(text.contains("( ROUGH TURN )\nT0101\nG50 S3000\nG96 S200 M3\nG0 Z19. M8\n") && text.contains("( FINISH TURN )\nT0202\nG50 S3000\nG96 S250 M3\nG0 Z39.8 M8\n"), "{text}");
 }

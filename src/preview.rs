@@ -38,6 +38,92 @@ pub enum ViewMode {
 
 type V3 = [f64; 3];
 
+/// What the view needs to draw a sliding headstock's guide bushing and collet on the bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwissView {
+    /// The bar's radius.
+    pub bar: f64,
+    /// How far the headstock travels.
+    pub stroke: f64,
+    /// The guide bushing is fitted. Left out, only the collet is drawn, where it holds the bar.
+    pub bushing: bool,
+    /// With no bushing: where the front of the collet is on the part's Z.
+    pub collet_at: f64,
+}
+
+/// A sliding headstock's program as the view reads it: from which line Z is how much less than the
+/// length along the part (a new hold of the bar), and the lines that are the sub-spindle's work.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct SwissMarks {
+    holds: Vec<(usize, f64)>,
+    sub: Vec<(usize, usize)>,
+}
+
+impl SwissMarks {
+    fn read(a: &Analysis) -> Self {
+        let mut m = SwissMarks::default();
+        let mut channel = 1u8;
+        let mut from: Option<usize> = None;
+        for (n, l) in a.lines.iter().enumerate() {
+            if let Some(c) = l.channel {
+                if let Some(f) = from.take() {
+                    m.sub.push((f, n));
+                }
+                channel = c;
+                continue;
+            }
+            if let Some(less) = l.regrip.filter(|_| from.is_none()) {
+                m.holds.push((n, less));
+            }
+            if l.has_code('G', 14.0) || (channel > 1 && l.back_face.is_some()) {
+                from.get_or_insert(n);
+            } else if l.has_code('G', 15.0) {
+                if let Some(f) = from.take() {
+                    m.sub.push((f, n));
+                }
+            }
+        }
+        if let Some(f) = from {
+            m.sub.push((f, a.lines.len()));
+        }
+        m
+    }
+
+    fn at_sub(&self, line: usize) -> bool {
+        self.sub.iter().any(|(a, b)| line >= *a && line < *b)
+    }
+}
+
+impl SwissView {
+    /// The blocks to draw, with what each is, when the tools at the main spindle are at `z` on the part
+    /// and the headstock's hold of the bar makes its Z `less` than the length along the part: the two
+    /// halves of the bushing just behind the tools, and the collet's jaws and the nose of the headstock
+    /// where they hold the bar.
+    fn blocks(&self, z: f64, less: f64) -> Vec<(V3, V3, &'static str)> {
+        let bar = self.bar.max(0.5);
+        let thick = (bar * 0.8).clamp(3.0, 15.0);
+        let out = bar + thick;
+        let mut all = Vec::new();
+        let nose = if self.bushing {
+            let long = (bar * 3.0).clamp(8.0, 40.0);
+            let (back, face) = (z - 1.0 - long, z - 1.0);
+            all.push(([back, -out, bar], [face, out, out], "guide bushing"));
+            all.push(([back, -out, -out], [face, out, -bar], ""));
+            // (the collet is on the bar as far behind the bushing as the headstock has travel left, and that much
+            // further back for every new hold it has taken)
+            (-(3.0 + long + self.stroke.max(0.0)) - less).min(back - 2.0)
+        } else {
+            self.collet_at
+        };
+        let long = (bar * 2.0).clamp(6.0, 30.0);
+        let body = out + 6.0;
+        all.push(([nose - long, -out, bar], [nose, out, out], "collet"));
+        all.push(([nose - long, -out, -out], [nose, out, -bar], ""));
+        all.push(([nose - long - body * 1.2, -body, -body], [nose - long, body, body], ""));
+        all
+    }
+}
+
 fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -213,8 +299,30 @@ pub struct Preview {
     pub kerf_name: &'static str,
     /// Things supporting a turned part (tailstock, steady), drawn as blocks whatever else is shown.
     pub props: Vec<(V3, V3)>,
+    /// A sliding headstock: its guide bushing and collet are drawn where they are on the bar.
+    pub swiss: Option<SwissView>,
+    /// Where a sliding headstock's program takes a new hold of its bar, and which of its lines are the
+    /// sub-spindle's: read from the program once for each change to it.
+    swiss_marks: Option<(u64, SwissMarks)>,
+    /// The same part held at more than one station of a fixture: how far each station is from the first,
+    /// across, the first (0 0) among them; and the part's outlines at the first, to draw at the others.
+    pub stations: Vec<[f64; 2]>,
+    pub station_outlines: Vec<(Vec<V3>, bool)>,
     /// Things holding the part: boxes the tool must keep clear of.
     pub clamps: Vec<(V3, V3)>,
+    /// Fixtures read from model files, to draw in their true shape: which of `clamps` each is, what
+    /// stands for where it is now, and its triangles standing there.
+    /// Last, its edges, for a zero to be picked on: worked out only while one is being picked.
+    pub fixtures: Vec<(usize, u64, std::rc::Rc<bicam::cam::mesh::Mesh>, std::rc::Rc<Vec<bicam::cam::mesh::Edge>>)>,
+    /// A click takes a corner, an edge, a rim or a face of a fixture too: the zero may be put on one.
+    pub pick_fixtures: bool,
+    /// The edge of a fixture the pointer is near (which fixture, by what stands for where it is, and which
+    /// edge), and the face of one it is over (its triangles, its outline, its box).
+    hover_fixture: Option<(u64, usize, Vec<[f32; 3]>, bool)>,
+    /// How the picture was last drawn: what it looks at, the directions across and up the screen, how many
+    /// pixels a millimetre is, and the middle of the picture on screen.
+    seen_from: Option<(V3, V3, V3, f64, Pos2)>,
+    hover_fixture_face: Option<(u64, Vec<usize>, Vec<Vec<[f32; 3]>>, (V3, V3))>,
     /// A CAD-style ground grid: it fills the whole view on a slate background,
     /// fine lines with a brighter one every fifth (the CAM layout).
     pub cad_grid: bool,
@@ -321,7 +429,16 @@ impl Default for Preview {
             wire_kerf: None,
             kerf_name: "Wire",
             props: Vec::new(),
+            swiss: None,
+            swiss_marks: None,
+            stations: Vec::new(),
+            station_outlines: Vec::new(),
             clamps: Vec::new(),
+            fixtures: Vec::new(),
+            pick_fixtures: false,
+            hover_fixture: None,
+            seen_from: None,
+            hover_fixture_face: None,
             model: None,
             show_model: true,
             model_edges: None,
@@ -1194,10 +1311,11 @@ fn draw_voxels(painter: &egui::Painter, vx: &VoxelStock, project: impl Fn(V3) ->
 
 /// Paint a triangle model as a shaded solid: faces turned away are left out,
 /// the rest are drawn far to near. `w` points from the scene towards the viewer.
-fn draw_model(painter: &egui::Painter, model: &bicam::cam::mesh::Mesh, project: impl Fn(V3) -> Pos2, w: V3, dark: bool, turned: Option<[[f64; 3]; 3]>) {
+fn draw_model(painter: &egui::Painter, model: &bicam::cam::mesh::Mesh, project: impl Fn(V3) -> Pos2, w: V3, dark: bool, turned: Option<[[f64; 3]; 3]>, tint: Option<[f32; 3]>) {
     // the light stays where it is over the part as it was drawn, however the setup has turned it since
     let light = { let l = [-0.37f64, -0.48, 0.80]; match turned { Some(m) => [0, 1, 2].map(|k| (m[k][0] * l[0] + m[k][1] * l[1] + m[k][2] * l[2]) as f32), None => [l[0] as f32, l[1] as f32, l[2] as f32] } };
-    let base: [f32; 3] = if dark { [203.0, 208.0, 217.0] } else { [176.0, 183.0, 196.0] };
+    // (the part in its grey; anything else, such as a fixture, in the colour it is given)
+    let base: [f32; 3] = tint.unwrap_or(if dark { [203.0, 208.0, 217.0] } else { [176.0, 183.0, 196.0] });
     let wf = [w[0] as f32, w[1] as f32, w[2] as f32];
     // (depth, triangle, brightness)
     let mut faces: Vec<(f32, u32, f32)> = Vec::with_capacity(model.tris.len() / 2);
@@ -1234,6 +1352,16 @@ fn draw_model(painter: &egui::Painter, model: &bicam::cam::mesh::Mesh, project: 
     painter.add(Shape::mesh(mesh));
 }
 
+impl Preview {
+    /// Where a point of the job was on screen when the picture was last drawn.
+    pub fn on_screen(&self, p: V3) -> Option<Pos2> {
+        let (target, r, u, zoom, center) = self.seen_from?;
+        let d = [p[0] - target[0], p[1] - target[1], p[2] - target[2]];
+        let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        Some(Pos2::new(center.x + (dot(d, r) * zoom) as f32, center.y - (dot(d, u) * zoom) as f32))
+    }
+}
+
 pub struct PreviewResponse {
     /// Line of the segment the user clicked.
     pub clicked_line: Option<usize>,
@@ -1248,6 +1376,10 @@ pub struct PreviewResponse {
     pub clicked_face: Option<usize>,
     /// A corner (0), an edge (1) or the rim of a hole (2) of the model that was clicked, and the point it stands for.
     pub clicked_point: Option<([f64; 3], u8)>,
+    /// A fixture read from a model file was clicked, while a zero may be put on one: which holding device it
+    /// is, the point (a corner, 0; the middle of an edge, 1; the centre of a rim, 2; the middle of a face at
+    /// its top, 3), and for a face the box round it.
+    pub clicked_fixture: Option<(usize, [f64; 3], u8, Option<(V3, V3)>)>,
     /// A handle of a clamp was dragged: which clamp, which handle (0 its left side, 1 right, 2 front, 3 back,
     /// 4 its top, 5 the whole of it, 6 its underside), and how far in mm (along X and Y for the whole of it,
     /// otherwise the first number, along that handle's own direction).
@@ -1889,7 +2021,7 @@ impl Preview {
             }
         };
         self.rebuild_cum(segs, rev);
-        let mut resp = PreviewResponse { clicked_line: None, clicked_wire: None, hover_at: None, clicked_at: None, clicked_face: None, clicked_point: None, clamp_drag: None, clicked_edge: None, sim_line: None, open_library: false, restate_pallets: None };
+        let mut resp = PreviewResponse { clicked_line: None, clicked_wire: None, hover_at: None, clicked_at: None, clicked_face: None, clicked_point: None, clicked_fixture: None, clamp_drag: None, clicked_edge: None, sim_line: None, open_library: false, restate_pallets: None };
         // tools the program describes that are in the library take their measurements from it
         if self.matched_rev != rev {
             self.matched_rev = rev;
@@ -2719,6 +2851,7 @@ impl Preview {
                 center.y - (dot(d, u) * zoom) as f32,
             )
         };
+        self.seen_from = Some((target, r, u, zoom, center));
 
         // ---- grid and axes ---------------------------------------------------
         if self.show_grid {
@@ -2788,6 +2921,18 @@ impl Preview {
             }
         }
 
+        // ---- fixtures read from model files, in their true shape. They are under the part and the stock,
+        // so they are painted first and whatever stands on them is painted over them ----
+        if !self.fixtures.is_empty() {
+            let wv = {
+                let (r, u) = self.basis();
+                [r[1] * u[2] - r[2] * u[1], r[2] * u[0] - r[0] * u[2], r[0] * u[1] - r[1] * u[0]]
+            };
+            for (_, _, shape, _) in &self.fixtures {
+                draw_model(&painter, shape, &project, wv, dark, self.scene.filter(|_| self.mode == ViewMode::Iso).map(|s| s.0), Some(if dark { [226.0, 150.0, 70.0] } else { [214.0, 138.0, 58.0] }));
+            }
+        }
+
         // ---- the 3D model the job is cut from -----------------------------------
         if let (Some(model), true) = (&self.model, self.show_model && !self.solid) {
             let wv = {
@@ -2795,7 +2940,7 @@ impl Preview {
                 [r[1] * u[2] - r[2] * u[1], r[2] * u[0] - r[0] * u[2], r[0] * u[1] - r[1] * u[0]]
             };
             if self.model_style < 2 {
-                draw_model(&painter, model, &project, wv, dark, self.scene.filter(|_| self.mode == ViewMode::Iso).map(|s| s.0));
+                draw_model(&painter, model, &project, wv, dark, self.scene.filter(|_| self.mode == ViewMode::Iso).map(|s| s.0), None);
             }
             if let (Some(edges), true) = (&self.model_edges, self.model_style > 0) {
                 let wf = [wv[0] as f32, wv[1] as f32, wv[2] as f32];
@@ -3038,10 +3183,34 @@ impl Preview {
             }
         }
 
+        // ---- a sliding headstock: its guide bushing just behind the tools, wherever along the part they are, and
+        // its collet where it has hold of the bar ----
+        let mut blocks: Vec<(V3, V3, &'static str)> = self.props.iter().map(|(lo, hi)| (*lo, *hi, "")).collect();
+        if let (Some(sw), false) = (self.swiss, wrap) {
+            if self.swiss_marks.as_ref().map(|m| m.0) != Some(rev) {
+                self.swiss_marks = Some((rev, SwissMarks::read(a)));
+            }
+            let marks = self.swiss_marks.as_ref().map(|m| &m.1);
+            let at_sub = |line: usize| marks.is_some_and(|m| m.at_sub(line));
+            // (where the tools at the main spindle are: as the simulation has them, or as the program left them. While
+            // the sub-spindle works, where they were when it took the part)
+            let done = !sim_active && self.sim_t >= total && total > 0.0;
+            let upto = if segs.is_empty() { None } else if sim_active { Some(sim_idx.min(segs.len() - 1)) } else if done { Some(segs.len() - 1) } else { None };
+            let (z, line) = match upto {
+                Some(i) if !at_sub(segs[i].line) => (if sim_active { self.sim_pos.map_or(segs[i].to[0], |p| p[0]) } else { segs[i].to[0] }, segs[i].line),
+                Some(i) => segs[..i].iter().rev().find(|s| !at_sub(s.line)).map_or((0.0, 0), |s| (s.to[0], s.line)),
+                None => (0.0, 0),
+            };
+            let less = marks.and_then(|m| m.holds.iter().rev().find(|h| h.0 <= line)).map_or(0.0, |h| h.1);
+            blocks.extend(sw.blocks(z, less));
+        }
         // ---- what supports a turned part: the tailstock's centre, a steady ------------------
-        if !self.props.is_empty() {
+        if !blocks.is_empty() {
             let hold = Color32::from_rgb(232, 150, 60);
-            for (lo, hi) in &self.props {
+            for (lo, hi, what) in &blocks {
+                if !what.is_empty() {
+                    painter.text(project([(lo[0] + hi[0]) / 2.0, 0.0, hi[2]]) + Vec2::new(0.0, -5.0), Align2::CENTER_BOTTOM, *what, FontId::proportional(11.0), hold);
+                }
                 let c = |k: usize| project([if k & 1 == 0 { lo[0] } else { hi[0] }, if k & 2 == 0 { lo[1] } else { hi[1] }, if k & 4 == 0 { lo[2] } else { hi[2] }]);
                 // the side towards the viewer filled faintly, so it reads as a solid thing
                 for f in [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]] {
@@ -3076,8 +3245,38 @@ impl Preview {
                 }
                 None => boxed(lo, hi, line),
             }
+            // ---- the same part at the other stations of a fixture: its stock and outline, fainter, and
+            // every station's number ----
+            if self.stations.len() > 1 {
+                let faint = Stroke::new(1.0_f32, line.color.gamma_multiply(0.6));
+                let ink = if dark { Color32::from_rgb(170, 200, 255) } else { Color32::from_rgb(30, 80, 170) };
+                for (k, at) in self.stations.iter().enumerate() {
+                    let by = |p: V3| [p[0] + at[0], p[1] + at[1], p[2]];
+                    if k > 0 {
+                        boxed(by(lo), by(hi), faint);
+                        for (pts, closed) in &self.station_outlines {
+                            let mut run: Vec<Pos2> = pts.iter().map(|p| project(by(*p))).collect();
+                            if *closed && !run.is_empty() {
+                                run.push(run[0]);
+                            }
+                            painter.add(Shape::line(run, faint));
+                        }
+                    }
+                    let at = project(by([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2]]));
+                    painter.circle_filled(at, 9.0, if dark { Color32::from_black_alpha(170) } else { Color32::from_white_alpha(210) });
+                    painter.circle_stroke(at, 9.0, Stroke::new(1.0_f32, ink));
+                    painter.text(at, egui::Align2::CENTER_CENTER, format!("{}", k + 1), FontId::proportional(12.0), ink);
+                }
+            }
             let hold = Color32::from_rgb(232, 150, 60);
-            for (clo, chi) in &self.clamps {
+            for (k, (clo, chi)) in self.clamps.iter().enumerate() {
+                if self.fixtures.iter().any(|f| f.0 == k) {
+                    // (drawn in its true shape already: its box is shown only faintly, and only while it can be moved)
+                    if self.clamp_edit {
+                        boxed(*clo, *chi, Stroke::new(1.0_f32, hold.gamma_multiply(0.4)));
+                    }
+                    continue;
+                }
                 let top: Vec<Pos2> = [[clo[0], clo[1]], [chi[0], clo[1]], [chi[0], chi[1]], [clo[0], chi[1]]].iter().map(|p| project([p[0], p[1], chi[2]])).collect();
                 // (a wireframe, with only a breath of colour on its top: a filled box would hide the part behind it
                 // and look as if it stood in the part when it only stands in front of it)
@@ -3112,6 +3311,16 @@ impl Preview {
                         (4, [chi[0], chi[1], chi[2]], "drag up or down: its top"),
                         (6, [chi[0], chi[1], clo[2]], "drag up or down: how far down it reaches"),
                     ] {
+                        // (a fixture read from a model file keeps its size: it is moved, and raised or lowered)
+                        let shaped = self.fixtures.iter().any(|f| f.0 == k);
+                        if shaped && !matches!(h, 4 | 5) {
+                            continue;
+                        }
+                        let tip = match (shaped, h) {
+                            (true, 5) => "drag: move the whole fixture",
+                            (true, _) => "drag up or down: raise or lower it",
+                            _ => tip,
+                        };
                         let q = project(at);
                         self.clamp_handles.push((k, h, q));
                         let held = self.clamp_grab == Some((k, h));
@@ -3474,6 +3683,101 @@ impl Preview {
         } else {
             self.hover_face = None;
         }
+        // ---- the same on a fixture read from a model file, when the zero may be put on one: a corner, an edge or
+        // a rim of it near the pointer, or else the face of it under the pointer. What is on the part, and an
+        // outline of the drawing, come first: the fixture is under them ----
+        let mut on_fixture: Option<(usize, [f64; 3], u8, Option<(V3, V3)>)> = None;
+        if let (true, None, true, true, Some(m)) = (self.pick_fixtures && self.draw_plane.is_none(), snap, self.hover_face.is_none(), wire_under_pointer.is_none(), response.hover_pos()) {
+            let flat = |p: [f32; 3]| project([p[0] as f64, p[1] as f64, p[2] as f64]);
+            let mut best: Option<(f32, usize, usize)> = None;
+            for (f, fixture) in self.fixtures.iter().enumerate() {
+                for (k, e) in fixture.3.iter().enumerate() {
+                    // (an edge both of whose faces look away is on the far side of the fixture)
+                    if !e.n.iter().any(|n| n[0] as f64 * eye[0] + n[1] as f64 * eye[1] + n[2] as f64 * eye[2] > 0.02) {
+                        continue;
+                    }
+                    let (a, b) = (flat(e.a), flat(e.b));
+                    let ab = b - a;
+                    let t = if ab.length_sq() > 0.0 { ((m - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+                    let d = (a + ab * t - m).length();
+                    if d < 11.0 && best.is_none_or(|b| d < b.0) {
+                        best = Some((d, f, k));
+                    }
+                }
+            }
+            // what is lit up: lines, a dot, and what it is
+            let mut lit: Option<(Vec<Vec<Pos2>>, Option<V3>, &str)> = None;
+            if let Some((_, f, k)) = best {
+                self.hover_fixture_face = None;
+                let key = self.fixtures[f].1;
+                if self.hover_fixture.as_ref().is_none_or(|h| (h.0, h.1) != (key, k)) {
+                    let (run, closed) = bicam::cam::mesh::edge_run(&self.fixtures[f].3, k);
+                    self.hover_fixture = Some((key, k, run, closed));
+                }
+                if let Some((_, _, run, closed)) = &self.hover_fixture {
+                    // near an end of an open edge, it is the corner that is meant
+                    let ends = if *closed || run.is_empty() { Vec::new() } else { vec![run[0], run[run.len() - 1]] };
+                    let corner = ends.into_iter().map(|p| ((flat(p) - m).length(), p)).filter(|c| c.0 < 13.0).min_by(|a, b| a.0.total_cmp(&b.0));
+                    let point = match corner {
+                        Some((_, p)) => Some(([p[0] as f64, p[1] as f64, p[2] as f64], 0u8)),
+                        None => bicam::cam::mesh::edge_point(run, *closed).map(|p| (p, if *closed { 2 } else { 1 })),
+                    };
+                    if let Some((p, kind)) = point {
+                        let line: Vec<Pos2> = run.iter().map(|q| flat(*q)).chain(closed.then(|| flat(run[0]))).collect();
+                        lit = Some((if kind != 0 { vec![line] } else { Vec::new() }, Some(p), ["corner of the fixture", "middle of this edge of the fixture", "centre of this rim of the fixture"][kind as usize]));
+                        on_fixture = Some((self.fixtures[f].0, p, kind, None));
+                    }
+                }
+            } else {
+                self.hover_fixture = None;
+                let mut over = None;
+                for fixture in &self.fixtures {
+                    if let Some(tri) = fixture.2.pick([m.x, m.y], eye, |p| { let q = project([p[0] as f64, p[1] as f64, p[2] as f64]); [q.x, q.y] }) {
+                        over = Some((fixture.0, fixture.1, fixture.2.clone(), tri));
+                        break;
+                    }
+                }
+                match over {
+                    Some((clamp, key, mesh, tri)) => {
+                        // (the face is worked out again only when the pointer moves on to another)
+                        if self.hover_fixture_face.as_ref().is_none_or(|h| h.0 != key || !h.1.contains(&tri)) {
+                            let tris = mesh.face_tris(tri);
+                            self.hover_fixture_face = mesh.bounds_of(&tris).map(|b| (key, tris.clone(), mesh.outline_of(&tris), b));
+                        }
+                        if let Some((_, _, edge, (lo, hi))) = &self.hover_fixture_face {
+                            let lines = edge.iter().map(|l| l.iter().map(|p| flat(*p)).chain(l.first().map(|p| flat(*p))).collect()).collect();
+                            lit = Some((lines, None, "this face of the fixture"));
+                            on_fixture = Some((clamp, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2]], 3, Some((*lo, *hi))));
+                        }
+                    }
+                    None => self.hover_fixture_face = None,
+                }
+            }
+            if let Some((lines, dot, label)) = lit {
+                for line in lines {
+                    painter.add(Shape::line(line.clone(), Stroke::new(6.0_f32, Color32::from_black_alpha(140))));
+                    painter.add(Shape::line(line, Stroke::new(3.5_f32, col.selected)));
+                }
+                let q = match dot {
+                    Some(p) => {
+                        let q = project(p);
+                        painter.circle_filled(q, 8.0, Color32::from_black_alpha(170));
+                        painter.circle_filled(q, 5.5, col.selected);
+                        painter.circle_stroke(q, 11.0, Stroke::new(1.5_f32, col.selected));
+                        q
+                    }
+                    None => m,
+                };
+                let at = q + Vec2::new(14.0, -22.0);
+                let size = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), col.selected).size();
+                painter.rect_filled(egui::Rect::from_min_size(at - Vec2::new(4.0, 2.0), size + Vec2::new(8.0, 4.0)), 4.0, Color32::from_black_alpha(170));
+                painter.text(at, Align2::LEFT_TOP, label, FontId::proportional(12.0), col.selected);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+        } else {
+            self.hover_fixture = None;
+            self.hover_fixture_face = None;
+        }
         // ---- the work zero, marked on top of everything so that it is seen even inside the part ----
         if let Some(name) = &self.zero_name {
             let o = project([0.0; 3]);
@@ -3528,6 +3832,9 @@ impl Preview {
             // an edge or a corner was under the pointer: that, and not the face behind it
             resp.clicked_point = Some(point);
             resp.clicked_edge = snap_edge.filter(|_| point.1 != 0);
+        } else if let (Some(hit), true) = (on_fixture, response.clicked()) {
+            // a fixture, where nothing of the part or the drawing was under the pointer
+            resp.clicked_fixture = Some(hit);
         } else if let (true, Some(model), true) = (self.pick_faces, self.model.as_ref(), response.clicked()) {
             // the face of the model under the pointer: of the triangles drawn there, the one nearest the eye
             if let Some(m) = response.interact_pointer_pos() {
@@ -3747,5 +4054,64 @@ impl Preview {
 
         self.disp = disp;
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(text: &str) -> Analysis {
+        crate::gcode::analyze(text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Lathe, rapid_rate: 5000.0 })
+    }
+
+    #[test]
+    fn a_sliding_headstocks_bushing_and_collet_are_put_where_they_are_on_the_bar() {
+        let sw = SwissView { bar: 5.0, stroke: 200.0, bushing: true, collet_at: -90.0 };
+        // (along the part: where a block begins and ends, and how far from the centre line it reaches in and out)
+        let along = |b: &(V3, V3, &'static str)| (b.0[0], b.1[0]);
+        // ---- the tools at the front face: the bushing's two halves just behind them, on the bar; the collet a
+        // headstock's travel behind that, with the nose of the headstock behind it ----
+        let b = sw.blocks(0.0, 0.0);
+        assert_eq!(b.iter().map(|x| x.2).collect::<Vec<_>>(), vec!["guide bushing", "", "collet", "", ""]);
+        assert_eq!((along(&b[0]), along(&b[1])), ((-16.0, -1.0), (-16.0, -1.0)));
+        assert_eq!((b[0].0[2], b[0].1[2], b[1].0[2], b[1].1[2]), (5.0, 9.0, -9.0, -5.0));
+        assert_eq!((along(&b[2]), along(&b[3])), ((-228.0, -218.0), (-228.0, -218.0)));
+        assert!(b[4].1[0] == -228.0 && b[4].0[0] < -228.0 && b[4].1[2] > 9.0);
+        // ---- the bar fed out 100 mm: the bushing has gone along the part with the tools, and the collet is where it
+        // was on the bar ----
+        let b = sw.blocks(-100.0, 0.0);
+        assert_eq!((along(&b[0]), along(&b[2])), ((-116.0, -101.0), (-228.0, -218.0)));
+        // ---- a new hold 180.5 mm further back along the bar: the collet is that much further back ----
+        let b = sw.blocks(-196.0, 180.5);
+        assert_eq!((along(&b[0]), along(&b[2])), ((-212.0, -197.0), (-408.5, -398.5)));
+        // ---- further out than the headstock travels: the collet is not drawn through the bushing ----
+        let b = sw.blocks(-250.0, 0.0);
+        assert_eq!((along(&b[0]), along(&b[2])), ((-266.0, -251.0), (-278.0, -268.0)));
+        // ---- no bushing: the collet alone, where it holds the bar ----
+        let b = SwissView { bushing: false, ..sw }.blocks(-30.0, 0.0);
+        assert_eq!(b.iter().map(|x| x.2).collect::<Vec<_>>(), vec!["collet", "", ""]);
+        assert_eq!(along(&b[0]), (-100.0, -90.0));
+    }
+
+    #[test]
+    fn the_view_reads_new_holds_and_the_sub_spindles_lines_from_a_program() {
+        // one channel: a new hold part of the way, then the sub-spindle between G14 and G15
+        let a = read("%\nO1 (P)\n( SWISS: Z+ FEEDS THE BAR OUT. Z0 IS THE FRONT FACE AT THE TOOLS )\nG21 G99\nT0101\nG97 S1000 M3\nG0 Z10.\nG0 X8.\nG1 Z190. F0.1\nG0 X14.\nM11\n( RE-GRIPPED: FROM HERE Z IS 175. LESS THAN THE LENGTH ALONG THE PART )\nG0 Z15.\nM10\nG0 X8.\nG1 Z60.\nG0 X14.\nG14\n( BACK FACE AT Z-240. )\nG0 X0. Z-2.\nG1 Z5.\nG15\nM30\n%\n");
+        let m = SwissMarks::read(&a);
+        assert_eq!(m.holds, vec![(11, 175.0)]);
+        assert_eq!(m.sub, vec![(17, 21)]);
+        assert!(!m.at_sub(16) && m.at_sub(17) && m.at_sub(20) && !m.at_sub(21));
+        // (and the simulator has the cut after the new hold where it is on the part: 235 mm along)
+        assert!(a.segments.iter().any(|s| s.kind != MoveKind::Rapid && (s.to[0] + 235.0).abs() < 1e-9), "{:?}", a.segments.iter().map(|s| s.to[0]).collect::<Vec<_>>());
+        // two channels: the second is the sub-spindle's from where it says where the back face is
+        let a = read("%\nO1 (P)\n( SWISS: Z+ FEEDS THE BAR OUT. Z0 IS THE FRONT FACE AT THE TOOLS )\n$1\nG21 G99\nT0101\nG97 S1000 M3\nG0 Z10.\nG0 X8.\nG1 Z40. F0.1\n!2L1\nM30\n$2\nG21 G99\n!1L1\nG0 Z-290.\nG53 G0 Z0.\n( BACK FACE AT Z-80. )\nT0505\nG97 S1000 M3\nG0 X0. Z-2.\nG1 Z5. F0.1\nM30\n%\n");
+        let m = SwissMarks::read(&a);
+        assert!(m.holds.is_empty());
+        assert_eq!(m.sub, vec![(17, a.lines.len())]);
+        // (the sub-spindle coming up to take hold is not drawn as a tool moving; its drill is, in the back of the part)
+        assert!(a.segments.iter().all(|s| s.line < 12 || s.line > 17), "{:?}", a.segments.iter().map(|s| s.line).collect::<Vec<_>>());
+        assert!(a.segments.iter().any(|s| s.kind != MoveKind::Rapid && (s.to[0] + 75.0).abs() < 1e-9 && s.to[2].abs() < 1e-9));
+        assert!(a.diagnostics.iter().all(|d| d.severity != crate::gcode::Severity::Error && d.severity != crate::gcode::Severity::Warning), "{:?}", a.diagnostics.iter().map(|d| (d.line + 1, d.message.clone())).collect::<Vec<_>>());
     }
 }

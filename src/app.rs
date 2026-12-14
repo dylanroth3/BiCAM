@@ -77,6 +77,9 @@ pub struct Settings {
     /// Which standard set the library of holding devices has been brought up to.
     #[serde(default)]
     pub holds_version: u32,
+    /// Unsaved work is kept against a crash, and how many seconds go by between one keeping and the next.
+    pub autosave: bool,
+    pub autosave_secs: u32,
 }
 
 impl Default for Settings {
@@ -102,6 +105,8 @@ impl Default for Settings {
             posts: Vec::new(),
             holds: bicam::cam::HoldItem::starters(),
             holds_version: 2,
+            autosave: true,
+            autosave_secs: 30,
             feed_rules: Vec::new(),
             recent: Vec::new(),
             port: PortConfig::default(),
@@ -199,7 +204,7 @@ struct Doc {
     rev: u64,
     analysis: Analysis,
     /// `(rev, dialect, rapid rate)` the analysis was computed for.
-    analyzed: Option<(u64, Dialect, u64, u64, Checks, Option<[u64; 3]>)>,
+    analyzed: Option<(u64, Dialect, u64, u64, Checks, Option<[u64; 3]>, u64)>,
     analysis_rev: u64,
     /// The toolpaths found in the program, and the analysis they were found in.
     toolpaths: Option<(u64, bicam::gcode::detect::Detected)>,
@@ -214,8 +219,12 @@ struct Doc {
     job_marked: Option<u64>,
     /// Text before each tool operation, newest last.
     tool_undo: Vec<String>,
+    /// The program's units, and the text and kind of machine they were read for.
+    units: Option<((u64, u8), bicam::gcode::units::Units)>,
     /// The CAM job this program is posted from, if it has one.
     cam: Option<Box<CamState>>,
+    /// What was last kept of it against a crash: the text's revision and the job's. `None` with nothing kept.
+    kept: Option<(u64, u64)>,
 }
 
 /// A CAM job open in a tab.
@@ -257,6 +266,10 @@ struct CamState {
     /// Clicks on the model or the drawing set this setup's zero. What a click sets: 0 X Y and Z, 1 X and Y, 2 Z.
     /// And where on the face or outline clicked: 0 its middle, 1 its front left corner.
     pick_zero: bool,
+    /// The fixture (by its place among the holding devices) that the next click on it gives a station to.
+    pick_station: Option<usize>,
+    /// Stations set out in rows: how many along X and along Y, and how far apart each way, mm.
+    station_grid: (u32, u32, f64, f64),
     /// A click on a straight edge of the model turns the part so that the edge runs along X (1) or Y (2).
     pick_axis: u8,
     /// What came of the last turning of the axes, when it could not be done.
@@ -282,6 +295,10 @@ struct CamState {
     /// The steps the job has been through, for undo and redo, and when it was last looked at.
     history: bicam::cam::History,
     history_checked: f64,
+    /// How many times the job has been changed since it was made or opened, and how many it had been when it
+    /// was last saved as a job: for keeping it against a crash.
+    changes: u64,
+    changes_saved: u64,
     /// What optimising the feeds did, the last time the program was posted.
     feed_gain: Option<bicam::cam::feeds::Gain>,
     /// The job was made again from a program that was opened: the program is kept exactly as it was, and is
@@ -540,7 +557,7 @@ impl CamState {
         // where the part sits and what it is cut from, worked out from the job's own settings
         job.place();
         job.store_setup();
-        let mut state = Box::new(Self { job, sel: 0, from_program: false, recreate_notes: Vec::new(), stations: Vec::new(), station_summaries: Vec::new(), opened: Vec::new(), station_shown: None, forget: false, kept_turn: None, kept_wire: None, kept_torch: Vec::new(), model_info: None, scan: Default::default(), show_hit: None, look_at: None, pick_zero: false, pick_axis: 0, axis_said: String::new(), clamp_said: String::new(), hold_cmd: None, hold_lib_open: false, hold_tab: 1, hold_lib_tab: 1, hold_lib_find: String::new(), zero_sets: 0, zero_where: 0, posted: None, notes: Vec::new(), summary: Vec::new(), tab: 0, model: None, model_edges: None, wires: None, pending_scale: None, refit: false, replace: false, post_cmd: None, post_name: String::new(), feed_gain: None, history: Default::default(), history_checked: 0.0, file_checked: -10.0, file_time: None, file_changed: None, file_cmd: None, pick_face: false, face_action: 0, model_before: Vec::new(), face_marks: Vec::new() });
+        let mut state = Box::new(Self { job, sel: 0, from_program: false, recreate_notes: Vec::new(), stations: Vec::new(), station_summaries: Vec::new(), opened: Vec::new(), station_shown: None, forget: false, kept_turn: None, kept_wire: None, kept_torch: Vec::new(), model_info: None, scan: Default::default(), show_hit: None, look_at: None, pick_zero: false, pick_station: None, station_grid: (2, 1, 0.0, 0.0), pick_axis: 0, axis_said: String::new(), clamp_said: String::new(), hold_cmd: None, hold_lib_open: false, hold_tab: 1, hold_lib_tab: 1, hold_lib_find: String::new(), zero_sets: 0, zero_where: 0, posted: None, notes: Vec::new(), summary: Vec::new(), tab: 0, model: None, model_edges: None, wires: None, pending_scale: None, refit: false, replace: false, post_cmd: None, post_name: String::new(), feed_gain: None, history: Default::default(), history_checked: 0.0, changes: 0, changes_saved: 0, file_checked: -10.0, file_time: None, file_changed: None, file_cmd: None, pick_face: false, face_action: 0, model_before: Vec::new(), face_marks: Vec::new() });
         state.placed();
         state
     }
@@ -549,6 +566,7 @@ impl CamState {
     fn undo(&mut self, forward: bool) -> bool {
         let done = if forward { self.history.redo(&mut self.job) } else { self.history.undo(&mut self.job) };
         if done {
+            self.changes += 1;
             self.placed();
             self.refit = false;
         }
@@ -589,7 +607,9 @@ impl Doc {
             matches: Vec::new(),
             matches_key: None,
             tool_undo: Vec::new(),
+            units: None,
             cam: None,
+            kept: None,
             detected: None,
             detected_rev: u64::MAX,
             job_marked: None,
@@ -608,6 +628,24 @@ impl Doc {
         self.dirty = hash_str(&self.text) != self.saved_hash;
     }
 
+    /// The job the program is posted from. (A job made again from a program that was opened is not one: the
+    /// program stands as it was opened, and the job can be made from it again.)
+    fn posting_job(&self) -> Option<&CamState> {
+        self.cam.as_deref().filter(|c| !c.from_program)
+    }
+
+    /// What there is to keep against a crash: the text's revision and the job's, if either has changes that
+    /// were never saved. `None` if there is nothing to lose.
+    fn keep_key(&self) -> Option<(u64, u64)> {
+        let job = self.posting_job();
+        (self.dirty || job.is_some_and(|c| c.changes != c.changes_saved)).then(|| (self.rev, job.map_or(0, |c| c.changes)))
+    }
+
+    /// The program as it stands, with the job it is posted from, to be kept against a crash.
+    fn to_keep(&self) -> bicam::recover::Kept {
+        bicam::recover::Kept { name: self.name(), path: self.path.clone(), text: self.text.clone(), crlf: self.crlf, text_changed: self.dirty, job: self.posting_job().map(|c| c.job.clone()), when: bicam::recover::now() }
+    }
+
     /// Replace the whole text as one undoable tool operation.
     fn apply(&mut self, new: String) -> bool {
         if new == self.text {
@@ -621,6 +659,15 @@ impl Doc {
         true
     }
 
+    /// The units the program is written in: read from it afresh when it has changed.
+    fn units_now(&mut self, kind: bicam::gcode::units::Kind) -> &bicam::gcode::units::Units {
+        let key = (self.rev, kind as u8);
+        if self.units.as_ref().map(|u| u.0) != Some(key) {
+            self.units = None;
+        }
+        &self.units.get_or_insert_with(|| (key, bicam::gcode::units::detect(&self.text, kind))).1
+    }
+
     fn jump_to_line(&mut self, line: usize) {
         let c = editor::line_start_char(&self.text, line);
         self.editor.pending_cursor = Some((c, c));
@@ -632,12 +679,35 @@ impl Doc {
         let checks = Checks { sequence: s.check_sequence, practice: s.check_practice };
         // a CAM job is timed the way its own machine moves, when that is given
         let motion = self.cam.as_ref().map(|c| c.job.motion()).filter(|m| m.on);
-        let key = (self.rev, s.dialect, s.rapid_rate.to_bits(), bicam::gcode::reference::custom_rev(), checks, motion.map(|m| [m.accel.to_bits(), m.rapid.to_bits(), m.corner.to_bits()]));
+        // (and with the same part at several stations, a work offset each, the moves made in each offset are
+        // shown where that station is on the table: the program itself does not say where)
+        let offsets: Vec<(u8, [f64; 2])> = self.cam.as_ref().filter(|c| c.job.stations_by == bicam::cam::StationsBy::Offsets && c.job.stations_on().is_some()).map_or(Vec::new(), |c| {
+            c.job.stations_posted().0.iter().skip(1).map(|(wcs, at)| (((*wcs).clamp(54, 59) - 54) as u8, *at)).collect()
+        });
+        let key = (self.rev, s.dialect, s.rapid_rate.to_bits(), bicam::gcode::reference::custom_rev(), checks, motion.map(|m| [m.accel.to_bits(), m.rapid.to_bits(), m.corner.to_bits()]), if offsets.is_empty() { 0 } else { hash_str(&format!("{:?}", offsets)) });
         if self.analyzed != Some(key) {
             let had_motion = !self.analysis.segments.is_empty();
             self.analysis = analyze_with(&self.text, &Options { dialect: s.dialect, rapid_rate: s.rapid_rate }, checks);
             if let Some(m) = motion {
                 bicam::gcode::timing::apply(&mut self.analysis, &m);
+            }
+            if !offsets.is_empty() {
+                for s in self.analysis.segments.iter_mut() {
+                    if let Some((_, at)) = offsets.iter().find(|o| o.0 == s.wcs) {
+                        s.from = [s.from[0] + at[0], s.from[1] + at[1], s.from[2]];
+                        s.to = [s.to[0] + at[0], s.to[1] + at[1], s.to[2]];
+                    }
+                }
+                // (what is fitted in the view takes the other stations in)
+                let (least, most) = ([0, 1].map(|a| offsets.iter().map(|o| o.1[a]).fold(0.0, f64::min)), [0, 1].map(|a| offsets.iter().map(|o| o.1[a]).fold(0.0, f64::max)));
+                for bounds in [&mut self.analysis.stats.bounds, &mut self.analysis.stats.cut_bounds] {
+                    if let Some((lo, hi)) = bounds.as_mut() {
+                        for a in 0..2 {
+                            lo[a] += least[a];
+                            hi[a] += most[a];
+                        }
+                    }
+                }
             }
             self.analyzed = Some(key);
             self.analysis_rev += 1;
@@ -762,6 +832,30 @@ enum Prompt {
     Quit,
 }
 
+/// What the program on the left of the Compare window is compared with.
+#[derive(Clone)]
+enum CompareWith {
+    /// Another program that is open: its tab.
+    Tab(u64),
+    /// A file read for the purpose, and its text as it was read.
+    File(PathBuf, std::rc::Rc<str>),
+}
+
+/// The Compare window: two programs side by side, with the lines that differ marked.
+#[derive(Default)]
+struct CompareUi {
+    open: bool,
+    /// The program on the left: its tab.
+    a: u64,
+    with: Option<CompareWith>,
+    ignore: bicam::gcode::compare::Ignore,
+    /// What was last worked out, and what for: each program and its revision, and what was not counted.
+    done: Option<((u64, u64, u64, u64, bicam::gcode::compare::Ignore), std::rc::Rc<bicam::gcode::compare::Compared>)>,
+    /// The run of differences last gone to, and the row to bring into view.
+    at: Option<usize>,
+    scroll_to: Option<usize>,
+}
+
 #[derive(Clone)]
 enum Action {
     New,
@@ -791,6 +885,9 @@ enum Action {
     ReplaceOne,
     ReplaceAll,
     Goto,
+    /// Open the Compare window on the program in front; and ask for a file to compare it with.
+    Compare,
+    CompareFile,
     ToggleComment,
     UndoTool,
     /// Attempt to fix one of the checker's messages (by its place in the list), or all that can be fixed.
@@ -822,6 +919,8 @@ enum Tool {
     /// Rewrite the work offset codes: from (or all), to.
     ChangeWcs(Option<u8>, u8),
     Units(bool),
+    /// Write the units code at the top of a program that states neither: G21 (true) or G20.
+    StateUnits(bool),
     /// Plane axes, angle in degrees, centre, work offset limit.
     Rotate((usize, usize), f64, [f64; 2], Option<u8>),
 }
@@ -886,6 +985,8 @@ struct SendUi {
 /// What a file dialog came back with.
 enum Picked {
     Open(Vec<PathBuf>),
+    /// A file to compare the program in front with.
+    CompareFile(PathBuf),
     /// Where to save the document at this tab.
     SaveAs(usize, PathBuf),
     ImportLibrary(PathBuf),
@@ -898,6 +999,8 @@ enum Picked {
     LoadTemplate(PathBuf),
     /// A drawing to start a CAM job from.
     ImportDrawing(PathBuf),
+    /// A model file to read a fixture from.
+    FixtureFile(PathBuf),
     OpenJob(PathBuf),
     SaveJob(usize, PathBuf),
     /// Where to write the setup sheet of the job at this tab.
@@ -965,6 +1068,20 @@ pub struct App {
     guide_search: String,
     last_title: String,
     applied_dark: Option<bool>,
+    /// Where unsaved work is kept against a crash. Not while the walk-through drives the program, unless it
+    /// gives a folder for it.
+    recovery: Option<bicam::recover::Store>,
+    /// Where the models of fixtures kept in the library are: a folder of BiCAM's own, beside its settings.
+    /// Not while the walk-through drives the program, unless it gives a folder for it.
+    fixture_dir: Option<PathBuf>,
+    /// What a session that ended without warning left behind and has not been restored or discarded, and
+    /// whether the window that offers it is up.
+    recovered: Vec<bicam::recover::Found>,
+    recovered_open: bool,
+    /// When unsaved work was last kept.
+    kept_checked: f64,
+    /// The Compare window: whether it is up, and what it is showing.
+    compare: CompareUi,
 }
 
 impl App {
@@ -973,7 +1090,481 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
-        Self::build(&cc.egui_ctx, settings, files, false)
+        let mut app = Self::build(&cc.egui_ctx, settings, files, false);
+        // unsaved work is kept in a folder of BiCAM's own, beside its settings: and what the last session left
+        // there, if it ended without warning, is offered
+        if let Some(dir) = eframe::storage_dir("bicam") {
+            app.keep_in(&dir.join("recovery"), true);
+            app.fixture_dir = Some(dir.join("fixtures"));
+        }
+        app
+    }
+
+    /// Read a fixture from a model file and stand it under the stock of the job in front.
+    fn add_fixture_file(&mut self, path: &Path) {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.error = Some(format!("Could not open {}:\n{}", path.display(), e));
+                return;
+            }
+        };
+        let shape = match bicam::cam::fixture::Solid::read(&ext, &bytes, &file) {
+            Ok(shape) => shape,
+            Err(why) => {
+                self.error = Some(format!("Could not read {} as a fixture:\n{}", path.display(), why));
+                return;
+            }
+        };
+        let i = self.active.min(self.docs.len() - 1);
+        let Some(cam) = self.docs[i].cam.as_mut() else { return };
+        let (size, triangles) = (shape.size(), shape.triangles());
+        let name = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        cam.job.add_fixture_model(&name, shape);
+        cam.hold_tab = 2;
+        cam.refit = true;
+        cam.posted = None;
+        self.status = Some((format!("Read {} as a fixture: {:.1} x {:.1} x {:.1} mm, {} triangles. It stands under the stock, with the stock sitting on it", file, size[0], size[1], size[2], triangles), 0.0));
+    }
+
+    /// Where in the library's folder a fixture's model is, by the name the library has for it. Only a name
+    /// such as BiCAM gives these files is gone by: sixteen hex digits and .stl, and nothing that leads elsewhere.
+    fn fixture_file(&self, name: &str) -> Option<PathBuf> {
+        let stem = name.strip_suffix(".stl")?;
+        if stem.len() != 16 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.fixture_dir.as_ref().map(|d| d.join(name))
+    }
+
+    /// Put the model of a fixture in the library's folder.
+    fn keep_fixture_model(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let path = self.fixture_file(name).ok_or("BiCAM has no folder of its own to keep it in")?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+        }
+        // (the same model is the same file: there is nothing to write a second time)
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+            return Ok(());
+        }
+        std::fs::write(&path, bytes).map_err(|e| format!("{}: {}", path.display(), e))
+    }
+
+    /// The shape of a fixture the library kept with its model.
+    fn kept_fixture_model(&self, item: &bicam::cam::HoldItem) -> Result<bicam::cam::fixture::Solid, String> {
+        let path = self.fixture_file(&item.model).ok_or("Its model is not one BiCAM kept")?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("Its model is no longer in BiCAM's own folder.\n{}: {}", path.display(), e))?;
+        let mut shape = bicam::cam::fixture::Solid::kept(&bytes, &item.name)?;
+        shape.turn = item.turn % 4;
+        shape.stations = item.stations.iter().copied().filter(|s| s.iter().all(|v| v.is_finite())).take(bicam::cam::fixture::MOST_STATIONS - 1).collect();
+        Ok(shape)
+    }
+
+    /// Unsaved work is kept under this folder from now on, and what was left in it is offered.
+    fn keep_in(&mut self, root: &Path, background: bool) {
+        if let Ok(store) = bicam::recover::Store::open(root, background) {
+            self.recovered = store.left_behind();
+            self.recovered_open = !self.recovered.is_empty();
+            self.recovery = Some(store);
+        }
+    }
+
+    /// Read a file to compare the program on the left of the Compare window with.
+    fn compare_file(&mut self, path: &Path) {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+                self.compare.with = Some(CompareWith::File(path.to_path_buf(), text.into()));
+                self.compare.open = true;
+            }
+            Err(e) => self.error = Some(format!("Could not open {}:\n{}", path.display(), e)),
+        }
+    }
+
+    /// The Compare window: the program of one tab beside another's, or beside a file, line against line, with
+    /// what was changed, added and removed marked. A click on a line goes to it in the editor.
+    fn compare_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        use bicam::gcode::compare::{self, Kind};
+        if !self.compare.open || self.settings.layout != Layout::Machinist || self.docs.is_empty() {
+            return;
+        }
+        // ---- what is compared: tabs that are still open, and not a program with itself ----
+        if !self.docs.iter().any(|d| d.id == self.compare.a) {
+            self.compare.a = self.docs[self.active.min(self.docs.len() - 1)].id;
+        }
+        let a_id = self.compare.a;
+        if matches!(&self.compare.with, Some(CompareWith::Tab(id)) if *id == a_id || !self.docs.iter().any(|d| d.id == *id)) {
+            self.compare.with = None;
+        }
+        if self.compare.with.is_none() {
+            self.compare.with = self.docs.iter().find(|d| d.id != a_id).map(|d| CompareWith::Tab(d.id));
+        }
+        let tabs: Vec<(u64, String)> = self.docs.iter().map(|d| (d.id, d.name())).collect();
+        let name_of = |id: u64| tabs.iter().find(|t| t.0 == id).map_or(String::new(), |t| t.1.clone());
+        let a_name = name_of(a_id);
+        let b_name = match &self.compare.with {
+            Some(CompareWith::Tab(id)) => name_of(*id),
+            Some(CompareWith::File(p, _)) => format!("{} (file)", p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())),
+            None => String::new(),
+        };
+        // ---- worked out afresh when either program, or what is not counted, has changed ----
+        {
+            let a = self.docs.iter().find(|d| d.id == a_id);
+            let b: Option<(u64, u64, &str)> = match &self.compare.with {
+                Some(CompareWith::Tab(id)) => self.docs.iter().find(|d| d.id == *id).map(|d| (d.id, d.rev, d.text.as_str())),
+                Some(CompareWith::File(_, text)) => Some((u64::MAX, hash_str(text), &**text)),
+                None => None,
+            };
+            match (a, b) {
+                (Some(a), Some((b_id, b_rev, b_text))) => {
+                    let key = (a.id, a.rev, b_id, b_rev, self.compare.ignore);
+                    if self.compare.done.as_ref().map(|d| d.0) != Some(key) {
+                        self.compare.done = Some((key, std::rc::Rc::new(compare::compare(&a.text, b_text, self.compare.ignore))));
+                        self.compare.at = None;
+                    }
+                }
+                _ => self.compare.done = None,
+            }
+        }
+        let done = self.compare.done.as_ref().map(|d| d.1.clone());
+        let pal = Palette::new(self.settings.dark);
+        let font = egui::FontId::monospace(self.settings.font_size);
+        let mut open = true;
+        let mut go: Option<(bool, usize)> = None;
+        let (mut pick_file, mut reread) = (false, false);
+        egui::Window::new("Compare programs").id(egui::Id::new("compare_win")).open(&mut open).default_size([1000.0, 620.0]).min_width(620.0).min_height(240.0).resizable(true).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Compare");
+                egui::ComboBox::from_id_salt("compare_a").width(230.0).selected_text(a_name.clone()).show_ui(ui, |ui| {
+                    for (id, name) in &tabs {
+                        if ui.selectable_label(*id == a_id, name).clicked() {
+                            self.compare.a = *id;
+                        }
+                    }
+                });
+                ui.label("with");
+                egui::ComboBox::from_id_salt("compare_b").width(230.0).selected_text(b_name.clone()).show_ui(ui, |ui| {
+                    for (id, name) in tabs.iter().filter(|t| t.0 != a_id) {
+                        if ui.selectable_label(matches!(&self.compare.with, Some(CompareWith::Tab(w)) if w == id), name).clicked() {
+                            self.compare.with = Some(CompareWith::Tab(*id));
+                        }
+                    }
+                    if matches!(&self.compare.with, Some(CompareWith::File(..))) {
+                        let _ = ui.selectable_label(true, &b_name);
+                    }
+                    ui.separator();
+                    if ui.selectable_label(false, "A file...").on_hover_text("Compare with a program that is not open: it is read from its file, and is not opened in a tab").clicked() {
+                        pick_file = true;
+                    }
+                });
+                if matches!(&self.compare.with, Some(CompareWith::File(..))) && ui.button("Read it again").on_hover_text("The file was read when it was chosen. Read it again, if it has been saved since").clicked() {
+                    reread = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Do not count");
+                ui.checkbox(&mut self.compare.ignore.numbers, "Ignore line numbers").on_hover_text("The N word a line starts with. Tick this for a program that has been renumbered, or every line shows as changed");
+                ui.checkbox(&mut self.compare.ignore.spacing, "Ignore spacing").on_hover_text("Spaces and tabs, and lines with nothing on them");
+                ui.checkbox(&mut self.compare.ignore.comments, "Ignore comments").on_hover_text("Comments in brackets or after a semicolon, and lines that are nothing else");
+            });
+            let Some(c) = &done else {
+                ui.add_space(8.0);
+                ui.weak("There is nothing to compare this program with. Open another program in a tab, or choose A file... from the list above.");
+                return;
+            };
+            let starts = c.starts();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(c.says()).strong().color(if c.alike() { TREE_GOOD } else { ui.visuals().strong_text_color() }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let any = !starts.is_empty();
+                    if ui.add_enabled(any, egui::Button::new("Next difference")).clicked() {
+                        let k = self.compare.at.map_or(0, |k| (k + 1) % starts.len());
+                        self.compare.at = Some(k);
+                        self.compare.scroll_to = Some(starts[k]);
+                    }
+                    if ui.add_enabled(any, egui::Button::new("Previous difference")).clicked() {
+                        let k = self.compare.at.map_or(starts.len() - 1, |k| (k + starts.len() - 1) % starts.len());
+                        self.compare.at = Some(k);
+                        self.compare.scroll_to = Some(starts[k]);
+                    }
+                    match self.compare.at {
+                        Some(k) if any => ui.weak(format!("{} of {}", k + 1, starts.len())),
+                        _ => ui.weak("Click a line to go to it in the editor"),
+                    };
+                });
+            });
+            ui.separator();
+            // ---- the two programs, a row to a line ----
+            let vis = ui.visuals().clone();
+            let row_h = ui.fonts(|f| f.row_height(&font)) + 3.0;
+            let digits = c.a.len().max(c.b.len()).max(1).to_string().len() as f32;
+            let gutter = digits * ui.fonts(|f| f.glyph_width(&font, '0')) + 16.0;
+            let small = egui::FontId::monospace((self.settings.font_size - 2.0).max(8.0));
+            let tint = |c: egui::Color32| c.gamma_multiply(if vis.dark_mode { 0.22 } else { 0.28 });
+            let (changed, removed, added) = (tint(pal.warning), tint(pal.error), tint(egui::Color32::from_rgb(70, 190, 110)));
+            let width = ui.available_width();
+            // (which program each side is)
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui(egui::vec2(width / 2.0, row_h), |ui| ui.add(egui::Label::new(RichText::new(&a_name).small().strong()).truncate()));
+                ui.add(egui::Label::new(RichText::new(&b_name).small().strong()).truncate());
+            });
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut area = egui::ScrollArea::vertical().id_salt("compare_rows").auto_shrink(false);
+            if let Some(k) = self.compare.scroll_to.take() {
+                area = area.vertical_scroll_offset((k as f32 - 3.0).max(0.0) * row_h);
+            }
+            let current = self.compare.at.and_then(|k| starts.get(k)).copied();
+            area.show_rows(ui, row_h, c.rows.len(), |ui, range| {
+                let width = ui.available_width();
+                for k in range {
+                    let row = c.rows[k];
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::click());
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let mid = rect.center().x;
+                    let left = egui::Rect::from_min_max(rect.min, egui::pos2(mid - 1.0, rect.max.y));
+                    let right = egui::Rect::from_min_max(egui::pos2(mid + 1.0, rect.min.y), rect.max);
+                    let p = ui.painter();
+                    let side = |r: egui::Rect, line: Option<usize>, lines: &[String], fill: Option<egui::Color32>| match line {
+                        Some(n) => {
+                            if let Some(fill) = fill {
+                                p.rect_filled(r, 0.0, fill);
+                            }
+                            p.text(egui::pos2(r.left() + gutter - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, (n + 1).to_string(), small.clone(), vis.weak_text_color());
+                            let ink = if row.kind == Kind::Passed { vis.weak_text_color() } else { vis.text_color() };
+                            p.with_clip_rect(egui::Rect::from_min_max(egui::pos2(r.left() + gutter, r.top()), r.max)).text(egui::pos2(r.left() + gutter, r.center().y), egui::Align2::LEFT_CENTER, lines.get(n).map_or("", |l| l.as_str()), font.clone(), ink);
+                        }
+                        // (no line on this side: greyed, to say so)
+                        None => {
+                            p.rect_filled(r, 0.0, vis.faint_bg_color);
+                        }
+                    };
+                    let (fill_a, fill_b) = match row.kind {
+                        Kind::Changed => (Some(changed), Some(changed)),
+                        Kind::Removed => (Some(removed), None),
+                        Kind::Added => (None, Some(added)),
+                        Kind::Same | Kind::Passed => (None, None),
+                    };
+                    side(left, row.a, &c.a, fill_a);
+                    side(right, row.b, &c.b, fill_b);
+                    if current == Some(k) {
+                        p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())), 0.0, vis.selection.bg_fill);
+                    }
+                    if resp.hovered() {
+                        p.rect_stroke(rect.shrink(0.5), 0.0, egui::Stroke::new(1.0_f32, vis.widgets.hovered.bg_stroke.color));
+                    }
+                    if resp.clicked() {
+                        let on_right = resp.interact_pointer_pos().is_some_and(|at| at.x > mid);
+                        if let Some(line) = if on_right { row.b } else { row.a } {
+                            go = Some((on_right, line));
+                        }
+                    }
+                }
+            });
+        });
+        if !open {
+            self.compare.open = false;
+        }
+        if pick_file {
+            actions.push(Action::CompareFile);
+        }
+        if reread {
+            if let Some(CompareWith::File(path, _)) = self.compare.with.clone() {
+                self.compare_file(&path);
+            }
+        }
+        // ---- a line was clicked: its program is brought in front, with the cursor on that line ----
+        if let Some((on_right, line)) = go {
+            let id = if on_right {
+                match &self.compare.with {
+                    Some(CompareWith::Tab(id)) => Some(*id),
+                    _ => None,
+                }
+            } else {
+                Some(self.compare.a)
+            };
+            match id.and_then(|id| self.docs.iter().position(|d| d.id == id)) {
+                Some(i) => {
+                    self.active = i;
+                    self.docs[i].jump_to_line(line);
+                }
+                None => self.status = Some(("That program was read from a file and is not open in a tab. Open it to go to its lines".into(), 0.0)),
+            }
+        }
+    }
+
+    /// Keeps unsaved work against a crash: every program with changes that were never saved, and the job it
+    /// is posted from, written every so often to BiCAM's own folder. What has since been saved is let go of.
+    fn keep_work(&mut self, ctx: &egui::Context) {
+        let Some(store) = &self.recovery else { return };
+        if let Some(e) = store.fault() {
+            self.status = Some((format!("Unsaved work could not be kept against a crash: {}", e), 0.0));
+        }
+        let now = ctx.input(|i| i.time);
+        let on = self.settings.autosave;
+        let every = f64::from(self.settings.autosave_secs.clamp(5, 3600));
+        let due = now - self.kept_checked >= every;
+        let mut waiting = false;
+        for doc in &mut self.docs {
+            match doc.keep_key().filter(|_| on) {
+                Some(key) if doc.kept != Some(key) => {
+                    if due {
+                        store.keep(doc.id, doc.to_keep());
+                        doc.kept = Some(key);
+                    } else {
+                        waiting = true;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if doc.kept.take().is_some() {
+                        store.forget(doc.id);
+                    }
+                }
+            }
+        }
+        if due {
+            self.kept_checked = now;
+        } else if waiting {
+            // (the window is drawn again when the time comes, with nobody touching it)
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((every - (now - self.kept_checked)).max(0.1)));
+        }
+    }
+
+    /// Open something a session that ended without warning left behind, in a tab, as it was kept: still unsaved.
+    fn restore_kept(&mut self, found: &bicam::recover::Found) {
+        let k = found.kept.clone();
+        // (the file it came from is open already and untouched: the kept work goes into that tab)
+        let open = k.path.as_ref().and_then(|p| self.docs.iter().position(|d| d.path.as_ref() == Some(p) && !d.dirty && d.posting_job().is_none()));
+        // (nothing open but the sample, untouched: it is replaced, as it is by a file that is opened)
+        if open.is_none() && self.docs.len() == 1 && self.docs[0].path.is_none() && !self.docs[0].dirty && self.docs[0].cam.is_none() {
+            self.docs.clear();
+        }
+        let id = match open {
+            Some(i) => self.docs[i].id,
+            None => {
+                self.next_id += 1;
+                self.next_id - 1
+            }
+        };
+        let untitled = if k.path.is_some() {
+            0
+        } else {
+            self.untitled += 1;
+            self.untitled
+        };
+        let on_disk = k.path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| hash_str(&String::from_utf8_lossy(&b).replace("\r\n", "\n")));
+        let mut doc = Doc::new(id, untitled, k.text, k.path);
+        doc.crlf = k.crlf;
+        // (unsaved still: unless the file, since, says the very same)
+        doc.saved_hash = match on_disk {
+            Some(h) => h,
+            None if k.text_changed => 0,
+            None => doc.saved_hash,
+        };
+        doc.dirty = hash_str(&doc.text) != doc.saved_hash;
+        if let Some(job) = k.job {
+            let mut cam = CamState::new(job);
+            cam.changes = 1;
+            doc.cam = Some(cam);
+            doc.recreate_tried = true;
+        }
+        // (it is this session's to keep from now on: written afresh at the next keeping, or let go of if there
+        // turns out to be nothing unsaved in it)
+        doc.kept = Some((u64::MAX, u64::MAX));
+        if let Some(store) = &self.recovery {
+            store.adopt(found, id);
+        }
+        match open {
+            Some(i) => {
+                self.docs[i] = doc;
+                self.active = i;
+            }
+            None => {
+                self.docs.push(doc);
+                self.active = self.docs.len() - 1;
+            }
+        }
+    }
+
+    /// The window that offers what a session that ended without warning left behind.
+    fn recovered_window(&mut self, ctx: &egui::Context) {
+        if !self.recovered_open || self.recovered.is_empty() {
+            return;
+        }
+        let now = bicam::recover::now();
+        let many = self.recovered.len();
+        let (mut restore, mut discard): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        let mut later = false;
+        egui::Window::new("Unsaved work recovered").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_width(600.0);
+            ui.add(egui::Label::new("BiCAM closed without warning while this work was not saved. Restore opens it in a tab as it was last kept, still not saved to its file. Discard throws the kept copy away, and that cannot be undone.").wrap());
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                for (k, found) in self.recovered.iter().enumerate() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(410.0);
+                                ui.label(RichText::new(&found.kept.name).strong());
+                                ui.add(egui::Label::new(RichText::new(match &found.kept.path {
+                                    Some(p) => p.display().to_string(),
+                                    None => "Never saved to a file".to_string(),
+                                }).weak()).truncate());
+                                ui.weak(format!("A {}, kept {}", found.kept.what(), bicam::recover::ago(found.kept.when, now)));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Discard").on_hover_text("Throw this kept copy away. It cannot be got back").clicked() {
+                                    discard.push(k);
+                                }
+                                if ui.button("Restore").on_hover_text("Open it in a tab as it was kept. It is still unsaved: save it to keep it").clicked() {
+                                    restore.push(k);
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if many > 1 {
+                    if ui.button("Restore all").clicked() {
+                        restore = (0..many).collect();
+                    }
+                    if ui.button("Discard all").on_hover_text("Throw every kept copy away. They cannot be got back").clicked() {
+                        discard = (0..many).collect();
+                    }
+                }
+                if ui.button("Not now").on_hover_text("Leave them where they are. They are offered again the next time BiCAM starts, and until then under File, Unsaved work").clicked() {
+                    later = true;
+                }
+            });
+        });
+        for &k in &restore {
+            let found = self.recovered[k].clone();
+            self.restore_kept(&found);
+        }
+        if let Some(store) = &self.recovery {
+            for &k in discard.iter().filter(|k| !restore.contains(k)) {
+                store.discard(&self.recovered[k]);
+            }
+        }
+        if !restore.is_empty() || !discard.is_empty() {
+            let mut k = 0;
+            self.recovered.retain(|_| {
+                k += 1;
+                !restore.contains(&(k - 1)) && !discard.contains(&(k - 1))
+            });
+            let n = restore.len();
+            self.status = Some((if n > 0 { format!("Restored {} program{}. {} still unsaved", n, if n == 1 { "" } else { "s" }, if n == 1 { "It is" } else { "They are" }) } else { "Discarded the kept work".to_string() }, 0.0));
+        }
+        if later {
+            self.recovered_open = false;
+        }
     }
 
     /// The program with no window and nothing kept from before: for the walk-through (see `walk`), which draws
@@ -1030,6 +1621,12 @@ impl App {
             guide_search: String::new(),
             last_title: String::new(),
             applied_dark: None,
+            recovery: None,
+            fixture_dir: None,
+            recovered: Vec::new(),
+            recovered_open: false,
+            kept_checked: 0.0,
+            compare: CompareUi::default(),
         };
         bicam::gcode::reference::set_custom(&app.settings.custom_codes);
         // a library of holding devices from before the standard set grew is brought up to it, once
@@ -1205,6 +1802,8 @@ impl App {
                 }
             }
             Picked::ImportDrawing(path) => self.import_drawing(&path),
+            Picked::CompareFile(path) => self.compare_file(&path),
+            Picked::FixtureFile(path) => self.add_fixture_file(&path),
             Picked::OpenJob(path) => {
                 match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<bicam::cam::Job>(&t).map_err(|e| e.to_string())) {
                     Ok(job) => {
@@ -1225,10 +1824,13 @@ impl App {
                 }
             }
             Picked::SaveJob(idx, path) => {
-                if let Some(cam) = self.docs.get(idx).and_then(|d| d.cam.as_ref()) {
+                if let Some(cam) = self.docs.get_mut(idx).and_then(|d| d.cam.as_mut()) {
                     let text = serde_json::to_string(&cam.job).unwrap_or_default();
                     match std::fs::write(&path, text) {
-                        Ok(()) => self.status = Some((format!("Saved the job to {}", path.display()), 0.0)),
+                        Ok(()) => {
+                            cam.changes_saved = cam.changes;
+                            self.status = Some((format!("Saved the job to {}", path.display()), 0.0));
+                        }
                         Err(e) => self.error = Some(format!("Could not save {}:\n{}", path.display(), e)),
                     }
                 }
@@ -1335,6 +1937,9 @@ impl App {
 
     fn close_doc(&mut self, idx: usize) {
         if idx < self.docs.len() {
+            if let (Some(store), Some(_)) = (&self.recovery, self.docs[idx].kept) {
+                store.forget(self.docs[idx].id);
+            }
             self.docs.remove(idx);
             if self.active >= idx && self.active > 0 {
                 self.active -= 1;
@@ -1379,8 +1984,18 @@ impl App {
         Some(format!("Edit {}: {}", transform::today(), what))
     }
 
+    /// The kind of machine the program is for, which decides what some of its words mean when its units are
+    /// read and converted.
+    fn units_kind(&self) -> bicam::gcode::units::Kind {
+        use bicam::gcode::units::Kind;
+        if self.settings.dialect.is_printer() { Kind::Printer } else if self.settings.dialect.is_lathe() { Kind::Lathe } else { Kind::Mill }
+    }
+
     fn run_tool(&mut self, tool: Tool) {
         let printer = self.settings.dialect.is_printer();
+        let kind = self.units_kind();
+        // what a tool has to say about what it did
+        let mut said: Vec<String> = Vec::new();
         // the record of this change that will be left in the program
         let note = if self.settings.note_transforms { Self::tool_note(&tool) } else { None };
         if let Tool::Rotate(axes, angle, center, scope) = tool {
@@ -1427,6 +2042,9 @@ impl App {
         }
         let doc = self.doc();
         let t = &doc.text;
+        // (a program that does not say its units is read differently once it does: a job made again from it
+        // was made from the old reading, and is made again from the new)
+        let reread = matches!(tool, Tool::Units(_) | Tool::StateUnits(_)) && doc.cam.as_ref().is_some_and(|c| c.from_program) && bicam::gcode::units::detect(t, kind).stated.is_none();
         let (new, what) = match tool {
             Tool::Rotate(..) | Tool::RestatePallets(..) => unreachable!(),
             Tool::Renumber(start, step) => (transform::renumber(t, start, step), "Renumbered lines"),
@@ -1439,19 +2057,30 @@ impl App {
             Tool::Geometry(g, scope) => (transform::geometry_in(t, g, printer, scope), "Transformed coordinates"),
             Tool::ScaleFeed(f, scope) => (transform::scale_feed_in(t, f, printer, scope), "Scaled feed rates"),
             Tool::ChangeWcs(from, to) => (transform::change_wcs(t, from, to), "Changed the work offset"),
-            Tool::Units(m) => (transform::convert_units(t, m, printer), "Converted units"),
+            Tool::Units(m) => {
+                // (the program's own units are read first: only what is in the other units is rewritten)
+                let c = bicam::gcode::units::convert(t, m, kind);
+                said = c.notes;
+                (c.text, "Converted units")
+            }
+            Tool::StateUnits(m) => (bicam::gcode::units::state(t, m), if m { "Wrote G21 at the top" } else { "Wrote G20 at the top" }),
         };
         let new = match &note {
             Some(n) if new != doc.text => transform::add_note(&new, n, printer),
             _ => new,
         };
         let msg = if doc.apply(new) {
-            if matches!(tool_kind_refits(&what), true) {
+            if matches!(tool_kind_refits(&what), true) || reread {
                 doc.preview.request_fit();
             }
-            format!("{} (Edit > Undo tool operation to revert)", what)
+            if reread {
+                doc.cam = None;
+                doc.recreate_tried = false;
+                said.push("the job was made again from the program as it is now read".to_string());
+            }
+            if said.is_empty() { format!("{} (Edit > Undo tool operation to revert)", what) } else { format!("{}: {} (Edit > Undo tool operation to revert)", what, said.join("; ")) }
         } else {
-            "Nothing to change".to_string()
+            said.first().cloned().unwrap_or("Nothing to change".to_string())
         };
         self.status = Some((msg, 0.0));
     }
@@ -1808,6 +2437,15 @@ impl App {
             Action::ReplaceOne => self.replace_one(),
             Action::ReplaceAll => self.replace_all(),
             Action::Goto => self.goto = Some(String::new()),
+            Action::Compare => {
+                self.compare.open = true;
+                self.compare.a = self.docs[self.active].id;
+                self.compare.at = None;
+            }
+            Action::CompareFile => {
+                let dialog = self.file_dialog();
+                self.pick(ctx, move || dialog.pick_file().map(Picked::CompareFile));
+            }
             Action::ToggleComment => self.toggle_comment(),
             Action::UndoTool => {
                 let doc = self.doc();
@@ -1959,6 +2597,19 @@ impl App {
                 if item(ui, "Save as...", "Ctrl+Shift+S") {
                     actions.push(Action::SaveAs);
                 }
+                ui.menu_button("Unsaved work", |ui| {
+                    ui.checkbox(&mut self.settings.autosave, "Keep unsaved work against a crash")
+                        .on_hover_text("Every program with changes that have not been saved, and the CAM job it is posted from, is written every so often to a folder of BiCAM's own, never over your file. If BiCAM closes without warning, the next time it starts it offers what was kept. Saving, or closing BiCAM as usual, clears the kept copy away");
+                    ui.horizontal(|ui| {
+                        ui.label("Keep it every");
+                        ui.add_enabled(self.settings.autosave, egui::DragValue::new(&mut self.settings.autosave_secs).range(5..=600).suffix(" s")).on_hover_text("How many seconds go by between one keeping and the next, while there are changes to keep");
+                    });
+                    let n = self.recovered.len();
+                    if ui.add_enabled(n > 0, egui::Button::new(if n > 0 { format!("Recovered work ({})...", n) } else { "Recovered work...".to_string() })).on_hover_text("What BiCAM kept before it last closed without warning, to restore or discard").clicked() {
+                        self.recovered_open = true;
+                        ui.close_menu();
+                    }
+                });
                 ui.separator();
                 if item(ui, "Close tab", "Ctrl+W") {
                     actions.push(Action::Close(self.active));
@@ -2039,11 +2690,19 @@ impl App {
                     ui.close_menu();
                 }
                 ui.separator();
-                if item(ui, "Convert inches to millimetres", "") {
-                    actions.push(Action::Tool(Tool::Units(true)));
+                // the units the program is in, and its conversion to the other
+                let kind = self.units_kind();
+                let units = self.docs[self.active].units_now(kind).clone();
+                ui.weak(units_label(&units)).on_hover_text(units.says());
+                if units_items(ui, &units, actions) {
+                    ui.close_menu();
                 }
-                if item(ui, "Convert millimetres to inches", "") {
-                    actions.push(Action::Tool(Tool::Units(false)));
+                ui.separator();
+                // (the two programs are shown beside the editor, which the CAM layout does not have)
+                let editing = self.settings.layout == Layout::Machinist;
+                if ui.add_enabled(editing, egui::Button::new("Compare with...")).on_hover_text("Show this program side by side with another that is open, or with a file, and mark the lines that were changed, added or removed").on_disabled_hover_text("Programs are compared in the Machinist layout, beside the editor").clicked() {
+                    actions.push(Action::Compare);
+                    ui.close_menu();
                 }
             });
             ui.menu_button("View", |ui| {
@@ -2346,6 +3005,9 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let pal = Palette::new(self.settings.dark);
+        // the units the program in the editor is written in (the Machinist layout is where the editor is)
+        let kind = self.units_kind();
+        let units = (self.settings.layout == Layout::Machinist).then(|| self.docs[self.active].units_now(kind).clone());
         let doc = &self.docs[self.active];
         let (e, w, n) = (
             doc.analysis.count(Severity::Error),
@@ -2379,12 +3041,29 @@ impl App {
             ui.label(format!("Run time ~{}", format_duration(doc.analysis.stats.time)));
             ui.separator();
             ui.label(self.settings.dialect.name());
+            if let Some(units) = &units {
+                ui.separator();
+                // amber when the program does not say, or says one thing and looks like the other
+                let doubt = units.stated.is_none() || units.doubtful();
+                let said = ui
+                    .add(egui::Button::new(RichText::new(units_label(units)).color(if doubt { pal.warning } else { ui.visuals().text_color() })).frame(false))
+                    .on_hover_text(format!("{}.\nClick to convert the program, or to write its units at the top", units.says()));
+                let id = ui.make_persistent_id("units_menu");
+                if said.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(id));
+                }
+                egui::popup_above_or_below_widget(ui, id, &said, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                    ui.set_min_width(300.0);
+                    ui.add(egui::Label::new(units.says()).wrap());
+                    ui.separator();
+                    units_items(ui, units, actions);
+                });
+            }
             if let Some((msg, _)) = &self.status {
                 ui.separator();
                 ui.weak(msg);
             }
         });
-        let _ = actions;
     }
 
     fn bottom_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, show_tabs: bool) {
@@ -4934,6 +5613,41 @@ impl App {
 }
 
 /// Tool operations that change the toolpath extents enough to deserve a re-fit.
+/// A program's units in a few words, for the status bar and the Tools menu.
+fn units_label(units: &bicam::gcode::units::Units) -> String {
+    match (units.stated, &units.guess) {
+        (Some(_), _) => format!("Units: {}", units.short().to_lowercase()),
+        (None, Some(g)) => format!("Units not stated: looks like {}", if g.metric { "millimetres" } else { "inches" }),
+        (None, None) => "Units not stated".to_string(),
+    }
+}
+
+/// What can be done about a program's units: its conversion to the other units, and for a program that says
+/// neither G20 nor G21, the code written at its top. True if one was clicked.
+fn units_items(ui: &mut egui::Ui, units: &bicam::gcode::units::Units, actions: &mut Vec<Action>) -> bool {
+    let mut clicked = false;
+    let convert = "Rewrite the program in the other units: its lengths, feeds, surface speeds and the units code. Block numbers, counts, angles, times and spindle speeds are left as they are. Edit > Undo tool operation puts it back";
+    // (a program that says nothing, and whose numbers do not tell, can be taken either way)
+    for to_metric in [true, false] {
+        if units.metric() != Some(to_metric) && ui.button(if to_metric { "Convert to millimetres" } else { "Convert to inches" }).on_hover_text(convert).clicked() {
+            actions.push(Action::Tool(Tool::Units(to_metric)));
+            clicked = true;
+        }
+    }
+    if units.stated.is_none() {
+        // what it looks like is offered first
+        let first = units.metric().unwrap_or(true);
+        for metric in [first, !first] {
+            let name = if metric { "Write G21 at the top (it is in millimetres)" } else { "Write G20 at the top (it is in inches)" };
+            if ui.button(name).on_hover_text("Say in the program which units it is in, on a line of its own before its first working line. Nothing else is changed").clicked() {
+                actions.push(Action::Tool(Tool::StateUnits(metric)));
+                clicked = true;
+            }
+        }
+    }
+    clicked
+}
+
 fn tool_kind_refits(what: &str) -> bool {
     matches!(what, "Transformed coordinates" | "Converted units")
 }
@@ -4946,14 +5660,30 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame(ctx);
     }
+
+    /// The window is closing as it should: what was asked about unsaved work has been answered, so nothing
+    /// is kept of it.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.end_keeping();
+    }
 }
 
-/// What the walk-through looks at and does besides clicking (see `walk`).
-#[cfg_attr(not(feature = "walk"), allow(dead_code))]
+/// What the walk-through looks at and does besides clicking (see `walk`), and what its tests do.
+#[allow(dead_code)]
 impl App {
     /// The CAM job of the program in front, if it has one.
     pub(crate) fn walk_job(&self) -> Option<&bicam::cam::Job> {
         self.docs.get(self.active).and_then(|d| d.cam.as_ref()).map(|c| &c.job)
+    }
+
+    /// What the editor's status bar says of the units of the program in front.
+    pub(crate) fn walk_units(&self) -> String {
+        self.docs.get(self.active).and_then(|d| d.units.as_ref()).map_or(String::new(), |u| u.1.says())
+    }
+
+    /// What is selected in the editor of the program in front: from which character to which.
+    pub(crate) fn walk_selection(&self) -> (usize, usize) {
+        self.docs.get(self.active).map_or((0, 0), |d| d.editor.selection)
     }
 
     /// The text of the program in front.
@@ -5008,6 +5738,103 @@ impl App {
 
     pub(crate) fn walk_set_layout(&mut self, layout: Layout) {
         self.settings.layout = layout;
+    }
+
+    /// Keep unsaved work under this folder, as the program does under its own when it is run: and say how
+    /// much was found there, left behind.
+    pub(crate) fn walk_keep_in(&mut self, root: &Path) -> usize {
+        self.keep_in(root, false);
+        self.recovered.len()
+    }
+
+    /// What the Compare window has found: how many lines are the same, changed, removed and added.
+    pub(crate) fn walk_compared(&self) -> Option<(usize, usize, usize, usize)> {
+        self.compare.done.as_ref().filter(|_| self.compare.open).map(|d| (d.1.same, d.1.changed, d.1.removed, d.1.added))
+    }
+
+    /// Read a fixture from a model file, as choosing it in the file dialog does.
+    pub(crate) fn walk_fixture_file(&mut self, path: &Path) {
+        self.add_fixture_file(path);
+    }
+
+    /// Where a point of the job in front is on screen, as the viewer last drew it.
+    pub(crate) fn walk_on_screen(&self, p: [f64; 3]) -> Option<egui::Pos2> {
+        self.docs.get(self.active).and_then(|d| d.preview.on_screen(p))
+    }
+
+    /// Add a toolpath to the job in front, as it is given.
+    pub(crate) fn walk_add_toolpath(&mut self, op: bicam::cam::Op) {
+        if let Some(c) = self.docs.get_mut(self.active).and_then(|d| d.cam.as_mut()) {
+            c.job.ops.push(op);
+        }
+    }
+
+    /// From where to where the cutting moves of the program in front go, as the viewer shows them.
+    pub(crate) fn walk_cut_span(&self) -> Option<([f64; 3], [f64; 3])> {
+        self.docs.get(self.active).and_then(|d| d.analysis.stats.cut_bounds)
+    }
+
+    /// How many stations the viewer has been given to draw the part at (none when there is only the one).
+    pub(crate) fn walk_stations_shown(&self) -> usize {
+        self.docs.get(self.active).map_or(0, |d| d.preview.stations.len())
+    }
+
+    /// How many fixtures the viewer has been given to draw in their true shape.
+    pub(crate) fn walk_fixture_shapes(&self) -> usize {
+        self.docs.get(self.active).map_or(0, |d| d.preview.fixtures.len())
+    }
+
+    /// Let go of what the program last objected, as its OK does.
+    pub(crate) fn walk_never_mind(&mut self) {
+        self.error = None;
+    }
+
+    /// Keep the models of the library's fixtures under this folder from now on.
+    pub(crate) fn walk_fixtures_in(&mut self, dir: &Path) {
+        self.fixture_dir = Some(dir.to_path_buf());
+    }
+
+    /// The holding devices in the library, by name; and what the program last said or objected.
+    pub(crate) fn walk_held(&self) -> Vec<String> {
+        self.settings.holds.iter().filter(|h| h.group == bicam::cam::HoldItem::OWN).map(|h| format!("{} | {} | {}", h.name, h.says(), h.more())).collect()
+    }
+
+    pub(crate) fn walk_said(&self) -> (String, String) {
+        (self.status.as_ref().map(|s| s.0.clone()).unwrap_or_default(), self.error.clone().unwrap_or_default())
+    }
+
+    /// Compare the program in front with a file, as choosing it in the file dialog does.
+    pub(crate) fn walk_compare_file(&mut self, path: &Path) {
+        self.compare_file(path);
+    }
+
+    /// The line the cursor is on in the editor of the program in front, counted from 0.
+    pub(crate) fn walk_line(&self) -> usize {
+        self.docs.get(self.active).map_or(0, |d| d.editor.cursor_line)
+    }
+
+    /// The window closes as it should.
+    pub(crate) fn walk_end(&mut self) {
+        self.end_keeping();
+    }
+
+    /// Whether the text of the program in front has changes that were never saved.
+    pub(crate) fn walk_dirty(&self) -> bool {
+        self.docs.get(self.active).is_some_and(|d| d.dirty)
+    }
+
+    /// The file the program in front came from.
+    pub(crate) fn walk_path(&self) -> Option<PathBuf> {
+        self.docs.get(self.active).and_then(|d| d.path.clone())
+    }
+}
+
+impl App {
+    /// The session is ending as it should: the folder its unsaved work was kept in is cleared away.
+    fn end_keeping(&mut self) {
+        if let Some(store) = self.recovery.take() {
+            store.close();
+        }
     }
 }
 
@@ -5091,6 +5918,10 @@ impl App {
             }
         }
 
+        self.keep_work(ctx);
+        self.recovered_window(ctx);
+        self.compare_window(ctx, &mut actions);
+
         if self.prompt.is_none() && self.goto.is_none() {
             self.shortcuts(ctx, &mut actions);
         }
@@ -5139,9 +5970,13 @@ impl App {
             let i = self.active.min(self.docs.len() - 1);
             let (doc, library) = (&mut self.docs[i], &mut self.settings.library);
             // the finished job is shown whole, unless the machine's head is modelled: then it can be played through
-            doc.preview.hide_playback = !doc.cam.as_ref().is_some_and(|c| match &c.job.turn { Some(t) => t.machine.on, None => c.job.machine.on && c.job.machine.head_on });
+            doc.preview.hide_playback = !doc.cam.as_ref().is_some_and(|c| match &c.job.turn { Some(t) => t.machine.on || t.swiss.on, None => c.job.machine.on && c.job.machine.head_on });
             doc.preview.cad_grid = true;
             doc.preview.model = doc.cam.as_ref().and_then(|c| c.model.clone());
+            // (one thing is picked in the view at a time: a zero or an edge being picked gives up a station)
+            if let Some(c) = doc.cam.as_mut().filter(|c| c.pick_zero || c.pick_axis != 0 || c.pick_face) {
+                c.pick_station = None;
+            }
             doc.preview.pick_faces = doc.cam.as_ref().is_some_and(|c| (c.pick_face || c.pick_zero || c.pick_axis != 0) && c.job.turn.is_none());
             doc.preview.face_marks = doc.cam.as_ref().map_or(Vec::new(), |c| c.face_marks.clone());
             // what a click in the view will do while something is being picked, and where the work zero is
@@ -5149,6 +5984,8 @@ impl App {
                 let model = c.job.geometry.model.is_some();
                 if c.pick_axis != 0 {
                     Some(format!("Click a straight edge of the part: {} will run along it", if c.pick_axis == 2 { "Y" } else { "X" }))
+                } else if c.pick_station.is_some() {
+                    Some("Click a corner, an edge, a hole or a face of the fixture: the next station's zero is put there".to_string())
                 } else if c.pick_zero {
                     Some(if model { "Click a corner, an edge or a face of the part to put the zero there".to_string() } else { "Click a hole or an outline to put X0 Y0 there".to_string() })
                 } else if c.pick_face && model {
@@ -5158,6 +5995,14 @@ impl App {
                 }
             });
             doc.preview.pick_points = doc.cam.as_ref().is_some_and(|c| c.pick_zero || c.pick_axis != 0);
+            doc.preview.pick_fixtures = doc.cam.as_ref().is_some_and(|c| (c.pick_zero || c.pick_station.is_some()) && c.job.turn.is_none());
+            // (the same part at more than one station of a fixture: each station's stock, outline and number)
+            let stations: Vec<[f64; 2]> = doc.cam.as_ref().filter(|c| c.job.stations_on().is_some()).map_or(Vec::new(), |c| c.job.stations_posted().0.iter().map(|s| s.1).collect());
+            doc.preview.station_outlines = match doc.cam.as_ref().filter(|_| stations.len() > 1) {
+                Some(c) => c.job.geometry.chains.iter().map(|ch| (ch.pts.iter().map(|p| [p[0], p[1], c.job.top]).collect(), ch.closed)).collect(),
+                None => Vec::new(),
+            };
+            doc.preview.stations = if stations.len() > 1 { stations } else { Vec::new() };
             doc.preview.pick_edges_only = doc.cam.as_ref().is_some_and(|c| c.pick_axis != 0);
             doc.preview.scene = doc.cam.as_ref().filter(|c| c.job.turn.is_none()).and_then(|c| c.job.placed_full);
             doc.preview.clamp_edit = doc.cam.as_ref().is_some_and(|c| c.job.turn.is_none()) && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(("cam_branch", "cam_clamps"))).unwrap_or(false));
@@ -5199,6 +6044,23 @@ impl App {
                     doc.preview.stock_round = c.job.round_stock();
                     let top = c.job.top;
                     doc.preview.clamps = c.job.clamps.iter().map(|k| k.span(top)).collect();
+                    // (fixtures read from model files, in their true shape: turned and moved afresh only when one has changed)
+                    let mut shapes = Vec::new();
+                    for (k, clamp) in c.job.clamps.iter().enumerate() {
+                        if let Some(placed) = clamp.placed(top) {
+                            let key = hash_str(&format!("{:?} {:?}", clamp.shape, clamp.span(top).0));
+                            // (with its edges while a zero is being picked, which may be put on it)
+                            let picking = c.pick_zero || c.pick_station.is_some();
+                            let key = key ^ picking as u64;
+                            let (mesh, edges) = doc.preview.fixtures.iter().find(|f| f.1 == key).map(|f| (f.2.clone(), f.3.clone())).unwrap_or_else(|| {
+                                let mesh = placed.mesh();
+                                let edges = if picking { mesh.feature_edges(28.0) } else { Vec::new() };
+                                (std::rc::Rc::new(mesh), std::rc::Rc::new(edges))
+                            });
+                            shapes.push((k, key, mesh, edges));
+                        }
+                    }
+                    doc.preview.fixtures = shapes;
                     (doc.preview.clamp_steps, doc.preview.clamp_teeth) = c.job.jaw_marks();
                     let key = c.job.top.to_bits();
                     if c.wires.as_ref().map(|w| w.0) != Some(key) {
@@ -5230,6 +6092,7 @@ impl App {
                     doc.preview.stock_box = None;
                     doc.preview.stock_round = None;
                     doc.preview.clamps.clear();
+                    doc.preview.fixtures.clear();
                 }
             }
             // the stock the job is cut from starts at the job's own top
@@ -5239,6 +6102,7 @@ impl App {
             // ---- lathe work: the bar and the part's profile, in the lathe viewer's own layout ----
             let mut turning = false;
             doc.preview.props.clear();
+            doc.preview.swiss = None;
             if let Some(c) = doc.cam.as_mut() {
                 if let Some(t) = &c.job.turn {
                     turning = true;
@@ -5250,6 +6114,7 @@ impl App {
                     doc.preview.head = None;
                     doc.preview.wire_kerf = None;
                     doc.preview.clamps.clear();
+                    doc.preview.fixtures.clear();
                     doc.preview.lathe_dia = t.bar_radius() * 2.0;
                     // the profile above and below the centre line: the lathe view has Z across and X up
                     let key = 0x1a7e_0000_0000_0000 ^ (t.profile.len() as u64) << 8 ^ (t.axis as u64) << 1 ^ u64::from(t.flip) ^ (t.bore.iter().filter(|r| **r > 0.0).count() as u64) << 32;
@@ -5278,6 +6143,10 @@ impl App {
                     if let Some((z, w)) = held.steady {
                         let r = t.radius(z) + 12.0;
                         doc.preview.props.push(([z - w / 2.0, -r, -r], [z + w / 2.0, r, r]));
+                    }
+                    // a sliding headstock: its guide bushing and its collet, which the view puts where they are on the bar
+                    if t.swiss.on {
+                        doc.preview.swiss = Some(crate::preview::SwissView { bar: t.bar_radius(), stroke: t.swiss.stroke, bushing: t.swiss.bushing, collet_at: t.face_stock.max(0.0) - t.least_out() - 5.0 });
                     }
                     // the chuck: its body, and a jaw above and below the bar
                     if t.machine.on && !t.swiss.on {
@@ -5383,6 +6252,12 @@ impl App {
             if let (Some((k, handle, by)), Some(c)) = (r.clamp_drag, doc.cam.as_mut()) {
                 if let Some(was) = c.job.clamps.get(k).cloned() {
                     let stretch = |c: &mut bicam::cam::Clamp, handle: u8, by: [f64; 2]| match handle {
+                        // (a fixture read from a model file keeps its size: its arrow raises and lowers the whole of it)
+                        4 | 6 if c.shape.is_some() => {
+                            c.height += by[0];
+                            c.fit_shape();
+                        }
+                        0..=3 if c.shape.is_some() => {}
                         0 | 2 => {
                             let a = if handle == 0 { 0 } else { 1 };
                             let d = by[0].min(c.size[a] - 1.0);
@@ -5419,6 +6294,22 @@ impl App {
             let editing_model = doc.cam.as_ref().is_some_and(|c| c.face_action != 0);
             // a click that sets the setup's zero comes before every other use of a click on the part
             let zeroing = doc.cam.as_ref().is_some_and(|c| c.pick_zero && c.job.turn.is_none());
+            // a click on a fixture that gives it another station, where the same part is held again
+            if let Some(c) = doc.cam.as_mut().filter(|c| c.pick_station.is_some() && !c.pick_zero) {
+                if let (Some(on), Some((k, at, _, _))) = (c.pick_station, r.clicked_fixture) {
+                    if on == k {
+                        // (the job's zero is the first station: the new one is as far from it as the click is)
+                        let mut across = c.job.clamps[k].shape.as_ref().map_or(Vec::new(), |s| s.stations_across());
+                        across.push([at[0], at[1]]);
+                        let number = across.len() + 1;
+                        if c.job.set_stations(k, &across) {
+                            let n = |v: f64| bicam::cam::num(v).trim_end_matches('.').to_string();
+                            self.status = Some((format!("Station {} is X{} Y{} from the first: the same part is made there too. Undo takes it away", number, n(at[0]), n(at[1])), 0.0));
+                        }
+                        c.pick_station = None;
+                    }
+                }
+            }
             // and so does a click that lines an axis up with an edge
             let aligning = doc.cam.as_ref().is_some_and(|c| c.pick_axis != 0 && c.job.turn.is_none());
             if aligning {
@@ -5443,7 +6334,28 @@ impl App {
                     }
                 }
             } else if zeroing {
-                if let (Some((at, kind)), Some(c)) = (r.clicked_point, doc.cam.as_mut()) {
+                if let (Some((k, at, kind, face)), Some(c)) = (r.clicked_fixture, doc.cam.as_mut()) {
+                    // a fixture read from a model file: the zero is put on it, and is the fixture's own from then on
+                    let (xy, z) = (c.zero_sets != 2, c.zero_sets != 1);
+                    // (a face: its middle or its front left corner, as chosen, at its top)
+                    let corner = c.zero_where == 1;
+                    let at = match face {
+                        Some((lo, hi)) if corner => [lo[0], lo[1], hi[2]],
+                        _ => at,
+                    };
+                    if c.job.set_zero_on_fixture(k, at, xy, z) {
+                        c.face_marks.clear();
+                        c.pick_zero = false;
+                        c.replace = true;
+                        let what = match (xy, z) {
+                            (true, true) => "X0 Y0 Z0",
+                            (true, false) => "X0 Y0",
+                            _ => "Z0",
+                        };
+                        let name = c.job.clamps.get(k).map(|c| c.name.clone()).unwrap_or_default();
+                        self.status = Some((format!("{} is now on the fixture {}, at the {} you clicked. It stays on that point of the fixture wherever the fixture is moved. Undo takes it back", what, name, ["corner", "middle of the edge", "centre of the rim", if corner { "front left corner of the face" } else { "middle of the face" }][kind.min(3) as usize]), 0.0));
+                    }
+                } else if let (Some((at, kind)), Some(c)) = (r.clicked_point, doc.cam.as_mut()) {
                     // a corner or an edge: the zero goes to that very point
                     let (xy, z) = (c.zero_sets != 2, c.zero_sets != 1);
                     c.job.zero_at(at, xy, z);
@@ -5584,10 +6496,12 @@ impl App {
             self.docs[i].preview.model_edges = None;
             self.docs[i].preview.wires = None;
             self.docs[i].preview.props.clear();
+            self.docs[i].preview.swiss = None;
             self.docs[i].preview.machine = None;
             self.docs[i].preview.stock_box = None;
             self.docs[i].preview.stock_round = None;
             self.docs[i].preview.clamps.clear();
+            self.docs[i].preview.fixtures.clear();
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(0.0)))
             .show(ctx, |ui| {
@@ -5752,7 +6666,9 @@ impl App {
         let now = ctx.input(|i| i.time);
         if !typing && !ctx.input(|i| i.pointer.any_down()) && (now - cam.history_checked).abs() > 0.25 {
             cam.history_checked = now;
-            cam.history.note(&mut cam.job);
+            if cam.history.note(&mut cam.job) {
+                cam.changes += 1;
+            }
         }
         // a job made again from a program that was opened: the program stays as it was opened. It is looked
         // through for collisions all the same, once, as it stands
@@ -5780,8 +6696,8 @@ impl App {
                     Some(t) => serde_json::to_string(&t.ops).unwrap_or_default(),
                     None => serde_json::to_string(&cam.job.ops).unwrap_or_default(),
                 },
-                serde_json::to_string(&cam.job.clamps).unwrap_or_default(),
-                (cam.job.hold_clear, cam.job.collide)
+                format!("{:?}", cam.job.clamps),
+                (cam.job.hold_clear, cam.job.collide, cam.job.stations_by, cam.job.stations_order)
             ));
             if cam.posted == Some(key) || ctx.input(|i| i.pointer.any_down()) {
                 return;
@@ -5840,17 +6756,17 @@ impl App {
                 Some(t) => format!("{}|{}|{}|{}|{}|{}|{}", serde_json::to_string(&t.ops).unwrap_or_default(), t.profile.len(), t.axis, t.flip, t.bar, t.face_stock, t.max_rpm + if t.coolant { 0.5 } else { 0.0 }),
                 None => serde_json::to_string(&job.ops).unwrap_or_default(),
             },
-            serde_json::to_string(&job.clamps).unwrap_or_default(),
+            format!("{:?}", job.clamps),
             job.name,
             job.program,
             job.top,
             job.clearance,
             job.retract,
             job.wcs,
-            format!("{}{:?}", job.coolant, (job.hold_clear, job.collide)),
+            format!("{}{:?}", job.coolant, (job.hold_clear, job.collide, job.stations_by, job.stations_order)),
             job.geometry.chains.len() as f64 + job.scale,
             job.placement,
-            (job.stock_box, job.arcs, job.machine, job.post, job.rotary, job.feed_opt, serde_json::to_string(&job.post_edit).unwrap_or_default(), job.turn.as_ref().map(|t| [&t.chuck_open, &t.chuck_close, &t.catcher_out, &t.catcher_in, &t.sub_open, &t.sub_close, &t.sub_on, &t.sub_off, &t.tail_in, &t.tail_out, &t.steady_on, &t.steady_off].map(|c| c.clone())), job.geometry.chains.iter().map(|c| c.pts.len()).sum::<usize>(), job.geometry.holes.len(), job.turn.as_ref().map(|t| (t.back_stock, t.machine, t.setter_down.clone(), t.setter_up.clone(), t.setter_call.clone(), t.measured.clone(), t.swiss)), (job.wire.clone(), job.setter.clone(), job.measured.clone(), job.torch.clone()))
+            (job.stock_box, job.arcs, job.machine, job.post, job.rotary, job.feed_opt, serde_json::to_string(&job.post_edit).unwrap_or_default(), job.turn.as_ref().map(|t| [&t.chuck_open, &t.chuck_close, &t.catcher_out, &t.catcher_in, &t.sub_open, &t.sub_close, &t.sub_on, &t.sub_off, &t.sub_sync, &t.sub_unsync, &t.sub_eject, &t.regrip_hold, &t.regrip_free, &t.ch1_head, &t.ch2_head, &t.ch1_wait, &t.ch2_wait, &t.ch2_slide, &t.tail_in, &t.tail_out, &t.steady_on, &t.steady_off].map(|c| c.clone())), job.geometry.chains.iter().map(|c| c.pts.len()).sum::<usize>(), job.geometry.holes.len(), job.turn.as_ref().map(|t| (t.back_stock, t.machine, t.setter_down.clone(), t.setter_up.clone(), t.setter_call.clone(), t.measured.clone(), t.swiss, t.wording.clone())), (job.wire.clone(), job.setter.clone(), job.measured.clone(), job.torch.clone()))
         ));
         if cam.posted == Some(key) || ctx.input(|i| i.pointer.any_down()) {
             return;
@@ -5898,6 +6814,10 @@ impl App {
                 2 => {
                     let ctx = ui.ctx().clone();
                     self.pick(&ctx, || rfd::FileDialog::new().add_filter("Drawings and models", &["dxf", "svg", "igs", "iges", "plt", "hpgl", "csv", "stl", "obj", "step", "stp"]).pick_file().map(Picked::Relink));
+                }
+                6 => {
+                    let ctx = ui.ctx().clone();
+                    self.pick(&ctx, || rfd::FileDialog::new().add_filter("3D models", &["step", "stp", "stl", "obj"]).pick_file().map(Picked::FixtureFile));
                 }
                 5 => {
                     let ctx = ui.ctx().clone();
@@ -5949,24 +6869,60 @@ impl App {
             match (what, at) {
                 (0, _) if !name.trim().is_empty() => {
                     if let Some(item) = self.docs[i].cam.as_ref().and_then(|c| c.job.held_item(index, name.trim())) {
-                        match at {
-                            Some(k) => self.settings.holds[k] = item,
-                            None => self.settings.holds.push(item),
+                        // (a fixture read from a model file: its model goes into the library's folder first)
+                        let model = self.docs[i].cam.as_ref().and_then(|c| c.job.clamps.get(index)).and_then(|c| c.shape.as_ref()).map(|s| s.stl());
+                        let kept = match model {
+                            Some(bytes) if !item.model.is_empty() => self.keep_fixture_model(&item.model, &bytes),
+                            _ => Ok(()),
+                        };
+                        match kept {
+                            Ok(()) => {
+                                match at {
+                                    Some(k) => self.settings.holds[k] = item,
+                                    None => self.settings.holds.push(item),
+                                }
+                                self.status = Some((format!("Kept \"{}\" in the library of holding devices", name.trim()), 0.0));
+                            }
+                            Err(why) => self.error = Some(format!("Could not keep the model of \"{}\" in the library:\n{}", name.trim(), why)),
                         }
-                        self.status = Some((format!("Kept \"{}\" in the library of holding devices", name.trim()), 0.0));
                     }
                 }
                 (1, Some(k)) => {
                     let item = self.settings.holds[k].clone();
-                    if let Some(cam) = self.docs[i].cam.as_mut() {
-                        cam.hold_tab = item.kind.min(2);
-                        cam.job.add_held(&item);
-                        cam.refit = true;
-                        cam.posted = None;
+                    // (a fixture kept with its model: the model is read back from the library's folder)
+                    let shape = if item.model.is_empty() { None } else { Some(self.kept_fixture_model(&item)) };
+                    match shape {
+                        Some(Err(why)) => self.error = Some(format!("Could not put \"{}\" on the job:\n{}", item.name, why)),
+                        shape => {
+                            if let Some(cam) = self.docs[i].cam.as_mut() {
+                                cam.hold_tab = item.kind.min(2);
+                                match shape {
+                                    Some(Ok(shape)) => {
+                                        let k = cam.job.add_fixture_model(&item.name, shape);
+                                        // (kept with a zero of its own: the job's zero is on it at once)
+                                        if let (Some(zero), true) = (item.zero, item.zero_axes & 3 != 0) {
+                                            if cam.job.give_fixture_zero(k, zero, item.zero_axes & 1 != 0, item.zero_axes & 2 != 0) {
+                                                cam.replace = true;
+                                                self.status = Some((format!("Put \"{}\" on the job, and {} on it as it was kept: the part is placed from the fixture's zero. Undo takes it back", item.name, ["", "X0 Y0", "Z0", "X0 Y0 Z0"][(item.zero_axes & 3) as usize]), 0.0));
+                                            }
+                                        }
+                                    }
+                                    _ => cam.job.add_held(&item),
+                                }
+                                cam.refit = true;
+                                cam.posted = None;
+                            }
+                        }
                     }
                 }
                 (2, Some(k)) => {
-                    self.settings.holds.remove(k);
+                    let gone = self.settings.holds.remove(k);
+                    // (its model goes with it, unless something else in the library is the same model)
+                    if !gone.model.is_empty() && !self.settings.holds.iter().any(|h| h.model == gone.model) {
+                        if let Some(path) = self.fixture_file(&gone.model) {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
                 }
                 (3, _) => {
                     let added = bicam::cam::HoldItem::restore(&mut self.settings.holds);
@@ -6926,6 +7882,15 @@ impl App {
                             } else if state.job.placement.origin == cam::OriginXY::Picked || state.job.placement.zero == cam::ZeroZ::Picked {
                                 ui.weak("The zero is at a point you picked. Choose another under X0 Y0 at or Z0 at to let go of it.");
                             }
+                            if state.pick_zero && state.job.clamps.iter().any(|c| c.shape.is_some()) {
+                                ui.colored_label(accent, "Or click a corner, an edge, a hole or a face of the fixture: the zero is then the fixture's own, and stays on it.");
+                            }
+                            let (on_xy, on_z) = state.job.zero_on_fixture();
+                            if !state.pick_zero && (on_xy || on_z) {
+                                let (says_xy, says_z) = state.job.zero_says();
+                                let says = if on_xy { says_xy } else { says_z };
+                                ui.weak(format!("{} is {}{}. It stays on that point of the fixture wherever the fixture is moved, and the part is placed from it. Choose another under X0 Y0 at or Z0 at to take it off the fixture.", match (on_xy, on_z) { (true, true) => "The zero", (true, false) => "X0 Y0", _ => "Z0" }, says[..1].to_lowercase(), &says[1..]));
+                            }
                         }); }
                     let n_clamps = state.job.clamps.len();
                     { let branch_says: String = if n_clamps == 0 { "none".to_string() } else { format!("{}", n_clamps) }; let branch_title: &str = "Holding devices"; tree_branch(ui, "cam_clamps", 22.0, Glyph::Clamp, branch_title, &branch_says, "What holds the stock: clamps and vises. The tool is never sent into one: a toolpath that would hit a holding device is left out of the program until it is put right.", |ui| {
@@ -6965,6 +7930,19 @@ impl App {
                             let mut held: Option<(u32, f64, f64)> = None;
                             let before = state.job.clamps.clone();
                             let grips: Vec<f64> = before.iter().map(|c| state.job.vise_grip(c.vise)).collect();
+                            // (the fixture the zero is on, where that zero is just now, and the stock's front left corner)
+                            let zero_fixture = state.job.fixture_zero().filter(|_| state.job.zero_on_fixture() != (false, false));
+                            let stock_corner = state.job.stock_box.map(|b| b.0);
+                            // (the same part held at more than one station of a fixture read from a file)
+                            let stock_size = state.job.stock_box.map_or([100.0, 100.0], |b| [b.1[0] - b.0[0], b.1[1] - b.0[1]]);
+                            let first_offset = state.job.wcs.clamp(54, 59);
+                            let mut pick_station = state.pick_station;
+                            let mut grid = state.station_grid;
+                            if grid.2 == 0.0 && grid.3 == 0.0 {
+                                (grid.2, grid.3) = ((stock_size[0] + 20.0).round(), (stock_size[1] + 20.0).round());
+                            }
+                            let (mut reach, mut order) = (state.job.stations_by, state.job.stations_order);
+                            let mut stations_set: Option<(usize, Vec<[f64; 2]>)> = None;
                             let v = |ui: &mut egui::Ui, v: &mut f64, p: &str, tip: &str| {
                                 ui.add(egui::DragValue::new(v).speed(0.25).max_decimals(2).prefix(p)).on_hover_text(tip);
                             };
@@ -7031,16 +8009,135 @@ impl App {
                                 }
                                 ui.horizontal(|ui| {
                                     ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(190.0));
-                                    if c.fixture {
+                                    if c.shape.is_none() && c.fixture {
                                         ui.weak("fixture");
                                     }
                                     if ui.small_button("Delete").clicked() {
                                         gone = Some(k);
                                     }
-                                    if ui.small_button("Keep").on_hover_text("Keep this in the library under the name it has here, to put on other jobs. A name already in the library is replaced").clicked() {
+                                    if ui.small_button("Keep").on_hover_text("Keep this in the library under the name it has here, to put on other jobs. A name already in the library is replaced. A fixture read from a file is kept with its model, and with the zero if the zero is on it").clicked() {
                                         keep = Some((k, c.name.clone()));
                                     }
+                                    // (said after the buttons, which a long line would push out of the window)
+                                    if c.shape.is_some() {
+                                        ui.weak(if zero_fixture.is_some_and(|z| z.0 == k) { "from a file, with the zero on it" } else { "from a file" });
+                                    }
                                 });
+                                if c.shape.is_some() {
+                                    // ---- a fixture read from a model file: placed and turned, never stretched ----
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        match (zero_fixture.filter(|z| z.0 == k), stock_corner) {
+                                            (Some((_, zero)), Some(stock)) => {
+                                                // (the zero is on this fixture: what can be moved on it is the stock)
+                                                let was = [stock[0] - zero[0], stock[1] - zero[1]];
+                                                let mut now = was;
+                                                v(ui, &mut now[0], "Stock X ", "Where the front left corner of the stock is from the zero on this fixture. Change it to move the stock, and the part in it, on the fixture: the zero stays where it is");
+                                                v(ui, &mut now[1], "Stock Y ", "Where the front left corner of the stock is from the zero on this fixture. Change it to move the stock, and the part in it, on the fixture: the zero stays where it is");
+                                                c.at = [c.at[0] - (now[0] - was[0]), c.at[1] - (now[1] - was[1])];
+                                            }
+                                            _ => {
+                                                v(ui, &mut c.at[0], "X ", "The front left corner of the fixture, seen from above");
+                                                v(ui, &mut c.at[1], "Y ", "The front left corner of the fixture, seen from above");
+                                            }
+                                        }
+                                        v(ui, &mut c.height, "Z ", "How far its highest point stands above the top of the stock, mm: less than nothing when it is below. A fixture raised into the stock is let down again until the stock sits on it");
+                                        if ui.small_button("Turn").on_hover_text("Turn the fixture a quarter turn anticlockwise, seen from above, about its middle").clicked() {
+                                            c.turn_shape();
+                                        }
+                                        c.fit_shape();
+                                        if let Some(shape) = &c.shape {
+                                            let size = shape.size();
+                                            ui.weak(format!("{:.1} x {:.1} x {:.1} mm", size[0], size[1], size[2])).on_hover_text(format!("Read from {}: {} triangles. Tools are kept out of its true shape as it is seen from above, to within about {:.1} mm", shape.file, shape.triangles(), shape.cell()));
+                                        }
+                                    });
+                                    // ---- the same part held again at more places on it ----
+                                    let mut across = c.shape.as_ref().map_or(Vec::new(), |s| s.stations_across());
+                                    let was = across.clone();
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(format!("Stations: {}", across.len() + 1)).on_hover_text("The same part held at more than one place on this fixture. The first station is where the job's zero is, and each of the others is so far from it, across. The toolpaths are made once, and the program makes them at every station");
+                                        if ui.small_button("Add station").on_hover_text("Another station, as far on from the last as the last is from the one before it. How far it is from the first can then be typed").clicked() {
+                                            let last = across.last().copied().unwrap_or([0.0, 0.0]);
+                                            let one_back = if across.len() >= 2 { across[across.len() - 2] } else { [0.0, 0.0] };
+                                            let step = if across.is_empty() { [(stock_size[0] + 20.0).round(), 0.0] } else { [last[0] - one_back[0], last[1] - one_back[1]] };
+                                            across.push([last[0] + step[0], last[1] + step[1]]);
+                                        }
+                                        if ui.add(egui::SelectableLabel::new(pick_station == Some(k), "Click on the fixture")).on_hover_text("Then click a corner, an edge, a hole or a face of this fixture in the view: another station is added with its zero there, across. Press again to give it up").clicked() {
+                                            pick_station = if pick_station == Some(k) { None } else { Some(k) };
+                                        }
+                                        if !across.is_empty() && ui.small_button("Only the first").on_hover_text("Take every station but the first away").clicked() {
+                                            across.clear();
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label("In rows:").on_hover_text("Set the stations out in rows: so many along X and so many along Y, so far apart, the first where the job's zero is");
+                                        ui.add(egui::DragValue::new(&mut grid.0).range(1..=32).prefix("along X ")).on_hover_text("How many stations along X");
+                                        v(ui, &mut grid.2, "every ", "How far apart the stations are along X, mm");
+                                        ui.add(egui::DragValue::new(&mut grid.1).range(1..=32).prefix("along Y ")).on_hover_text("How many rows of them along Y");
+                                        v(ui, &mut grid.3, "every ", "How far apart the rows are along Y, mm");
+                                        if ui.small_button("Set out").on_hover_text(format!("Replace this fixture's stations with these rows. A fixture has {} stations at most", bicam::cam::fixture::MOST_STATIONS)).clicked() {
+                                            across.clear();
+                                            for row in 0..grid.1 {
+                                                for col in 0..grid.0 {
+                                                    if row + col > 0 {
+                                                        across.push([col as f64 * grid.2, row as f64 * grid.3]);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let mut away = None;
+                                    for n in 0..across.len() {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(20.0);
+                                            ui.label(format!("Station {}", n + 2));
+                                            v(ui, &mut across[n][0], "X ", "How far this station is from the first along X, mm");
+                                            v(ui, &mut across[n][1], "Y ", "How far this station is from the first along Y, mm");
+                                            let offset = first_offset + n as u32 + 1;
+                                            ui.weak(if reach == bicam::cam::StationsBy::Moved { format!("in G{}", first_offset) } else if offset <= 59 { format!("G{}", offset) } else { "not in the program: no work offset after G59".to_string() });
+                                            if ui.small_button("x").on_hover_text("Take this station away").clicked() {
+                                                away = Some(n);
+                                            }
+                                        });
+                                    }
+                                    if let Some(n) = away {
+                                        across.remove(n);
+                                    }
+                                    if !across.is_empty() {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(8.0);
+                                            ui.label("Reached by");
+                                            for by in bicam::cam::StationsBy::ALL {
+                                                let tip = match by {
+                                                    bicam::cam::StationsBy::Offsets => "Each station has a work offset of its own, from the job's on: G54, G55 and so on to G59. Each is set at the machine, so each part can be put right by itself. The setup sheet lists how far each is from the first",
+                                                    bicam::cam::StationsBy::Moved => "Every station is in the job's one work offset, and the program adds how far each is from the first to its X and Y. Any number of stations; only the first is set at the machine",
+                                                };
+                                                if ui.selectable_label(reach == by, by.name()).on_hover_text(tip).clicked() {
+                                                    reach = by;
+                                                }
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(8.0);
+                                            ui.label("Order");
+                                            for o in bicam::cam::StationsOrder::ALL {
+                                                let tip = match o {
+                                                    bicam::cam::StationsOrder::ByTool => "Each tool does every part before the next tool is called: the fewest tool changes",
+                                                    bicam::cam::StationsOrder::ByPart => "Each part is finished before the next is started: the tools are changed again for every part",
+                                                };
+                                                if ui.selectable_label(order == o, o.name()).on_hover_text(tip).clicked() {
+                                                    order = o;
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if across != was {
+                                        stations_set = Some((k, across));
+                                    }
+                                    continue;
+                                }
                                 ui.horizontal(|ui| {
                                     ui.add_space(8.0);
                                     v(ui, &mut c.at[0], "X ", "Front left corner of the clamp");
@@ -7068,8 +8165,22 @@ impl App {
                             if let Some((k, name)) = keep {
                                 state.hold_cmd = Some((0, k, name));
                             }
+                            // the stations of a fixture, as they were set here
+                            if let Some((k, across)) = stations_set {
+                                state.job.set_stations(k, &across);
+                            }
+                            (state.job.stations_by, state.job.stations_order) = (reach, order);
+                            state.station_grid = grid;
+                            if pick_station.is_some() && state.pick_station != pick_station {
+                                // (one thing is picked in the view at a time)
+                                state.pick_zero = false;
+                                state.pick_axis = 0;
+                                state.pick_face = false;
+                            }
+                            state.pick_station = pick_station;
                             if let Some(k) = gone {
                                 state.job.remove_clamp(k);
+                                state.pick_station = None;
                             }
                             // (and the jaws follow the stock, if that has changed size)
                             if !dragging {
@@ -7122,6 +8233,12 @@ impl App {
                                 })
                                 .response
                                 .on_hover_text("Something the stock is mounted on or located against. It is a box like a clamp after that: stretch or move it as you like");
+                                // (the fixture itself, from the file it was drawn in: on a mill, where the tool comes down past it)
+                                if state.job.turn.is_none() && state.job.wire.is_none() && state.job.torch.is_none()
+                                    && ui.small_button("Add fixture from a file...").on_hover_text("Read the fixture itself from a STEP, STL or OBJ file. It is stood under the stock with the stock sitting on it and drawn in its true shape, and tools are kept out of that shape, not out of a box round it").clicked()
+                                {
+                                    state.file_cmd = Some(6);
+                                }
                                 }
                                 ui.menu_button("From library", |ui| {
                                     // this tab's kind, by heading, so no one list is long
@@ -7158,8 +8275,11 @@ impl App {
                             });
                         }
                         let mut choose: Option<(usize, bool)> = None;
+                        let mut picked: Option<(usize, RowDo)> = None;
+                        let mut pointed: Option<usize> = None;
                         let mut rows: Vec<(usize, egui::Response)> = Vec::new();
                         let holes = state.job.geometry.holes.len();
+                        let many = state.job.ops.len();
                         for k in 0..state.job.ops.len() {
                             let summary = state.summary.get(k).copied().flatten();
                             let auto = if state.job.ops[k].chains.is_empty() { cam::auto_chains(&state.job.ops[k], &state.job.geometry).len() } else { 0 };
@@ -7193,7 +8313,13 @@ impl App {
                                 ui.checkbox(&mut op.enabled, "").on_hover_text("Ticked: this toolpath is in the program. Unticked: it stays in the job but is left out");
                                 // (the row is the button: a click opens the toolpath's window)
                                 let w = (ui.available_width() - 2.0).max(60.0);
-                                let r = tree_row(ui, w, 0.0, glyph_of(op.kind), colour, &format!("{}  {}", k + 1, op.name), "", Some(&format!("{}  -  {}", tool, toolpath)), chosen, Mark::Dot(dot)).on_hover_text(tip);
+                                let r = tree_row(ui, w, 0.0, glyph_of(op.kind), colour, &format!("{}  {}", k + 1, op.name), "", Some(&format!("{}  -  {}", tool, toolpath)), chosen, Mark::Dot(dot));
+                                // (a right click selects the row and brings up what can be done with it)
+                                if r.secondary_clicked() {
+                                    pointed = Some(k);
+                                }
+                                row_menu(&r, k, many, op.enabled, &mut picked);
+                                let r = if r.context_menu_opened() { r } else { r.on_hover_text(tip) };
                                 if r.clicked() {
                                     choose = Some((k, true));
                                 }
@@ -7214,6 +8340,16 @@ impl App {
                             let was = state.sel == k && ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
                             state.sel = k;
                             ctx.data_mut(|d| d.insert_temp(id, !was));
+                        }
+                        if let Some(k) = pointed {
+                            state.sel = k;
+                        }
+                        if let Some((k, what)) = picked {
+                            let (sel, open) = row_do(&mut state.job.ops, &mut state.summary, k, what, |op| &mut op.name, |op| &mut op.enabled);
+                            state.sel = sel;
+                            if open {
+                                ctx.data_mut(|d| d.insert_temp(egui::Id::new("cam_op_win"), true));
+                            }
                         }
                     }
                     // ---- the library of holding devices, in a window of its own ----
@@ -7324,6 +8460,14 @@ impl App {
                             state.placed();
                         }
                         None => {
+                            // (a zero that is a fixture's own: once that fixture has been moved, turned, raised or
+                            // lowered, the part is placed again from the zero)
+                            let (on_xy, on_z) = state.job.zero_on_fixture();
+                            if let (true, Some((_, p))) = (on_xy || on_z, state.job.fixture_zero()) {
+                                if (on_xy && (p[0].abs() > 1e-6 || p[1].abs() > 1e-6)) || (on_z && p[2].abs() > 1e-6) {
+                                    state.replace = true;
+                                }
+                            }
                             if state.replace && !dragging {
                                 state.replace = false;
                                 state.job.place();
@@ -9996,13 +11140,102 @@ fn tree_branch(ui: &mut egui::Ui, key: &'static str, indent: f32, glyph: Glyph, 
     ctx.data_mut(|d| d.insert_temp(id, open));
 }
 
+/// What was chosen from the menu a right click on a toolpath's row brings up.
+#[derive(Clone, Copy, PartialEq)]
+enum RowDo {
+    Open,
+    Copy,
+    InOrOut,
+    Up,
+    Down,
+    Delete,
+}
+
+/// The menu a right click on a toolpath's row brings up: what the small buttons over the list do, for the row
+/// under the pointer and not the selected one. `k` is the row, `count` how many there are, and `enabled`
+/// whether the toolpath is in the program.
+fn row_menu(r: &egui::Response, k: usize, count: usize, enabled: bool, picked: &mut Option<(usize, RowDo)>) {
+    r.context_menu(|ui| {
+        ui.set_min_width(200.0);
+        let mut item = |ui: &mut egui::Ui, on: bool, name: &str, tip: &str, what: RowDo| {
+            if ui.add_enabled(on, egui::Button::new(name)).on_hover_text(tip).clicked() {
+                *picked = Some((k, what));
+                ui.close_menu();
+            }
+        };
+        item(ui, true, "Open its settings", "Open this toolpath's settings in a window", RowDo::Open);
+        item(ui, true, "Copy", "Make a copy of this toolpath, below it", RowDo::Copy);
+        if enabled {
+            item(ui, true, "Leave out of the program", "Keep this toolpath in the job, but leave it out of the program", RowDo::InOrOut);
+        } else {
+            item(ui, true, "Put back in the program", "This toolpath is left out of the program: put it back in", RowDo::InOrOut);
+        }
+        ui.separator();
+        item(ui, k > 0, "Move up", "Run this toolpath earlier", RowDo::Up);
+        item(ui, k + 1 < count, "Move down", "Run this toolpath later", RowDo::Down);
+        ui.separator();
+        item(ui, true, "Delete", "Delete this toolpath", RowDo::Delete);
+    });
+}
+
+/// Does to a list of toolpaths what was chosen from a row's menu, what is said of each toolpath going with it.
+/// Gives the row to select afterwards, and whether its window is to be opened.
+fn row_do<T: Clone>(ops: &mut Vec<T>, summary: &mut Vec<Option<(f64, usize)>>, k: usize, what: RowDo, name: impl Fn(&mut T) -> &mut String, enabled: impl Fn(&mut T) -> &mut bool) -> (usize, bool) {
+    let n = ops.len();
+    if k >= n {
+        return (k.min(n.saturating_sub(1)), false);
+    }
+    let told = summary.len() == n;
+    match what {
+        RowDo::Open => (k, true),
+        RowDo::Copy => {
+            let mut copy = ops[k].clone();
+            let called = name(&mut copy);
+            *called = format!("{} copy", called);
+            ops.insert(k + 1, copy);
+            // (a copy cuts what the toolpath it was made from cuts)
+            if told {
+                summary.insert(k + 1, summary[k]);
+            }
+            (k + 1, false)
+        }
+        RowDo::InOrOut => {
+            let on = enabled(&mut ops[k]);
+            *on = !*on;
+            (k, false)
+        }
+        RowDo::Up if k > 0 => {
+            ops.swap(k, k - 1);
+            if told {
+                summary.swap(k, k - 1);
+            }
+            (k - 1, false)
+        }
+        RowDo::Down if k + 1 < n => {
+            ops.swap(k, k + 1);
+            if told {
+                summary.swap(k, k + 1);
+            }
+            (k + 1, false)
+        }
+        RowDo::Up | RowDo::Down => (k, false),
+        RowDo::Delete => {
+            ops.remove(k);
+            if told {
+                summary.remove(k);
+            }
+            (k.min(ops.len().saturating_sub(1)), false)
+        }
+    }
+}
+
 /// Lets the rows of a list be dragged up and down to put them in another order. `rows` is every row drawn,
 /// with its place in the list it stands for. While one is dragged, a line shows where it would go; when it
 /// is let go, this gives the place it came from and the place to put it (as the list is before it is taken out).
 fn drag_rows(ui: &egui::Ui, key: &'static str, rows: &[(usize, egui::Response)]) -> Option<(usize, usize)> {
     let id = egui::Id::new(("row_drag", key));
     let ctx = ui.ctx();
-    if let Some((k, _)) = rows.iter().find(|(_, r)| r.drag_started()) {
+    if let Some((k, _)) = rows.iter().find(|(_, r)| r.drag_started_by(egui::PointerButton::Primary)) {
         ctx.data_mut(|d| d.insert_temp(id, *k));
     }
     let from = ctx.data(|d| d.get_temp::<usize>(id))?;
@@ -10349,7 +11582,7 @@ impl App {
                         (TurnKind::TailOut, "Tailstock out", "Take the tailstock back, before drilling, boring or parting off"),
                         (TurnKind::SteadyOn, "Steady on", "Fit a steady part way along the part. The toolpaths after this stop short of it"),
                         (TurnKind::SteadyOff, "Steady off", "Take the steady off again"),
-                        (TurnKind::BarFeed, "Bar feed", "Open the chuck and let the bar come forward to a stop in the turret, then close it: the start of the next part"),
+                        (TurnKind::BarFeed, "Bar feed", "Open the chuck and let the bar come forward to a stop in the turret, then close it: the start of the next part. On a sliding headstock the stop is the cut-off blade, and the headstock goes back along the bar"),
                         (TurnKind::CatcherOut, "Parts catcher out", "Swing the parts catcher under the part, before parting off (M36)"),
                         (TurnKind::CatcherIn, "Parts catcher in", "Take the parts catcher back (M37)"),
                         (TurnKind::SubPickup, "Sub-spindle pick up", "The sub-spindle comes up and takes hold of the front of the part. Put Part off after it"),
@@ -10597,7 +11830,8 @@ impl App {
                                 ui.add(egui::DragValue::new(&mut t.max_rpm).range(100.0..=20000.0).speed(50.0).max_decimals(0).suffix(" rpm")).on_hover_text("As fast as the spindle may turn (G50). At constant surface speed the spindle speeds up as the tool nears the centre, up to this");
                                 ui.end_row();
                                 param_label(ui, "Coolant");
-                                ui.checkbox(&mut t.coolant, "M8 / M9");
+                                let codes = if t.wording.on() { format!("{} / {}", t.wording.coolant[0], t.wording.coolant[1]) } else { "M8 / M9".to_string() };
+                                ui.checkbox(&mut t.coolant, codes);
                                 ui.end_row();
                             });
                         }); }
@@ -10642,8 +11876,68 @@ impl App {
                     { let branch_says: String = if !state.job.collide.on { "not looked for".to_string() } else if n_hits == 0 && !state.scan.avoided.is_empty() { format!("none found, {} avoided", state.scan.avoided.len()) } else if n_hits == 0 { "none found".to_string() } else { format!("{} FOUND", n_hits) }; let branch_title: &str = "Collisions"; tree_branch(ui, "turn_collide", 0.0, if n_hits > 0 { Glyph::Alert } else { Glyph::Shield }, branch_title, &branch_says, "Everything that would run into something, found by following the turning program move by move: the tool against the bar as it is turned away, the chuck's jaws and the tailstock, and the lathe itself.", |ui| {
                             collisions_body(ui, &mut state.job.collide, &state.scan, &mut state.show_hit, &mut state.look_at);
                         }); }
-                    let lathe_says = if t.machine.on { format!("{:.0} mm chuck, bar {:.1} mm out", t.machine.chuck_dia, t.stick_out()) } else { "not checked".to_string() };
+                    let lathe_says = if t.wording.on() { cam::turn::Wording::MAKES[t.wording.make()].to_string() } else if t.machine.on { format!("{:.0} mm chuck, bar {:.1} mm out", t.machine.chuck_dia, t.stick_out()) } else { "not checked".to_string() };
                     { let branch_says: String = lathe_says.clone(); let branch_title: &str = "Machine"; tree_branch(ui, "turn_lathe", 0.0, Glyph::Machine, branch_title, &branch_says, "The size and shape of your lathe: chuck, jaws, turret and travel. Turn the checks on to be warned when a tool or its holder would hit something.", |ui| {
+                            // ---- whose words the program is written in ------------------------------------
+                            ui.horizontal(|ui| {
+                                ui.label("Post for");
+                                let mut make = t.wording.make();
+                                let was = make;
+                                egui::ComboBox::from_id_salt("turn_make").selected_text(cam::turn::Wording::MAKES[make]).show_ui(ui, |ui| {
+                                    for (k, name) in cam::turn::Wording::MAKES.iter().enumerate() {
+                                        ui.selectable_value(&mut make, k, *name);
+                                    }
+                                }).response.on_hover_text("Which make of lathe the program is worded for. A Fanuc or Haas lathe has it as BiCAM writes it. Citizen Cincom M32 (type V) sets the job up for that sliding-headstock lathe and its Mitsubishi control: the gang tool post's work in $1, the turret's channel $2 with no work, the back spindle's in $3, tools called T0100 with the offset on the first move, spindles as M3 S1= and M23 S2=, and Citizen's codes for the collets, coolant and the end of the program. Every code can be changed below and under Support");
+                                if make != was {
+                                    t.set_make(make);
+                                }
+                            });
+                            if t.wording.on() {
+                                let w = &mut t.wording;
+                                ui.checkbox(&mut w.proved, "Checked against the machine's manual").on_hover_text("Until this is ticked every program is posted with a warning that its codes have not been proved on the machine. Tick it once a program has been read through against the lathe's own programming manual and every code below, and under Support, is right for it");
+                                egui::CollapsingHeader::new("The words of this post").id_salt("turn_wording").show(ui, |ui| {
+                                    egui::Grid::new("turn_wording_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+                                        let [rpm_main, rpm_sub] = &mut w.rpm;
+                                        let [css_main, css_sub] = &mut w.css;
+                                        let [clamp_main, clamp_sub] = &mut w.clamp;
+                                        let [stop_main, stop_sub] = &mut w.stop;
+                                        let [cool_on, cool_off] = &mut w.coolant;
+                                        let [end_main, end_sub] = &mut w.end;
+                                        for (label, code, hint, tip) in [
+                                            ("A channel begins", &mut w.begin, "left out", "What is written at the top of each channel, in place of G21 G18 G40 G97 G99"),
+                                            ("Tools sent home", &mut w.home, "left out", "What sends the tools home at the start and the end, in place of G28 U0. W0. Left empty, nothing is written"),
+                                            ("Tool called", &mut w.tool, "T{t}{t}", "How a tool is called: {t} is its station as two figures. T{t}00 gives T0100 for station 1"),
+                                            ("Tool's offset", &mut w.offset, "none", "The word that puts the tool's offset on, written on the first move after the tool is called: T{t} gives G0 X14. Z0. T01. Left empty, none is written"),
+                                            ("Spindle on", rpm_main, "G97 S{s} M3", "The main spindle set turning: {s} is the turns a minute"),
+                                            ("Back spindle on", rpm_sub, "G97 S{s} M3", "The back spindle set turning: {s} is the turns a minute"),
+                                            ("At surface speed", css_main, "by rpm", "The main spindle at a constant surface speed: {s} is the speed in m/min. Left empty, a toolpath set to a surface speed is run at the turns a minute that give it at the bar's diameter"),
+                                            ("Back, at surface speed", css_sub, "by rpm", "The back spindle at a constant surface speed. Left empty, it is run at the turns a minute that give the speed at the bar's diameter"),
+                                            ("Speed limit", clamp_main, "left out", "The fastest the main spindle may go at a constant surface speed: {s} is the limit. Left empty, nothing is written"),
+                                            ("Back speed limit", clamp_sub, "left out", "The same for the back spindle"),
+                                            ("Spindle stop", stop_main, "M5", "The main spindle stopped"),
+                                            ("Back spindle stop", stop_sub, "M5", "The back spindle stopped"),
+                                            ("Coolant on", cool_on, "left out", "Coolant on. Left empty, nothing is written"),
+                                            ("Coolant off", cool_off, "left out", "Coolant off"),
+                                            ("Wait", &mut w.dwell, "G4 P{s}", "A wait: {s} is the time in seconds"),
+                                            ("Program ends", end_main, "M99 or M30", "What ends the main spindle's channel. A semicolon begins a new line: M56;G999;N999;M2;M99 counts the part and goes round again on a Citizen"),
+                                            ("Back channel ends", end_sub, "M99 or M30", "What ends the back spindle's channel"),
+                                            ("All channels", &mut w.channels, "none", "The line that begins each channel the lathe's program has to have, with spaces between: $1 $2 $3. One the job gives no work is written with what is under A channel with no work"),
+                                            ("A channel with no work", &mut w.idle, "nothing", "What is written under the head of a channel the job gives no work"),
+                                        ] {
+                                            ui.label(label);
+                                            ui.add(egui::TextEdit::singleline(code).desired_width(150.0).hint_text(hint)).on_hover_text(tip);
+                                            ui.end_row();
+                                        }
+                                        ui.label("Not programmed");
+                                        ui.horizontal(|ui| {
+                                            ui.add(egui::DragValue::new(&mut w.unused.0).range(0..=99).prefix("from T")).on_hover_text("Stations on a tool post this post does not write a program for: the first of them. On the Citizen M32 these are the turret's, T21 to T30. A toolpath given one of them is warned of");
+                                            ui.add(egui::DragValue::new(&mut w.unused.1).range(0..=99).prefix("count ")).on_hover_text("How many stations, counted from the first. 0 for none");
+                                        });
+                                        ui.end_row();
+                                    });
+                                    ui.weak("A semicolon in any of these begins a new line. The codes for the collets, the back spindle, the channels and their waits are under Support.");
+                                });
+                            }
                             let least = t.least_out();
                             let m = &mut t.machine;
                             ui.checkbox(&mut m.on, "Check the job against this lathe").on_hover_text("Draw the chuck and its jaws in the view, let the program be played through, and report a tool that comes too near the jaws or the chuck, goes past the turret's travel, or a bar that stands out too far or is too big");
@@ -10705,8 +11999,41 @@ impl App {
                                     param_label(ui, "Headstock travel");
                                     ui.add(egui::DragValue::new(&mut t.swiss.stroke).range(1.0..=2000.0).speed(1.0).max_decimals(0).suffix(" mm")).on_hover_text("How far the headstock travels: the longest part it can feed out in one go");
                                     ui.end_row();
+                                    param_label(ui, "Guide bushing");
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut t.swiss.bushing, "fitted").on_hover_text("Unticked, the bushing has been left out and the collet alone holds the bar, as a chuck would: for a short part, or bar that is not round and true enough to run in a bushing. Turned bar may then be drawn back as far as you like, but the bar is held only at the collet, so how far out of it a tool cuts is checked instead");
+                                        if !t.swiss.bushing {
+                                            ui.add(egui::DragValue::new(&mut t.swiss.out_max).range(0.5..=20.0).speed(0.1).max_decimals(1).prefix("cut within ").suffix(" diameters")).on_hover_text("With no bushing: the furthest from the collet a tool may cut, as so many times the bar's diameter. Three is usual");
+                                        }
+                                    });
+                                    ui.end_row();
                                 });
-                                ui.weak("The chuck's checks do not apply: the guide bushing holds the bar at the tools.");
+                                ui.add_enabled(t.swiss.bushing, egui::Checkbox::new(&mut t.swiss.stretches, "Rough and finish a stretch at a time")).on_hover_text("Roughing works along the part in stretches no longer than turned bar may be drawn back, and a Finish turn that comes straight after a Rough turn takes its turn at each stretch: the stretch is roughed, finished, and only then is the bar fed on. Nothing goes back over bar that has left the bushing. Unticked, each toolpath runs the whole length on its own, as on a fixed headstock, and is checked for what it draws back");
+                                ui.checkbox(&mut t.swiss.again, "Run again for the next part (M99)").on_hover_text("The program ends M99 instead of M30, with the cut-off blade left across the end of the bar, and starts without sending the tools home: it goes round for one part after another. Put a Bar feed first in the list, which feeds the bar on against the blade, and a Part off last");
+                                ui.add_enabled(t.swiss.bushing, egui::Checkbox::new(&mut t.swiss.regrip, "Re-grip the bar for a long part")).on_hover_text("For a part longer than the headstock travels. Where the next toolpath, or the next stretch of roughing and finishing, would take the headstock past its travel, the tools go clear, the collet lets go of the bar, the headstock goes back along it and the collet takes a new hold. From there on the program's Z is that much less than the length along the part, and a remark in the program says by how much. While the collet is open only the guide bushing holds the bar, unless the lathe's codes say what else does. Needs the guide bushing, and Rough and finish a stretch at a time for a toolpath that is itself longer than the travel");
+                                ui.checkbox(&mut t.swiss.channels, "Two channels: both spindles cut at once").on_hover_text("The program is written in two parts, one for each channel of the control: the main spindle's work in the first, the sub-spindle's in the second. Each waits for the other where the part is handed over, and otherwise they run together, so the back of one part is cut while the front of the next is. Unticked, it is one program that does the work at each spindle in turn. How the channels begin, how they wait and the letter of the sub-spindle's slide are set with the lathe's codes below");
+                                ui.checkbox(&mut t.swiss.gang_on, "Tools sit on a gang").on_hover_text("The tools stand side by side in rows, each row for one kind of tool, and are numbered by where they sit. Ticked, every toolpath's station is checked against the row for its kind");
+                                if t.swiss.gang_on {
+                                    egui::Grid::new("turn_gang_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+                                        for (g, (label, tip)) in [
+                                            ("Turning tools", "The tools that cut the outside of the bar: turning, grooving, threading and the cut-off blade"),
+                                            ("End tools", "The tools that work on the end of the bar: drills, taps, reamers and boring bars"),
+                                            ("Driven tools", "The driven tools: cross drills, mills and the like"),
+                                            ("Sub-spindle tools", "The tools that work on the part once the sub-spindle holds it"),
+                                        ].into_iter().enumerate() {
+                                            param_label(ui, label);
+                                            ui.horizontal(|ui| {
+                                                ui.add(egui::DragValue::new(&mut t.swiss.gang[g].0).range(1..=99).prefix("from T")).on_hover_text(format!("{tip}. The number of the first position in the row"));
+                                                ui.add(egui::DragValue::new(&mut t.swiss.gang[g].1).range(0..=30).suffix(" positions")).on_hover_text("How many positions the row has");
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                                    if ui.small_button("Number the tools for the gang").on_hover_text("Give every tool a position in the row for its kind, in the order the tools are first used. Toolpaths that shared a tool still share it").clicked() {
+                                        bicam::cam::turn::gang_renumber(t);
+                                    }
+                                }
+                                ui.weak(if t.swiss.bushing { "The chuck's checks do not apply: the guide bushing holds the bar at the tools." } else { "The chuck's checks do not apply: the collet holds the bar, and how far out of it a tool cuts is checked." });
                             }
                             // ---- what the lathe has for each station, read back ---------------------
                             ui.horizontal(|ui| {
@@ -10798,6 +12125,45 @@ impl App {
                                     ui.add(egui::TextEdit::singleline(code).desired_width(70.0).hint_text("by hand")).on_hover_text(tip);
                                     ui.end_row();
                                 }
+                                if t.swiss.on {
+                                    // (a sliding headstock's sub-spindle takes hold of a part that is still turning)
+                                    for (label, code, tip) in [
+                                        ("Spindles in step", &mut t.sub_sync, "Sliding headstock: the code that sets the sub-spindle turning in step with the main spindle, for it to take hold of a part that is still turning: G199 on a Haas"),
+                                        ("Spindles apart", &mut t.sub_unsync, "Sliding headstock: the code that lets each spindle turn on its own again: G198 on a Haas"),
+                                        ("Part out", &mut t.sub_eject, "Sliding headstock: the code that puts the finished part out of the sub-spindle's collet. Left empty, the program stops for it to be taken out by hand"),
+                                    ] {
+                                        ui.label(label);
+                                        ui.add(egui::TextEdit::singleline(code).desired_width(70.0).hint_text("by hand")).on_hover_text(tip);
+                                        ui.end_row();
+                                    }
+                                    if t.swiss.regrip {
+                                        // (what else holds the bar still while the collet is open to take a new hold of it)
+                                        for (label, code, tip) in [
+                                            ("Hold the bar", &mut t.regrip_hold, "Re-gripping the bar: what is written before the collet opens, to have something other than the guide bushing hold the bar still while the headstock goes back along it. Left empty, nothing is written and the bushing alone holds it"),
+                                            ("Let the bar go", &mut t.regrip_free, "Re-gripping the bar: what is written once the collet has closed on the bar again, to let go of whatever held it"),
+                                        ] {
+                                            ui.label(label);
+                                            ui.add(egui::TextEdit::singleline(code).desired_width(70.0).hint_text("bushing")).on_hover_text(tip);
+                                            ui.end_row();
+                                        }
+                                    }
+                                    if t.swiss.channels {
+                                        for (label, code, hint, tip) in [
+                                            ("Channel 1 begins", &mut t.ch1_head, "$1", "Two channels: the line that begins the main spindle's part of the program. $1 on a Citizen or other Mitsubishi control"),
+                                            ("Channel 2 begins", &mut t.ch2_head, "$2", "Two channels: the line that begins the sub-spindle's part of the program"),
+                                            ("Channel 1 waits", &mut t.ch1_wait, "by hand", "Two channels: the line the first channel waits for the second with. {n} is the number of the wait, the same in both channels: !2L{n} on a Mitsubishi control, an M code such as M{n} on a Fanuc. Left empty, the program stops there"),
+                                            ("Channel 2 waits", &mut t.ch2_wait, "by hand", "Two channels: the line the second channel waits for the first with: !1L{n} on a Mitsubishi control"),
+                                            ("Sub-spindle slide", &mut t.ch2_slide, "B", "Two channels: the letter the second channel has for the sub-spindle's own slide, which it comes up on to take hold of the part. Z on most controls, where each channel has its own Z"),
+                                        ] {
+                                            ui.label(label);
+                                            ui.add(egui::TextEdit::singleline(code).desired_width(70.0).hint_text(hint)).on_hover_text(tip);
+                                            ui.end_row();
+                                        }
+                                        ui.label("First wait");
+                                        ui.add(egui::DragValue::new(&mut t.swiss.wait_from).range(0..=9999)).on_hover_text("Two channels: the number the first wait of the program is given. Each wait after it is one more: 1 for !2L1, or 500 where the waits are M500 and up");
+                                        ui.end_row();
+                                    }
+                                }
                             });
                             ui.weak("Add Centre drill, Tailstock in and out, and Steady on and off from Support on the toolbar. They take effect from their place in the list.");
                         }); }
@@ -10813,7 +12179,10 @@ impl App {
                         });
                     }
                     let mut choose: Option<(usize, bool)> = None;
+                    let mut picked: Option<(usize, RowDo)> = None;
+                    let mut pointed: Option<usize> = None;
                     let mut rows: Vec<(usize, egui::Response)> = Vec::new();
+                    let many = t.ops.len();
                     for k in 0..t.ops.len() {
                         let summary = state.summary.get(k).copied().flatten();
                         let op = &mut t.ops[k];
@@ -10855,7 +12224,13 @@ impl App {
                             ui.checkbox(&mut op.enabled, "").on_hover_text("Ticked: this toolpath is in the program. Unticked: it stays in the job but is left out");
                             // (the row is the button: a click opens the toolpath's window)
                             let w = (ui.available_width() - 2.0).max(60.0);
-                            let r = tree_row(ui, w, 0.0, glyph, colour, &format!("{}  {}", k + 1, op.name), "", Some(&sub), chosen, Mark::Dot(dot)).on_hover_text(tip);
+                            let r = tree_row(ui, w, 0.0, glyph, colour, &format!("{}  {}", k + 1, op.name), "", Some(&sub), chosen, Mark::Dot(dot));
+                            // (a right click selects the row and brings up what can be done with it)
+                            if r.secondary_clicked() {
+                                pointed = Some(k);
+                            }
+                            row_menu(&r, k, many, op.enabled, &mut picked);
+                            let r = if r.context_menu_opened() { r } else { r.on_hover_text(tip) };
                             if r.clicked() {
                                 choose = Some((k, true));
                             }
@@ -10876,12 +12251,23 @@ impl App {
                         state.sel = k;
                         ctx.data_mut(|d| d.insert_temp(id, !was));
                     }
+                    if let Some(k) = pointed {
+                        state.sel = k;
+                    }
+                    if let Some((k, what)) = picked {
+                        let (sel, open) = row_do(&mut t.ops, &mut state.summary, k, what, |op| &mut op.name, |op| &mut op.enabled);
+                        state.sel = sel;
+                        if open {
+                            ctx.data_mut(|d| d.insert_temp(egui::Id::new("turn_op_win"), true));
+                        }
+                    }
                 });
             for note in &state.notes {
                 ui.colored_label(ui.visuals().warn_fg_color, note);
             }
             let sel = state.sel;
             let len = t.length();
+            let sliding = t.swiss.on;
             // a toolpath just added opens its window, so its settings are there to fill in
             let op_win = egui::Id::new("turn_op_win");
             let seen = egui::Id::new("turn_op_seen");
@@ -10958,7 +12344,12 @@ impl App {
                         ui.add(egui::DragValue::new(&mut op.at_z).range(-5000.0..=5000.0).speed(0.5).max_decimals(2).suffix(" mm")).on_hover_text("Where on its own B axis the sub-spindle's chuck has hold of the part. It comes to 10 mm short of this at rapid with its chuck open, the rest of the way at a feed, and clamps. Put Part off after this, then Sub-spindle take over");
                         ui.end_row();
                     }
-                    if op.kind == TurnKind::BarFeed {
+                    if op.kind == TurnKind::BarFeed && sliding {
+                        // (a sliding headstock has no stop of its own)
+                        param_label(ui, "Stop");
+                        ui.label("The cut-off blade").on_hover_text("On a sliding headstock the Part off blade is the bar's stop. It is put across the end of the bar, the collet opens, the headstock goes back along the bar to where the next part begins, and the collet closes. The end of the bar is left in front of the finished face by what the job has On the face");
+                        ui.end_row();
+                    } else if op.kind == TurnKind::BarFeed {
                         param_label(ui, "Station");
                         ui.add(egui::DragValue::new(&mut op.tool).range(1..=24).prefix("T")).on_hover_text("The turret station the bar stop is in");
                         ui.end_row();
@@ -11159,6 +12550,9 @@ impl App {
                         ui.end_row();
                         param_label(ui, "Leave on faces");
                         mm(ui, &mut op.leave_z, 0.0, 5.0, "Left on shoulders for the finish cut");
+                        ui.end_row();
+                        param_label(ui, "Last pass");
+                        ui.checkbox(&mut op.tidy, "Along the shape of the part").on_hover_text("Each pass along the bar stops at the first shoulder or slope in its way, so the passes leave a step standing at each one, up to a depth of cut high. Ticked, a last pass follows the shape of the part and takes those steps down, so the finishing cut is the same all the way. Unticked, the steps are left for the finishing tool");
                         ui.end_row();
                     }
                     TurnKind::BoreRough | TurnKind::BoreFinish => {
@@ -11529,6 +12923,16 @@ impl App {
                         }
                     });
                     ui.end_row();
+                    if sliding && matches!(op.kind, TurnKind::Rough | TurnKind::Finish) {
+                        param_label(ui, "Begins");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut op.start).range(0.0..=len).speed(0.1).max_decimals(2).suffix(" mm along")).on_hover_text("Sliding headstock: begin this far back from the front face, where toolpaths before this one have finished what is in front. With it the front of a part can be turned, threaded or grooved while it is still close to the guide bushing, and the rest turned afterwards");
+                            if op.start <= 0.0 {
+                                ui.weak("at the front face");
+                            }
+                        });
+                        ui.end_row();
+                    }
                 }
                 }
             });

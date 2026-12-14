@@ -153,6 +153,12 @@ struct Stage {
     ctx: egui::Context,
     app: App,
     time: f64,
+    /// What the program last put on the clipboard.
+    #[allow(dead_code)]
+    copied: String,
+    /// How many times it has asked the window system for what is on the clipboard.
+    #[allow(dead_code)]
+    pastes: usize,
 }
 
 /// What a frame showed, and what the program said was done in it.
@@ -177,7 +183,7 @@ impl Stage {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let app = App::headless(&ctx, layout, vec![file.to_path_buf()]);
-        Self { ctx, app, time: 0.0 }
+        Self { ctx, app, time: 0.0, copied: String::new(), pastes: 0 }
     }
 
     /// One frame, with what the pointer and the keys do in it. `Err` with the panic's words if it panicked.
@@ -190,6 +196,10 @@ impl Stage {
             let at = PANICKED.lock().map(|s| s.clone()).unwrap_or_default();
             if at.is_empty() { said } else { at }
         })?;
+        if !out.platform_output.copied_text.is_empty() {
+            self.copied = out.platform_output.copied_text.clone();
+        }
+        self.pastes += out.viewport_output.values().flat_map(|v| v.commands.iter()).filter(|c| matches!(c, egui::ViewportCommand::RequestPaste)).count();
         Ok(Seen { controls: out.platform_output.accesskit_update.as_ref().map(controls).unwrap_or_default(), events: out.platform_output.events })
     }
 
@@ -656,6 +666,556 @@ mod tests {
 
     /// The walk-through knows what it clicks, clicks a good deal of it in both layouts, checks what the clicks
     /// do to the job, and finds nothing wrong.
+    /// Click the control with this name (the lowest on screen, where the menu bar has one of the same name), and
+    /// give the program time to take note of it.
+    fn click(stage: &mut Stage, seen: &Seen, name: &str) -> Seen {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE).shrink(1.0);
+        let c = seen.controls.iter().filter(|c| c.name == name && c.rect.intersects(screen)).max_by(|a, b| a.rect.top().total_cmp(&b.rect.top())).unwrap_or_else(|| panic!("no “{name}” on screen among {:?}", seen.controls.iter().filter(|c| !c.name.is_empty()).map(|c| c.name.chars().take(40).collect::<String>()).collect::<Vec<_>>()));
+        let at = c.rect.intersect(screen).center();
+        let none = egui::Modifiers::default();
+        stage.frame(vec![egui::Event::PointerMoved(at)]).unwrap();
+        stage.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: none }]).unwrap();
+        stage.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: none }]).unwrap();
+        stage.settle().unwrap()
+    }
+
+    /// Press the pointer's button at a place on screen.
+    fn press(stage: &mut Stage, at: egui::Pos2) -> Seen {
+        let none = egui::Modifiers::default();
+        stage.frame(vec![egui::Event::PointerMoved(at)]).unwrap();
+        stage.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: none }]).unwrap();
+        stage.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: none }]).unwrap();
+        stage.settle().unwrap()
+    }
+
+    /// Turn the wheel until the control with this name is on screen, then click it.
+    fn find_and_click(stage: &mut Stage, seen: Seen, name: &str) -> Seen {
+        let mut seen = seen;
+        for _ in 0..60 {
+            let Some(c) = seen.controls.iter().filter(|c| c.name == name).max_by(|a, b| a.rect.top().total_cmp(&b.rect.top())) else { panic!("no “{name}” in the window") };
+            let y = c.rect.center().y;
+            if (150.0..880.0).contains(&y) {
+                return click(stage, &seen, name);
+            }
+            // (over whatever it is in: the tree, or the window a branch of it opens)
+            let over = egui::pos2(c.rect.center().x, 500.0);
+            stage.frame(vec![egui::Event::PointerMoved(over)]).unwrap();
+            stage.frame(vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, (500.0 - y).clamp(-300.0, 300.0)), modifiers: egui::Modifiers::default() }]).unwrap();
+            seen = stage.settle().unwrap();
+        }
+        panic!("“{name}” could not be brought on screen");
+    }
+
+    /// A sliding headstock's settings are in the CAM layout, under Machine in the lathe's tree, and act on the job.
+    #[test]
+    fn a_sliding_headstocks_settings_are_in_the_cam_layout() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("swiss_pin.nc");
+        let mut stage = Stage::new(Layout::Cam, &file);
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        // the sample comes in as a sliding headstock's job that goes round again
+        let swiss = |stage: &Stage| stage.app.walk_job().and_then(|j| j.turn.as_ref()).map(|t| t.swiss).expect("a lathe job");
+        assert!(swiss(&stage).on && swiss(&stage).again && !swiss(&stage).gang_on, "{:?}", swiss(&stage));
+        // (the notes on how the job was made again are put away, to leave room for the tree; its branches have no
+        // names of their own, so each is opened in turn until the lathe's Machine is the one that is open)
+        let mut seen = click(&mut stage, &seen, "Hide");
+        let rows = |seen: &Seen| -> Vec<egui::Pos2> { seen.controls.iter().filter(|c| c.clicks && c.name.is_empty() && c.rect.left() > 1150.0 && c.rect.width() > 250.0 && (c.rect.height() - 24.0).abs() < 1.0).map(|c| c.rect.center()).collect() };
+        let has = |seen: &Seen, name: &str| seen.controls.iter().any(|c| c.name == name);
+        let branches = rows(&seen).len();
+        assert!(branches >= 4, "{branches} branches in the lathe's tree");
+        for k in 0..branches {
+            let Some(at) = rows(&seen).get(k).copied() else { break };
+            seen = press(&mut stage, at);
+            if has(&seen, "Sliding headstock (Swiss type)") {
+                break;
+            }
+            // (not this one: shut it again)
+            let again = rows(&seen).get(k).copied().unwrap_or(at);
+            seen = press(&mut stage, again);
+        }
+        for name in ["Sliding headstock (Swiss type)", "fitted", "Rough and finish a stretch at a time", "Re-grip the bar for a long part", "Two channels: both spindles cut at once", "Run again for the next part (M99)", "Tools sit on a gang"] {
+            assert!(seen.controls.iter().any(|c| c.name == name), "no “{name}” under Machine: {:?}", seen.controls.iter().filter(|c| !c.name.is_empty()).map(|c| c.name.chars().take(40).collect::<String>()).collect::<Vec<_>>());
+        }
+        // going round again, switched off and on
+        let seen = find_and_click(&mut stage, seen, "Run again for the next part (M99)");
+        assert!(!swiss(&stage).again);
+        let seen = find_and_click(&mut stage, seen, "Run again for the next part (M99)");
+        assert!(swiss(&stage).again);
+        // the gang: its rows come up, and the tools are numbered for it. The thread tool, T4, is the third turning tool used
+        let seen = find_and_click(&mut stage, seen, "Tools sit on a gang");
+        assert!(swiss(&stage).gang_on);
+        let tools = |stage: &Stage| stage.app.walk_job().and_then(|j| j.turn.as_ref()).map(|t| t.ops.iter().filter(|o| !o.kind.is_support()).map(|o| o.tool).collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(tools(&stage), [1, 1, 2, 4, 1, 2, 1, 2, 6]);
+        let seen = find_and_click(&mut stage, seen, "Number the tools for the gang");
+        assert_eq!(tools(&stage), [1, 1, 2, 3, 1, 2, 1, 2, 4]);
+        // a new hold of the bar for a long part, and the sub-spindle's work in a channel of its own
+        assert!(!swiss(&stage).regrip && !swiss(&stage).channels);
+        let seen = find_and_click(&mut stage, seen, "Re-grip the bar for a long part");
+        assert!(swiss(&stage).regrip);
+        let seen = find_and_click(&mut stage, seen, "Two channels: both spindles cut at once");
+        assert!(swiss(&stage).channels);
+        let seen = find_and_click(&mut stage, seen, "Two channels: both spindles cut at once");
+        assert!(!swiss(&stage).channels);
+        // the bushing left out: stretches are no longer offered, and there is nothing to hold the bar for a new grip
+        let seen = find_and_click(&mut stage, seen, "fitted");
+        assert!(!swiss(&stage).bushing);
+        assert!(seen.controls.iter().any(|c| c.name == "Rough and finish a stretch at a time" && !c.enabled));
+        assert!(seen.controls.iter().any(|c| c.name == "Re-grip the bar for a long part" && !c.enabled));
+        let seen = find_and_click(&mut stage, seen, "fitted");
+        assert!(swiss(&stage).bushing);
+        // ---- the post for a Citizen Cincom M32: chosen from the list, the job is set up for that lathe ----
+        let make = |stage: &Stage| stage.app.walk_job().and_then(|j| j.turn.as_ref()).map(|t| (t.wording.make(), t.wording.proved, t.chuck_open.clone(), t.ch2_head.clone())).expect("a lathe job");
+        assert_eq!(make(&stage).0, 0);
+        assert!(!has(&seen, "Checked against the machine's manual"));
+        // (the list has no name of its own: it goes by the words beside it. It is the first thing in Machine's
+        // window, so it is brought down from the top as far as it will come)
+        let to_list = |stage: &mut Stage, seen: Seen| -> Seen {
+            let (mut seen, mut was) = (seen, f32::NAN);
+            for _ in 0..60 {
+                let at = seen.controls.iter().find(|c| c.name == "Post for" && c.role == accesskit::Role::ComboBox).map(|c| c.rect.center()).expect("the list of posts");
+                if (150.0..880.0).contains(&at.y) || (at.y == was && at.y > 30.0) {
+                    return press(stage, at);
+                }
+                was = at.y;
+                stage.frame(vec![egui::Event::PointerMoved(egui::pos2(at.x, 500.0))]).unwrap();
+                stage.frame(vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, (500.0 - at.y).clamp(-300.0, 300.0)), modifiers: egui::Modifiers::default() }]).unwrap();
+                seen = stage.settle().unwrap();
+            }
+            panic!("the list of posts could not be brought on screen");
+        };
+        let seen = to_list(&mut stage, seen);
+        let seen = click(&mut stage, &seen, "Citizen Cincom M32 (type V)");
+        assert_eq!(make(&stage), (1, false, "M7".to_string(), "$3".to_string()));
+        assert!(swiss(&stage).channels && swiss(&stage).gang_on && swiss(&stage).stroke == 320.0);
+        // (its words can be opened and changed, and a program is warned of until they have been checked)
+        assert!(has(&seen, "The words of this post"), "{:?}", seen.controls.iter().filter(|c| !c.name.is_empty()).map(|c| c.name.chars().take(40).collect::<String>()).collect::<Vec<_>>());
+        let seen = find_and_click(&mut stage, seen, "Checked against the machine's manual");
+        assert!(make(&stage).1);
+        // and back to a Fanuc or Haas lathe: its own codes again
+        let seen = to_list(&mut stage, seen);
+        // (the status bar, at the bottom, names the program's dialect in the same words: the entry in the list is the higher)
+        let at = seen.controls.iter().filter(|c| c.name == "Fanuc / Haas lathe").map(|c| c.rect.center()).min_by(|a, b| a.y.total_cmp(&b.y)).expect("the list's first entry");
+        let seen = press(&mut stage, at);
+        assert_eq!(make(&stage), (0, false, "M11".to_string(), "$2".to_string()));
+        assert!(!has(&seen, "Checked against the machine's manual"));
+    }
+
+    /// The editor, in the Machinist layout, says which units the program is in and converts it; and a right
+    /// click in it brings up a menu to cut, copy and paste.
+    #[test]
+    fn the_editor_tells_units_and_a_right_click_cuts_copies_and_pastes() {
+        let has = |seen: &Seen, name: &str| seen.controls.iter().any(|c| c.name == name);
+        let names = |seen: &Seen| seen.controls.iter().filter(|c| !c.name.is_empty()).map(|c| c.name.chars().take(40).collect::<String>()).collect::<Vec<_>>();
+        // ---- a program in inches that does not say so ----
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("walk");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("inch_plate.nc");
+        std::fs::write(&file, "%\nO2001 (INCH PLATE)\n(T1 | 1/2 FLAT ENDMILL | H1 | TOOL DIA. - .5)\nG90 G54 G17\nT1 M6\nS3000 M3\nG0 X0.5000 Y0.5000\nG43 H1 Z1.0000\nG1 Z-0.1250 F8.\nG1 X2.5000 F20.\nG1 Y1.7500\nG1 X0.5000\nG1 Y0.5000\nG0 Z1.0000\nM5\nM30\n%\n").unwrap();
+        let mut stage = Stage::new(Layout::Machinist, &file);
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        // the status bar says what it looks like, and a click on that offers what can be done about it
+        let units = |seen: &Seen| seen.controls.iter().find(|c| c.name.starts_with("Units")).map(|c| (c.name.clone(), c.rect.center())).unwrap_or_else(|| panic!("no units on the status bar: {:?}", names(seen)));
+        assert_eq!(units(&seen).0, "Units not stated: looks like inches");
+        assert!(stage.app.walk_units().starts_with("The program has no G20 or G21. It looks like inches"), "{}", stage.app.walk_units());
+        let seen = press(&mut stage, units(&seen).1);
+        for name in ["Convert to millimetres", "Write G20 at the top (it is in inches)", "Write G21 at the top (it is in millimetres)"] {
+            assert!(has(&seen, name), "no “{name}” offered: {:?}", names(&seen));
+        }
+        assert!(!has(&seen, "Convert to inches"));
+        // said outright in the program, and nothing else changed
+        let seen = click(&mut stage, &seen, "Write G20 at the top (it is in inches)");
+        assert!(stage.app.walk_text().contains("TOOL DIA. - .5)\nG20\nG90 G54 G17"), "{}", stage.app.walk_text());
+        assert!(stage.app.walk_text().contains("G0 X0.5000 Y0.5000"));
+        assert_eq!(units(&seen).0, "Units: inches");
+        assert!(!has(&seen, "Convert to millimetres"), "what was offered is put away once one is chosen");
+        // and converted: lengths, feeds, the units code and the tool list's size
+        let seen = press(&mut stage, units(&seen).1);
+        assert!(has(&seen, "Convert to millimetres") && !has(&seen, "Convert to inches") && !has(&seen, "Write G20 at the top (it is in inches)"), "{:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "Convert to millimetres");
+        let text = stage.app.walk_text().to_string();
+        for part in ["\nG21\n", "G0 X12.7 Y12.7", "G1 Z-3.175 F203.2", "G1 X63.5 F508.", "TOOL DIA. - 12.7)", "S3000 M3", "G43 H1 Z25.4"] {
+            assert!(text.contains(part), "no {part:?} in\n{text}");
+        }
+        assert_eq!(units(&seen).0, "Units: millimetres");
+
+        // ---- the right click: some lines selected, and the menu brought up on them ----
+        let editor = seen.controls.iter().filter(|c| matches!(c.role, accesskit::Role::TextInput | accesskit::Role::MultilineTextInput) && c.rect.width() > 400.0).max_by(|a, b| a.rect.height().total_cmp(&b.rect.height())).unwrap_or_else(|| panic!("no editor: {:?}", names(&seen))).rect;
+        let at = editor.left_top() + egui::vec2(120.0, 28.0);
+        press(&mut stage, at);
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        for _ in 0..2 {
+            stage.frame(vec![egui::Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: shift }]).unwrap();
+            stage.frame(vec![egui::Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: false, repeat: false, modifiers: shift }]).unwrap();
+        }
+        stage.settle().unwrap();
+        let sel = stage.app.walk_selection();
+        assert!(sel.1 > sel.0 + 10, "{sel:?}");
+        let before = stage.app.walk_text().to_string();
+        let piece: String = before.chars().skip(sel.0).take(sel.1 - sel.0).collect();
+        let right = |stage: &mut Stage, at: egui::Pos2| -> Seen {
+            let none = egui::Modifiers::default();
+            stage.frame(vec![egui::Event::PointerMoved(at)]).unwrap();
+            stage.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: none }]).unwrap();
+            stage.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: none }]).unwrap();
+            stage.settle().unwrap()
+        };
+        // (a line further down: inside what is selected)
+        let inside = at + egui::vec2(0.0, 17.0);
+        let seen = right(&mut stage, inside);
+        assert_eq!(stage.app.walk_selection(), sel, "a right click on the selection leaves it selected");
+        for name in ["Cut", "Copy", "Paste", "Select all"] {
+            assert!(seen.controls.iter().any(|c| c.name == name && c.enabled), "no “{name}” on the menu: {:?}", names(&seen));
+        }
+        // copied: on the clipboard, and the program and the selection as they were
+        let seen = click(&mut stage, &seen, "Copy");
+        assert_eq!(stage.copied, piece);
+        assert_eq!(stage.app.walk_text(), before);
+        assert_eq!(stage.app.walk_selection(), sel);
+        assert!(!has(&seen, "Select all"), "the menu is put away once something is chosen");
+        // cut: on the clipboard, and gone from the program
+        let seen = right(&mut stage, inside);
+        stage.copied.clear();
+        click(&mut stage, &seen, "Cut");
+        assert_eq!(stage.copied, piece);
+        let cut: String = before.chars().take(sel.0).chain(before.chars().skip(sel.1)).collect();
+        assert_eq!(stage.app.walk_text(), cut);
+        assert_eq!(stage.app.walk_selection(), (sel.0, sel.0));
+        // a right click somewhere else, with nothing selected: the cursor goes there, and there is nothing to cut or copy
+        let below = at + egui::vec2(0.0, 5.0 * 17.0);
+        let seen = right(&mut stage, below);
+        let here = stage.app.walk_selection();
+        assert!(here.0 == here.1 && here.0 > sel.0, "{here:?} after {sel:?}");
+        assert!(seen.controls.iter().any(|c| c.name == "Cut" && !c.enabled) && seen.controls.iter().any(|c| c.name == "Copy" && !c.enabled), "{:?}", names(&seen));
+        // pasted: the window system is asked for what is on the clipboard, and it goes in where the cursor is
+        let asked = stage.pastes;
+        click(&mut stage, &seen, "Paste");
+        assert_eq!(stage.pastes, asked + 1);
+        stage.frame(vec![egui::Event::Paste(piece.clone())]).unwrap();
+        stage.settle().unwrap();
+        let pasted: String = cut.chars().take(here.0).chain(piece.chars()).chain(cut.chars().skip(here.0)).collect();
+        assert_eq!(stage.app.walk_text(), pasted);
+        // everything selected, and a right click on it leaves it all selected
+        let seen = right(&mut stage, below);
+        click(&mut stage, &seen, "Select all");
+        let all = (0, pasted.chars().count());
+        assert_eq!(stage.app.walk_selection(), all);
+        right(&mut stage, inside);
+        assert_eq!(stage.app.walk_selection(), all);
+    }
+
+    /// Press the pointer's other button at a place on screen: what brings a menu up.
+    fn right_click(stage: &mut Stage, at: egui::Pos2) -> Seen {
+        let none = egui::Modifiers::default();
+        stage.frame(vec![egui::Event::PointerMoved(at)]).unwrap();
+        stage.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: none }]).unwrap();
+        stage.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: none }]).unwrap();
+        stage.settle().unwrap()
+    }
+
+    fn names(seen: &Seen) -> Vec<String> {
+        seen.controls.iter().filter(|c| !c.name.is_empty()).map(|c| c.name.chars().take(40).collect::<String>()).collect()
+    }
+
+    /// A folder of a test's own under the build's, empty.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("walk").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The program of a stage, started and given time to read what it was opened with.
+    fn started(layout: Layout, file: &Path) -> (Stage, Seen) {
+        let mut stage = Stage::new(layout, file);
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        (stage, seen)
+    }
+
+    /// A right click on a toolpath in the CAM layout's list brings up a menu that does, for that toolpath, what
+    /// the small buttons over the list do for the selected one: on a mill's list and on a lathe's.
+    #[test]
+    fn a_right_click_on_a_toolpath_brings_up_what_can_be_done_with_it() {
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        // (the toolpaths' rows have no names of their own: they are the wide rows two lines high)
+        let rows = |seen: &Seen| -> Vec<egui::Pos2> {
+            let mut r: Vec<egui::Pos2> = seen.controls.iter().filter(|c| c.clicks && !c.named && c.rect.width() > 200.0 && (c.rect.height() - 38.0).abs() < 1.0 && (120.0..900.0).contains(&c.rect.center().y)).map(|c| c.rect.center()).collect();
+            r.sort_by(|a, b| a.y.total_cmp(&b.y));
+            r
+        };
+        // ---- a mill's list ----
+        let (mut stage, seen) = started(Layout::Cam, &samples.join("mill.nc"));
+        let ops = |stage: &Stage| -> Vec<(String, bool)> { stage.app.walk_job().map(|j| j.ops.iter().map(|o| (o.name.clone(), o.enabled)).collect()).unwrap_or_default() };
+        let seen = if seen.controls.iter().any(|c| c.name == "Hide") { click(&mut stage, &seen, "Hide") } else { seen };
+        let was = ops(&stage);
+        assert!(was.len() >= 2 && rows(&seen).len() >= 2, "{} toolpaths, {} rows: {:?}", was.len(), rows(&seen).len(), names(&seen));
+        assert!(was.iter().all(|o| o.1));
+        // the menu, on the second toolpath
+        let seen = right_click(&mut stage, rows(&seen)[1]);
+        for name in ["Open its settings", "Copy", "Leave out of the program", "Move up", "Move down", "Delete"] {
+            assert!(seen.controls.iter().any(|c| c.name == name), "no “{name}” on the menu: {:?}", names(&seen));
+        }
+        assert!(!seen.controls.iter().any(|c| c.name == "Put back in the program"));
+        // left out of the program, and put back
+        let seen = click(&mut stage, &seen, "Leave out of the program");
+        assert!(!seen.controls.iter().any(|c| c.name == "Move up"), "the menu is put away once something is chosen");
+        assert_eq!(ops(&stage).iter().map(|o| o.1).collect::<Vec<_>>(), (0..was.len()).map(|k| k != 1).collect::<Vec<_>>());
+        let seen = right_click(&mut stage, rows(&seen)[1]);
+        assert!(!seen.controls.iter().any(|c| c.name == "Leave out of the program"), "{:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "Put back in the program");
+        assert_eq!(ops(&stage), was);
+        // the first cannot go up; down, it changes places with the second
+        let seen = right_click(&mut stage, rows(&seen)[0]);
+        assert!(seen.controls.iter().any(|c| c.name == "Move up" && !c.enabled) && seen.controls.iter().any(|c| c.name == "Move down" && c.enabled), "{:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "Move down");
+        let mut swapped = was.clone();
+        swapped.swap(0, 1);
+        assert_eq!(ops(&stage), swapped);
+        let seen = right_click(&mut stage, rows(&seen)[1]);
+        let seen = click(&mut stage, &seen, "Move up");
+        assert_eq!(ops(&stage), was);
+        // its settings opened in their window, which is then put away again
+        let window = egui::Id::new("cam_op_win");
+        let open = |stage: &Stage| stage.ctx.data(|d| d.get_temp::<bool>(window)).unwrap_or(false);
+        assert!(!open(&stage));
+        let seen = right_click(&mut stage, rows(&seen)[0]);
+        click(&mut stage, &seen, "Open its settings");
+        assert!(open(&stage));
+        stage.ctx.data_mut(|d| d.insert_temp(window, false));
+        let seen = stage.settle().unwrap();
+        assert!(!open(&stage));
+        // copied: the copy is the next one down (and, being new, has its window opened for it)
+        let seen = right_click(&mut stage, rows(&seen)[0]);
+        let seen = click(&mut stage, &seen, "Copy");
+        let now = ops(&stage);
+        assert_eq!(now.len(), was.len() + 1);
+        assert_eq!(now[1].0, format!("{} copy", was[0].0));
+        assert_eq!(now[2..], was[1..]);
+        // and the copy deleted
+        let seen = right_click(&mut stage, rows(&seen)[1]);
+        let seen = click(&mut stage, &seen, "Delete");
+        assert_eq!(ops(&stage), was);
+        let _ = seen;
+
+        // ---- a lathe's list ----
+        let (mut stage, seen) = started(Layout::Cam, &samples.join("lathe.nc"));
+        let ops = |stage: &Stage| -> Vec<(String, bool)> { stage.app.walk_job().and_then(|j| j.turn.as_ref()).map(|t| t.ops.iter().map(|o| (o.name.clone(), o.enabled)).collect()).unwrap_or_default() };
+        let seen = if seen.controls.iter().any(|c| c.name == "Hide") { click(&mut stage, &seen, "Hide") } else { seen };
+        let was = ops(&stage);
+        assert!(was.len() >= 2 && rows(&seen).len() >= 2, "{} toolpaths, {} rows: {:?}", was.len(), rows(&seen).len(), names(&seen));
+        let seen = right_click(&mut stage, rows(&seen)[0]);
+        let seen = click(&mut stage, &seen, "Leave out of the program");
+        assert!(!ops(&stage)[0].1 && ops(&stage)[1..].iter().all(|o| o.1));
+        let seen = right_click(&mut stage, rows(&seen)[0]);
+        let seen = click(&mut stage, &seen, "Put back in the program");
+        let seen = right_click(&mut stage, rows(&seen)[0]);
+        let seen = click(&mut stage, &seen, "Copy");
+        assert_eq!(ops(&stage).len(), was.len() + 1);
+        assert_eq!(ops(&stage)[1].0, format!("{} copy", was[0].0));
+        let seen = right_click(&mut stage, rows(&seen)[1]);
+        click(&mut stage, &seen, "Delete");
+        assert_eq!(ops(&stage), was);
+    }
+
+    /// Unsaved work is kept against a crash, in a folder of the program's own: a session that ends without
+    /// warning leaves it there, the next one offers it, and a session that ends as it should leaves nothing.
+    #[test]
+    fn unsaved_work_is_kept_against_a_crash_and_offered_when_the_program_next_starts() {
+        let dir = scratch("keep");
+        let root = dir.join("recovery");
+        let file = dir.join("keep_plate.nc");
+        let text = "%\nO3001 (KEEP)\nG21 G90 G54\nT1 M6\nS3000 M3\nG0 X0 Y0\nG1 Z-1. F100.\nG1 X50.\nG0 Z5.\nM5\nM30\n%\n";
+        std::fs::write(&file, text).unwrap();
+        // (every kept program under the folder, whichever session's)
+        let kept = |root: &Path| -> Vec<PathBuf> { std::fs::read_dir(root).into_iter().flatten().flatten().flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten()).map(|f| f.path()).filter(|f| f.extension().is_some_and(|e| e == "json")).collect() };
+        let folders = |root: &Path| std::fs::read_dir(root).unwrap().flatten().filter(|d| d.path().is_dir()).count();
+        let editor = |seen: &Seen| seen.controls.iter().filter(|c| matches!(c.role, accesskit::Role::TextInput | accesskit::Role::MultilineTextInput) && c.rect.width() > 400.0).max_by(|a, b| a.rect.height().total_cmp(&b.rect.height())).unwrap_or_else(|| panic!("no editor: {:?}", names(seen))).rect;
+        let typed = |stage: &mut Stage, seen: &Seen, what: &str| -> Seen {
+            press(stage, editor(seen).left_top() + egui::vec2(120.0, 28.0));
+            stage.frame(vec![egui::Event::Text(what.to_string())]).unwrap();
+            stage.settle().unwrap()
+        };
+
+        // ---- a program is changed, and not saved ----
+        let (mut a, seen) = started(Layout::Machinist, &file);
+        assert_eq!(a.app.walk_keep_in(&root), 0);
+        assert!(!seen.controls.iter().any(|c| c.name == "Restore"));
+        a.settle().unwrap();
+        assert!(kept(&root).is_empty(), "nothing is kept of a program with nothing unsaved in it");
+        typed(&mut a, &seen, "(CHANGED)");
+        assert!(a.app.walk_dirty() && a.app.walk_text().contains("(CHANGED)"), "{}", a.app.walk_text());
+        let changed = a.app.walk_text().to_string();
+        // (kept when the time comes round, with nothing touched meanwhile)
+        a.time += 31.0;
+        a.frame(Vec::new()).unwrap();
+        assert_eq!(kept(&root).len(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "the file itself is not written to");
+        // changed again: kept afresh, in place of what was kept before
+        let seen = a.settle().unwrap();
+        typed(&mut a, &seen, "(AGAIN)");
+        let again = a.app.walk_text().to_string();
+        assert_ne!(again, changed);
+        a.time += 31.0;
+        a.frame(Vec::new()).unwrap();
+        assert_eq!(kept(&root).len(), 1);
+        // ---- it ends without warning; the program is started again, on the same file ----
+        drop(a);
+        assert_eq!(kept(&root).len(), 1);
+        let (mut b, _) = started(Layout::Machinist, &file);
+        assert_eq!(b.app.walk_keep_in(&root), 1);
+        let seen = b.settle().unwrap();
+        for name in ["Restore", "Discard", "Not now"] {
+            assert!(seen.controls.iter().any(|c| c.name == name), "no “{name}” offered: {:?}", names(&seen));
+        }
+        assert_eq!(b.app.walk_text(), text);
+        // restored: into the tab the file is open in, as it was kept, and still unsaved
+        let seen = click(&mut b, &seen, "Restore");
+        assert!(!seen.controls.iter().any(|c| c.name == "Restore"), "nothing more to offer: {:?}", names(&seen));
+        assert_eq!(b.app.walk_text(), again);
+        assert!(b.app.walk_dirty());
+        assert_eq!(b.app.walk_docs(), 1);
+        assert_eq!(b.app.walk_path().as_deref(), Some(file.as_path()));
+        // (it is this session's to keep now, and the folder that was left behind is gone)
+        assert_eq!((folders(&root), kept(&root).len()), (1, 1));
+        // ---- that session ends as it should: nothing is left ----
+        b.app.walk_end();
+        drop(b);
+        assert_eq!(folders(&root), 0);
+        let (mut c, _) = started(Layout::Machinist, &file);
+        assert_eq!(c.app.walk_keep_in(&root), 0);
+
+        // ---- kept work that is not wanted: put off, and then discarded ----
+        let seen = c.settle().unwrap();
+        typed(&mut c, &seen, "(NOT WANTED)");
+        c.time += 31.0;
+        c.frame(Vec::new()).unwrap();
+        assert_eq!(kept(&root).len(), 1);
+        drop(c);
+        let (mut d, _) = started(Layout::Machinist, &file);
+        assert_eq!(d.app.walk_keep_in(&root), 1);
+        let seen = d.settle().unwrap();
+        let seen = click(&mut d, &seen, "Not now");
+        assert!(!seen.controls.iter().any(|c| c.name == "Restore"));
+        d.app.walk_end();
+        drop(d);
+        assert_eq!(kept(&root).len(), 1, "what was put off is still there");
+        let (mut e, _) = started(Layout::Machinist, &file);
+        assert_eq!(e.app.walk_keep_in(&root), 1);
+        let seen = e.settle().unwrap();
+        let seen = click(&mut e, &seen, "Discard");
+        assert!(!seen.controls.iter().any(|c| c.name == "Restore"));
+        assert_eq!(e.app.walk_text(), text);
+        assert!(kept(&root).is_empty());
+        e.app.walk_end();
+        drop(e);
+        assert_eq!(folders(&root), 0);
+
+        // ---- a CAM job made from a drawing: the job is kept with the program posted from it ----
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let (mut f, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        assert_eq!(f.app.walk_keep_in(&root), 0);
+        let seen = f.settle().unwrap();
+        f.time += 31.0;
+        f.frame(Vec::new()).unwrap();
+        assert!(kept(&root).is_empty(), "a drawing just brought in, with nothing done to it, is not kept");
+        // (a toolpath is added to it)
+        click(&mut f, &seen, "Pocket");
+        f.settle().unwrap();
+        let job = f.app.walk_job().expect("a job from the drawing").clone();
+        assert_eq!(job.ops.len(), 1);
+        f.time += 31.0;
+        f.frame(Vec::new()).unwrap();
+        assert_eq!(kept(&root).len(), 1, "a job with a change that was never saved is kept");
+        drop(f);
+        let (mut g, _) = started(Layout::Cam, &samples.join("mill.nc"));
+        assert_eq!(g.app.walk_keep_in(&root), 1);
+        let seen = g.settle().unwrap();
+        click(&mut g, &seen, "Restore");
+        assert_eq!(g.app.walk_docs(), 2);
+        let back = g.app.walk_job().expect("the job, restored");
+        assert!(job == *back, "the job comes back as it was kept: it differs {}", differs(&job, back));
+        g.app.walk_end();
+    }
+
+    /// Two programs are compared side by side in the Machinist layout: what differs is counted, line numbers
+    /// can be left out of it, and a click on a line goes to it in the editor.
+    #[test]
+    fn two_programs_are_compared_side_by_side() {
+        let dir = scratch("compare");
+        let (first, second, third) = (dir.join("rev_a.nc"), dir.join("rev_b.nc"), dir.join("rev_c.nc"));
+        std::fs::write(&first, "%\nO4001 (REV A)\nN10 G21 G90 G54\nN20 T1 M6\nN30 S3000 M3\nN40 G0 X0 Y0\nN50 G1 Z-1. F100.\nN60 G1 X50.\nN70 G0 Z5.\nN80 M5\nN90 M30\n%\n").unwrap();
+        // (renumbered, cut deeper, and with a move more)
+        std::fs::write(&second, "%\nO4001 (REV A)\nN5 G21 G90 G54\nN10 T1 M6\nN15 S3000 M3\nN20 G0 X0 Y0\nN25 G1 Z-2. F100.\nN30 G1 X50.\nN35 G1 Y20.\nN40 G0 Z5.\nN45 M5\nN50 M30\n%\n").unwrap();
+        std::fs::write(&third, "%\nO4001 (REV A)\nN10 G21 G90 G54\nN20 T1 M6\nN30 S3000 M3\nN40 G0 X0 Y0\nN50 G1 Z-1. F100.\nN60 G1 X50.\nN70 G0 Z5.\nN80 M5\n%\n").unwrap();
+        let (mut stage, _) = started(Layout::Machinist, &first);
+        let one = stage.app.walk_doc().unwrap();
+        stage.app.walk_open(&second);
+        let two = stage.app.walk_doc().unwrap();
+        assert!(one != two && stage.app.walk_docs() == 2);
+        assert!(stage.app.walk_show(one));
+        let seen = stage.settle().unwrap();
+        assert_eq!(stage.app.walk_compared(), None);
+        // (the menu bar's Tools: the highest thing of that name on screen)
+        let tools = |seen: &Seen| seen.controls.iter().filter(|c| c.name == "Tools").min_by(|a, b| a.rect.top().total_cmp(&b.rect.top())).map(|c| c.rect.center()).unwrap_or_else(|| panic!("no Tools menu: {:?}", names(seen)));
+        let seen = press(&mut stage, tools(&seen));
+        assert!(seen.controls.iter().any(|c| c.name == "Compare with..." && c.enabled), "{:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "Compare with...");
+        // the program in front, against the other one that is open: every numbered line differs
+        for name in ["Ignore line numbers", "Ignore spacing", "Ignore comments", "Next difference", "Previous difference"] {
+            assert!(seen.controls.iter().any(|c| c.name == name), "no “{name}” in the window: {:?}", names(&seen));
+        }
+        assert_eq!(stage.app.walk_compared(), Some((3, 9, 0, 1)));
+        // line numbers left out of it: one line changed and one added
+        let seen = click(&mut stage, &seen, "Ignore line numbers");
+        assert_eq!(stage.app.walk_compared(), Some((11, 1, 0, 1)));
+        // a click on a line goes to it in the editor: on the left, in the first program; on the right, in the second
+        let rows = |seen: &Seen| -> Vec<egui::Rect> {
+            let top = seen.controls.iter().find(|c| c.name == "Ignore line numbers").map_or(0.0, |c| c.rect.bottom());
+            let mut r: Vec<egui::Rect> = seen.controls.iter().filter(|c| c.clicks && !c.named && c.role == accesskit::Role::Unknown && c.rect.width() > 500.0 && c.rect.height() < 30.0 && c.rect.top() > top).map(|c| c.rect).collect();
+            r.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            // (and nothing that only looks like one, elsewhere on screen)
+            let left = r.first().map_or(0.0, |f| f.left());
+            r.retain(|x| x.left() == left);
+            r
+        };
+        let all = rows(&seen);
+        assert_eq!(all.len(), 13, "a row to a line, and one for the line that was added: {:?}", names(&seen));
+        press(&mut stage, all[6].left_center() + egui::vec2(120.0, 0.0));
+        assert_eq!((stage.app.walk_doc(), stage.app.walk_line()), (Some(one), 6));
+        // (the row of the added line has nothing on the left; the line after it is one further on, on the right)
+        let seen = stage.settle().unwrap();
+        let all = rows(&seen);
+        press(&mut stage, all[9].right_center() - egui::vec2(120.0, 0.0));
+        assert_eq!((stage.app.walk_doc(), stage.app.walk_line()), (Some(two), 9));
+        // the program now in front is still the one on the left of the window, where it was put
+        assert_eq!(stage.app.walk_compared(), Some((11, 1, 0, 1)));
+        // ---- against a file that is not open ----
+        stage.app.walk_compare_file(&third);
+        stage.settle().unwrap();
+        assert_eq!(stage.app.walk_compared(), Some((11, 0, 1, 0)), "the file has the same lines but for the M30 it lacks");
+        // (the file dialog is asked for from the list of what to compare with)
+        let seen = stage.settle().unwrap();
+        let list = seen.controls.iter().find(|c| c.name == "with" && c.role == accesskit::Role::ComboBox).map(|c| c.rect.center()).unwrap_or_else(|| panic!("no list to choose from: {:?}", names(&seen)));
+        let seen = press(&mut stage, list);
+        assert!(seen.controls.iter().any(|c| c.name == "rev_b.nc") && seen.controls.iter().any(|c| c.name == "rev_c.nc (file)"), "{:?}", names(&seen));
+        stage.app.walk_asked();
+        click(&mut stage, &seen, "A file...");
+        assert!(stage.app.walk_asked().iter().any(|a| a == "a file dialog"));
+        // ---- the CAM layout has no editor to compare beside: it is not offered there ----
+        stage.app.walk_set_layout(Layout::Cam);
+        let seen = stage.settle().unwrap();
+        assert!(!seen.controls.iter().any(|c| c.name == "Ignore line numbers"), "{:?}", names(&seen));
+        let seen = press(&mut stage, tools(&seen));
+        assert!(seen.controls.iter().any(|c| c.name == "Compare with..." && !c.enabled), "{:?}", names(&seen));
+    }
+
     #[test]
     fn the_walk_through_finds_nothing_wrong() {
         let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
@@ -667,5 +1227,343 @@ mod tests {
                 assert!(r.changes >= 5, "{}", r.line());
             }
         }
+    }
+
+    /// A fixture read from a model file in the CAM layout: asked for with the button on the Fixtures tab, stood
+    /// under the stock with the stock sitting on it, given to the viewer in its true shape, turned, kept in the
+    /// library with its model, taken off the job and put back from the library.
+    #[test]
+    fn a_fixture_is_read_from_a_model_file_placed_turned_and_kept() {
+        use bicam::cam::fixture::Solid;
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let dir = scratch("fixture");
+        // a plate 300 x 200 x 12 with a rail 10 wide standing 12 mm up along its left side, as an STL file
+        let block = |lo: [f32; 3], hi: [f32; 3]| -> Vec<[[f32; 3]; 3]> {
+            let p = |i: usize| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }];
+            [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]].iter().flat_map(|q| [[p(q[0]), p(q[1]), p(q[2])], [p(q[0]), p(q[2]), p(q[3])]]).collect()
+        };
+        let mut tris = block([0.0, 0.0, 0.0], [300.0, 200.0, 12.0]);
+        tris.extend(block([0.0, 0.0, 12.0], [10.0, 200.0, 24.0]));
+        let file = dir.join("railed plate.stl");
+        std::fs::write(&file, Solid::new(bicam::cam::mesh::Mesh { tris, face: Vec::new() }, "railed plate.stl").unwrap().stl()).unwrap();
+        std::fs::write(dir.join("not a model.stl"), "this is a note, not a model").unwrap();
+
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_fixtures_in(&dir.join("library"));
+        let fixtures = |stage: &Stage| -> Vec<bicam::cam::Clamp> { stage.app.walk_job().map(|j| j.clamps.iter().filter(|c| c.fixture).cloned().collect()).unwrap_or_default() };
+        assert!(fixtures(&stage).is_empty());
+        // ---- the Holding devices window, on its Fixtures tab ----
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "cam_clamps")), true));
+        let seen = stage.settle().unwrap();
+        let seen = click(&mut stage, &seen, "Fixtures  0");
+        assert!(names(&seen).iter().any(|n| n == "Add fixture from a file..."), "{:?}", names(&seen));
+        // the button asks for a file
+        stage.app.walk_asked();
+        let seen = click(&mut stage, &seen, "Add fixture from a file...");
+        assert_eq!(stage.app.walk_asked(), vec!["a file dialog".to_string()]);
+        assert!(fixtures(&stage).is_empty());
+        let _ = seen;
+        // ---- a file that is no model is refused, and says why; nothing is put on the job ----
+        stage.app.walk_fixture_file(&dir.join("not a model.stl"));
+        let said = stage.app.walk_said().1;
+        assert!(said.contains("Could not read") && said.contains("as a fixture") && said.contains("This is not an STL file"), "{said}");
+        assert!(fixtures(&stage).is_empty());
+        stage.app.walk_never_mind();
+        stage.settle().unwrap();
+        // ---- the file chosen: the fixture stands centred under the stock, with the stock sitting on it ----
+        stage.app.walk_fixture_file(&file);
+        let seen = stage.settle().unwrap();
+        let said = stage.app.walk_said();
+        assert!(said.1.is_empty() && said.0.starts_with("Read railed plate.stl as a fixture: 300.0 x 200.0 x 24.0 mm, 24 triangles"), "{:?}", said);
+        let job = stage.app.walk_job().unwrap().clone();
+        let on = fixtures(&stage);
+        assert_eq!(on.len(), 1);
+        let c = &on[0];
+        assert!(c.name == "railed plate" && c.shape.is_some() && c.size == [300.0, 200.0], "{:?}", c);
+        let (slo, shi) = job.stock_box.expect("the stock");
+        let (lo, hi) = c.span(job.top);
+        assert!((lo[0] + hi[0] - slo[0] - shi[0]).abs() < 1e-6 && (lo[1] + hi[1] - slo[1] - shi[1]).abs() < 1e-6, "{:?} {:?} under {:?} {:?}", lo, hi, slo, shi);
+        assert!((job.fixture_under_stock(c).expect("under the stock") - slo[2]).abs() < 1e-6 && !job.clamp_in_stock(c));
+        // the viewer has its shape to draw, and the tab counts it
+        assert_eq!(stage.app.walk_fixture_shapes(), 1);
+        assert!(names(&seen).iter().any(|n| n == "Fixtures  1") && names(&seen).iter().any(|n| n == "Turn"), "{:?}", names(&seen));
+        // ---- a quarter turn: about its middle, and the stock still sits on it ----
+        let seen = click(&mut stage, &seen, "Turn");
+        let job = stage.app.walk_job().unwrap().clone();
+        let turned = fixtures(&stage).remove(0);
+        let (tlo, thi) = turned.span(job.top);
+        assert!(turned.size == [200.0, 300.0] && turned.shape.as_ref().is_some_and(|s| s.turn == 1), "{:?}", turned);
+        assert!((tlo[0] + thi[0] - lo[0] - hi[0]).abs() < 1e-6 && (tlo[1] + thi[1] - lo[1] - hi[1]).abs() < 1e-6);
+        assert!(!job.clamp_in_stock(&turned) && stage.app.walk_fixture_shapes() == 1);
+        // (a step that can be taken back, and put back)
+        assert!(stage.app.walk_undo(false));
+        assert_eq!(fixtures(&stage).remove(0).shape.map(|s| s.turn), Some(0));
+        assert!(stage.app.walk_undo(true));
+        assert_eq!(fixtures(&stage).remove(0).shape.map(|s| s.turn), Some(1));
+        let seen = { let _ = seen; stage.settle().unwrap() };
+        // ---- kept in the library: with its model, as a file in the folder given for them ----
+        assert!(stage.app.walk_held().is_empty(), "{:?}", stage.app.walk_held());
+        let seen = click(&mut stage, &seen, "Keep");
+        assert_eq!(stage.app.walk_held(), vec!["railed plate | 200 x 300 x 24 mm | from a model file".to_string()]);
+        let kept: Vec<PathBuf> = std::fs::read_dir(dir.join("library")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        assert!(kept.len() == 1 && kept[0].extension().is_some_and(|e| e == "stl") && std::fs::metadata(&kept[0]).unwrap().len() == 84 + 24 * 50, "{:?}", kept);
+        // ---- taken off the job, and put back from the library: the same shape, turned as it was kept ----
+        let seen = click(&mut stage, &seen, "Delete");
+        assert!(fixtures(&stage).is_empty() && stage.app.walk_fixture_shapes() == 0);
+        let seen = click(&mut stage, &seen, "From library");
+        let seen = click(&mut stage, &seen, "Your own");
+        click(&mut stage, &seen, "railed plate");
+        let back = fixtures(&stage);
+        assert_eq!(back.len(), 1, "{:?}", stage.app.walk_said());
+        assert!(back[0].shape.is_some() && back[0].size == [200.0, 300.0] && back[0].shape.as_ref().is_some_and(|s| s.turn == 1 && s.triangles() == 24), "{:?}", back[0]);
+        let job = stage.app.walk_job().unwrap().clone();
+        assert!((job.fixture_under_stock(&back[0]).unwrap() - slo[2]).abs() < 1e-6);
+        assert_eq!(stage.app.walk_fixture_shapes(), 1);
+        // ---- and its model gone from the folder: the program says so, and puts nothing on the job ----
+        std::fs::remove_file(&kept[0]).unwrap();
+        let seen = stage.settle().unwrap();
+        let seen = click(&mut stage, &seen, "From library");
+        let seen = click(&mut stage, &seen, "Your own");
+        click(&mut stage, &seen, "railed plate");
+        assert_eq!(fixtures(&stage).len(), 1);
+        assert!(stage.app.walk_said().1.contains("Its model is no longer in BiCAM's own folder"), "{:?}", stage.app.walk_said());
+    }
+
+    /// The zero put on a fixture read from a model file, by a click on the fixture in the viewer: it is then the
+    /// fixture's own. It stays on the fixture when the fixture is turned, is kept with the fixture in the
+    /// library, and comes back with it onto the job.
+    #[test]
+    fn the_zero_is_put_on_a_fixture_by_a_click_and_stays_on_it() {
+        use bicam::cam::fixture::Solid;
+        use bicam::cam::{OriginXY, ZeroZ};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let dir = scratch("fixture-zero");
+        let block = |lo: [f32; 3], hi: [f32; 3]| -> Vec<[[f32; 3]; 3]> {
+            let p = |i: usize| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }];
+            [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]].iter().flat_map(|q| [[p(q[0]), p(q[1]), p(q[2])], [p(q[0]), p(q[2]), p(q[3])]]).collect()
+        };
+        // a plate 300 x 200 x 12 with a rail 10 wide standing 12 mm up along its left side
+        let mut tris = block([0.0, 0.0, 0.0], [300.0, 200.0, 12.0]);
+        tris.extend(block([0.0, 0.0, 12.0], [10.0, 200.0, 24.0]));
+        let file = dir.join("railed plate.stl");
+        std::fs::write(&file, Solid::new(bicam::cam::mesh::Mesh { tris, face: Vec::new() }, "railed plate.stl").unwrap().stl()).unwrap();
+
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_fixtures_in(&dir.join("library"));
+        stage.app.walk_fixture_file(&file);
+        stage.settle().unwrap();
+        let fixture = |stage: &Stage| -> (bicam::cam::Job, usize) {
+            let job = stage.app.walk_job().unwrap().clone();
+            let k = job.clamps.iter().position(|c| c.shape.is_some()).expect("the fixture");
+            (job, k)
+        };
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-6);
+        let (job, k) = fixture(&stage);
+        assert!(job.fixture_zero().is_none() && job.placement.origin != OriginXY::Fixture);
+        let (lo, hi) = job.clamps[k].span(job.top);
+        let stock_was = job.stock_box.unwrap();
+
+        // ---- Placement: Click a face or feature, then a click on the top front left corner of the fixture's rail ----
+        let pick = |stage: &mut Stage, at: [f64; 3]| {
+            stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "cam_place")), true));
+            let seen = stage.settle().unwrap();
+            click(stage, &seen, "Click a face or feature");
+            // (the window out of the way of the viewer)
+            stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "cam_place")), false));
+            stage.settle().unwrap();
+            let on_screen = stage.app.walk_on_screen(at).expect("the viewer has drawn");
+            assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE).shrink(4.0).contains(on_screen), "{:?} is off the window", on_screen);
+            // (the pointer rests there a moment first, as a hand does: what a click would take lights up)
+            stage.frame(vec![egui::Event::PointerMoved(on_screen)]).unwrap();
+            stage.frame(vec![egui::Event::PointerMoved(on_screen)]).unwrap();
+            press(stage, on_screen);
+            stage.settle().unwrap();
+        };
+        pick(&mut stage, [lo[0], lo[1], hi[2]]);
+        let said = stage.app.walk_said().0;
+        assert!(said.starts_with("X0 Y0 Z0 is now on the fixture railed plate, at the corner you clicked"), "{said}");
+        let (job, k) = fixture(&stage);
+        assert_eq!((job.placement.origin, job.placement.zero), (OriginXY::Fixture, ZeroZ::Fixture));
+        // the part has been placed from it: that corner of the fixture is the zero, and the stock is as far from the
+        // fixture as it was
+        let (flo, fhi) = job.clamps[k].span(job.top);
+        assert!(near(job.fixture_zero().unwrap().1, [0.0; 3]) && near([flo[0], flo[1], fhi[2]], [0.0; 3]), "{:?} {:?}", flo, fhi);
+        let stock = job.stock_box.unwrap();
+        assert!(near([stock.0[0] - flo[0], stock.0[1] - flo[1], stock.0[2] - flo[2]], [stock_was.0[0] - lo[0], stock_was.0[1] - lo[1], stock_was.0[2] - lo[2]]), "{:?}", stock);
+        assert_eq!(job.zero_says(), ("On the fixture railed plate".to_string(), "On the fixture railed plate".to_string()));
+        assert_eq!(job.clamps[k].shape.as_ref().unwrap().zero, Some([0.0, 0.0, 24.0]));
+
+        // ---- the fixture turned a quarter turn, with its button: the zero is still on that corner of the rail,
+        // and still the zero; the stock has moved instead ----
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "cam_clamps")), true));
+        let seen = stage.settle().unwrap();
+        let seen = click(&mut stage, &seen, "Fixtures  1");
+        click(&mut stage, &seen, "Turn");
+        let seen = stage.settle().unwrap();
+        let (job, k) = fixture(&stage);
+        assert!(job.clamps[k].shape.as_ref().is_some_and(|s| s.turn == 1) && near(job.fixture_zero().unwrap().1, [0.0; 3]), "{:?}", job.fixture_zero());
+        assert!(!near(job.stock_box.unwrap().0, stock.0));
+        // (taken back: as it was)
+        assert!(stage.app.walk_undo(false));
+        let seen = { let _ = seen; stage.settle().unwrap() };
+        let (job, _) = fixture(&stage);
+        assert!(near(job.fixture_zero().unwrap().1, [0.0; 3]) && near(job.stock_box.unwrap().0, stock.0), "{:?}", job.stock_box);
+
+        // ---- kept in the library with its zero; taken off the job, the zero stays where it is; put back from the
+        // library, the zero is the fixture's again and the part is where it was from it ----
+        let seen = click(&mut stage, &seen, "Keep");
+        assert_eq!(stage.app.walk_held(), vec!["railed plate | 300 x 200 x 24 mm | from a model file, with X0 Y0 Z0 on it".to_string()]);
+        let seen = click(&mut stage, &seen, "Delete");
+        let job = stage.app.walk_job().unwrap().clone();
+        assert!(job.clamps.iter().all(|c| c.shape.is_none()) && job.placement.origin == OriginXY::Picked && job.placement.zero == ZeroZ::Picked);
+        assert!(near(job.stock_box.unwrap().0, stock.0), "{:?}", job.stock_box);
+        let seen = click(&mut stage, &seen, "From library");
+        let seen = click(&mut stage, &seen, "Your own");
+        click(&mut stage, &seen, "railed plate");
+        stage.settle().unwrap();
+        let said = stage.app.walk_said();
+        assert!(said.1.is_empty() && said.0.starts_with("Put \"railed plate\" on the job, and X0 Y0 Z0 on it as it was kept"), "{:?}", said);
+        let (job, _) = fixture(&stage);
+        assert_eq!((job.placement.origin, job.placement.zero), (OriginXY::Fixture, ZeroZ::Fixture));
+        assert!(near(job.fixture_zero().unwrap().1, [0.0; 3]) && near(job.stock_box.unwrap().0, stock.0), "{:?} {:?}", job.fixture_zero(), job.stock_box);
+
+        // ---- a click on a face of the fixture: the zero goes to the middle of that face, at its top ----
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "cam_clamps")), false));
+        stage.settle().unwrap();
+        let (job, k) = fixture(&stage);
+        let (flo, fhi) = job.clamps[k].span(job.top);
+        // (on the plate's top face, near its front right corner, clear of the stock and of the rail)
+        pick(&mut stage, [fhi[0] - 12.0, flo[1] + 12.0, flo[2] + 12.0]);
+        let said = stage.app.walk_said().0;
+        assert!(said.starts_with("X0 Y0 Z0 is now on the fixture railed plate, at the middle of the face you clicked"), "{said}");
+        let (job, k) = fixture(&stage);
+        assert_eq!(job.clamps[k].shape.as_ref().unwrap().zero, Some([150.0, 100.0, 12.0]));
+        assert!(near(job.fixture_zero().unwrap().1, [0.0; 3]));
+    }
+
+    /// The same part at more than one station of a fixture: stations added in the Holding devices window, set out
+    /// in rows, added by a click on the fixture, shown in the viewer, kept with the fixture, and in the program.
+    #[test]
+    fn a_fixture_is_given_stations_and_the_part_is_made_at_each() {
+        use bicam::cam::fixture::Solid;
+        use bicam::cam::{StationsBy, StationsOrder};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let dir = scratch("fixture-stations");
+        let block = |lo: [f32; 3], hi: [f32; 3]| -> Vec<[[f32; 3]; 3]> {
+            let p = |i: usize| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }];
+            [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]].iter().flat_map(|q| [[p(q[0]), p(q[1]), p(q[2])], [p(q[0]), p(q[2]), p(q[3])]]).collect()
+        };
+        // a long plate, 900 x 200 x 12
+        let file = dir.join("long plate.stl");
+        std::fs::write(&file, Solid::new(bicam::cam::mesh::Mesh { tris: block([0.0, 0.0, 0.0], [900.0, 200.0, 12.0]), face: Vec::new() }, "long plate.stl").unwrap().stl()).unwrap();
+
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_fixtures_in(&dir.join("library"));
+        stage.app.walk_fixture_file(&file);
+        stage.settle().unwrap();
+        let job = |stage: &Stage| stage.app.walk_job().unwrap().clone();
+        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        assert_eq!((job(&stage).stations().len(), stage.app.walk_stations_shown()), (1, 0));
+        let stock = job(&stage).stock_box.unwrap();
+        let step = (stock.1[0] - stock.0[0] + 20.0).round();
+
+        // ---- Holding devices > Fixtures: Add station, twice ----
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "cam_clamps")), true));
+        let seen = stage.settle().unwrap();
+        let seen = click(&mut stage, &seen, "Fixtures  1");
+        assert!(seen.controls.iter().any(|c| c.name == "Stations: 1"), "{:?}", names(&seen));
+        // (with one station there is nothing to choose about how the others are reached)
+        assert!(!seen.controls.iter().any(|c| c.name == "Tool by tool"));
+        let seen = click(&mut stage, &seen, "Add station");
+        let seen = click(&mut stage, &seen, "Add station");
+        let across = job(&stage).stations();
+        assert!(across.len() == 3 && near(across[1], [step, 0.0]) && near(across[2], [2.0 * step, 0.0]), "{:?}", across);
+        for name in ["Stations: 3", "Station 2", "Station 3", "A work offset each", "One work offset, coordinates moved", "Tool by tool", "Part by part"] {
+            assert!(seen.controls.iter().any(|c| c.name == name), "no “{name}”: {:?}", names(&seen));
+        }
+        // the viewer is given all three to draw the stock and its number at
+        let seen = stage.settle().unwrap();
+        assert_eq!(stage.app.walk_stations_shown(), 3);
+
+        // ---- a toolpath: the program makes it at all three, each in its own work offset, and the viewer shows
+        // the moves made in each offset where that station is on the table ----
+        assert_eq!((job(&stage).stations_by, job(&stage).stations_order), (StationsBy::Offsets, StationsOrder::ByTool));
+        assert_eq!(job(&stage).stations_posted().0.iter().map(|s| s.0).collect::<Vec<_>>(), [54, 55, 56]);
+        let _ = seen;
+        stage.app.walk_add_toolpath(bicam::cam::Op { chains: vec![0], depth: 2.0, ..bicam::cam::Op::new(bicam::cam::OpKind::Contour) });
+        let seen = stage.settle().unwrap();
+        let text = stage.app.walk_text().to_string();
+        assert!(text.contains("( STATION 3 OF 3 - G56 )") && text.matches("( CONTOUR )").count() == 3 && text.contains("G55"), "{}", text);
+        let wide = |stage: &Stage| stage.app.walk_cut_span().map_or(0.0, |(lo, hi)| hi[0] - lo[0]);
+        let one = stock.1[0] - stock.0[0];
+        assert!(wide(&stage) > 2.0 * step && wide(&stage) < 2.0 * step + one + 20.0, "the cuts are {} wide", wide(&stage));
+
+        // ---- how they are reached, and in what order ----
+        let seen = click(&mut stage, &seen, "One work offset, coordinates moved");
+        click(&mut stage, &seen, "Part by part");
+        assert_eq!((job(&stage).stations_by, job(&stage).stations_order), (StationsBy::Moved, StationsOrder::ByPart));
+        assert_eq!(job(&stage).stations_posted().0.iter().map(|s| s.0).collect::<Vec<_>>(), [54, 54, 54]);
+        let seen = stage.settle().unwrap();
+        let text = stage.app.walk_text().to_string();
+        assert!(text.contains("( STATION 3 OF 3 )") && text.matches("( CONTOUR )").count() == 3 && !text.contains("G55"), "{}", text);
+        assert!(wide(&stage) > 2.0 * step && wide(&stage) < 2.0 * step + one + 20.0, "the cuts are {} wide", wide(&stage));
+
+        // ---- In rows, Set out: two along X as the window first has it ----
+        let seen = click(&mut stage, &seen, "Set out");
+        assert_eq!(job(&stage).stations().len(), 2);
+        let _ = seen;
+        assert!(stage.app.walk_undo(false));
+        let seen = stage.settle().unwrap();
+        assert_eq!(job(&stage).stations().len(), 3);
+
+        // ---- Only the first takes the others away, and Undo brings them back ----
+        let seen = click(&mut stage, &seen, "Only the first");
+        assert_eq!(job(&stage).stations().len(), 1);
+        let _ = seen;
+        assert!(stage.app.walk_undo(false));
+        let seen = stage.settle().unwrap();
+        assert_eq!(job(&stage).stations().len(), 3);
+
+        // ---- Click on the fixture, then a click on a corner of the plate: a fourth station, its zero there ----
+        let seen = click(&mut stage, &seen, "Click on the fixture");
+        let _ = seen;
+        // (the window out of the way of the viewer)
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "cam_clamps")), false));
+        stage.settle().unwrap();
+        let j = job(&stage);
+        let k = j.clamps.iter().position(|c| c.shape.is_some()).unwrap();
+        let (_, hi) = j.clamps[k].span(j.top);
+        let corner = [hi[0], hi[1], hi[2]];
+        let on_screen = stage.app.walk_on_screen(corner).expect("the viewer has drawn");
+        assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE).shrink(4.0).contains(on_screen), "{:?} is off the window", on_screen);
+        stage.frame(vec![egui::Event::PointerMoved(on_screen)]).unwrap();
+        stage.frame(vec![egui::Event::PointerMoved(on_screen)]).unwrap();
+        press(&mut stage, on_screen);
+        stage.settle().unwrap();
+        let across = job(&stage).stations();
+        assert!(across.len() == 4 && near(across[3], [hi[0], hi[1]]), "{:?} {:?}", across, stage.app.walk_said());
+        assert!(stage.app.walk_said().0.starts_with("Station 4 is X"), "{:?}", stage.app.walk_said());
+        // one click, one station: another click on the fixture adds nothing
+        press(&mut stage, on_screen);
+        stage.settle().unwrap();
+        assert_eq!(job(&stage).stations().len(), 4);
+
+        // ---- the program: the toolpath is made at all four ----
+        let text = stage.app.walk_text().to_string();
+        assert!(text.contains("( STATION 4 OF 4 )") && text.matches("( CONTOUR )").count() == 4, "{}", text);
+
+        // ---- kept with the fixture, and back with it from the library ----
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "cam_clamps")), true));
+        let seen = stage.settle().unwrap();
+        let seen = click(&mut stage, &seen, "Keep");
+        assert_eq!(stage.app.walk_held(), vec!["long plate | 900 x 200 x 12 mm | from a model file, 4 stations".to_string()]);
+        let seen = click(&mut stage, &seen, "Delete");
+        assert_eq!((job(&stage).stations().len(), job(&stage).clamps.iter().filter(|c| c.shape.is_some()).count()), (1, 0));
+        let seen = click(&mut stage, &seen, "From library");
+        let seen = click(&mut stage, &seen, "Your own");
+        click(&mut stage, &seen, "long plate");
+        stage.settle().unwrap();
+        let back = job(&stage).stations();
+        assert!(back.len() == 4 && (0..4).all(|n| near(back[n], across[n])), "{:?}", back);
     }
 }

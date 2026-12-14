@@ -254,6 +254,8 @@ pub static CODES: &[CodeInfo] = &[
     c("G113", "Polar interpolation off (Haas)", "Cancel G112.", "", Other, "T"),
     c("G14", "Sub-spindle on (Haas)", "The program carries on at the sub-spindle: spindle codes drive it and Z is mirrored, so toolpaths written for the main spindle cut the part held there.", "", Other, "T"),
     c("G15", "Sub-spindle off (Haas)", "Cancel G14: back to the main spindle.", "", Other, "T"),
+    c("G199", "Spindles in step (Haas)", "The sub-spindle turns in step with the main spindle, so that it can take hold of a part that is still turning, and hold it while it is parted off.", "[R]", Other, "T"),
+    c("G198", "Spindles in step off (Haas)", "Cancel G199: each spindle turns on its own again.", "", Other, "T"),
     c("G12.1", "Polar interpolation on", "Program X (diameter) and C (as a straight axis, in length units) across the face of the part; the control turns them into X and C moves.", "", Other, "T"),
     c("G13.1", "Polar interpolation off", "Cancel G12.1.", "", Other, "T"),
     c("G107", "Cylindrical interpolation", "Program the C axis as a length around a cylinder of the given radius.", "C", Other, "T"),

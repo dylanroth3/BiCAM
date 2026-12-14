@@ -471,6 +471,229 @@ Check these by hand:
       drill is not reported. With `samples/bush.dxf` a 10 mm Drill up its
       12 mm bore is clean; a 14 mm one is reported.
 
+## 0a. The editor: right-click menu and units
+
+In the Machinist layout. Checked by automated tests of the engine and a walk
+through the window's controls; not looked at by eye, and not tried on a
+machine.
+
+- [ ] Select a few lines with the mouse and right-click on them: the lines
+      stay selected and a menu comes up with **Cut**, **Copy**, **Paste** and
+      **Select all**. **Copy**, then paste into another program to check.
+- [ ] **Cut** takes the selected lines out; Ctrl+Z puts them back.
+- [ ] Right-click somewhere else, with nothing selected: the cursor goes
+      there, Cut and Copy are grey, and **Paste** puts the clipboard in at
+      that place. With lines selected, Paste replaces them.
+- [ ] Hold the right button and move the mouse: nothing is selected by it.
+- [ ] Copy text in another program on the computer and **Paste** it here.
+- [ ] The status bar says **Units: millimetres** for a program with G21 and
+      **Units: inches** for one with G20; hovering gives the line.
+- [ ] Open `samples/inch_no_units.nc`, an inch program that has no G20 (then
+      try one of your own). The status bar says **Units not stated: looks
+      like inches** in amber, and hovering says why. Click it: **Write G20 at
+      the top** adds the line and nothing else. Edit > Undo tool operation
+      takes it back. The same choices are at the foot of the Tools menu.
+- [ ] On that program, **Convert to millimetres**: G21, lengths x 25.4, feeds
+      x 25.4, the tool list's diameters converted. Spindle speeds, dwells, H,
+      D and T numbers, and drilling-cycle repeat counts are as they were. Read
+      the whole program through: say what is wrong, with the line.
+- [ ] A lathe program with `G71 P.. Q..`, `G76` and `G96`: after converting, P
+      and Q of G70 to G73 are unchanged, the G96 surface speed has changed
+      between metres and feet a minute, the `G50 S` limit has not, and the
+      thread lead is right to four places.
+- [ ] With `samples/inch_no_units.nc` open, switch to the CAM layout, then
+      back, and write G20 at the top: in the CAM layout the job is made again
+      and the plate is now about 50 mm by 32 mm.
+- [ ] The CAM layout has no program text under its viewer.
+
+## 0b. Autosave, the toolpath menu and Compare
+
+Checked by automated tests of the engine and a walk through the window's
+controls; not looked at by eye. Recovery after a real crash, and writing in
+the background while you work, have not been tried in the real window.
+
+- [ ] CAM layout, a job with three or more toolpaths: right-click one that
+      is not selected. It becomes the selected one and a menu comes up with
+      **Open its settings**, **Copy**, **Leave out of the program**, **Move
+      up**, **Move down** and **Delete**. Try each; Undo takes each back.
+- [ ] On the first toolpath Move up is grey, on the last Move down is.
+      A toolpath left out offers **Put back in the program**.
+- [ ] The same menu on a lathe job's list.
+- [ ] Hold the right button on a toolpath and drag: it does not move.
+- [ ] Machinist layout: change a program and do not save. Wait a minute,
+      then end BiCAM from the system monitor (or `kill -9` it) so that it
+      cannot close as usual. Start it again: **Unsaved work recovered**
+      lists the program with how long ago it was kept. **Restore** opens it
+      with your change, the tab starred as unsaved. The file on disk is as
+      it was before.
+- [ ] The same with a CAM job made from `samples/plate.dxf` with a toolpath
+      added: Restore brings back the drawing, the toolpath and the program.
+- [ ] The same again, but choose **Not now**: File > Unsaved work >
+      **Recovered work** brings the window back. **Discard** removes the
+      entry, and it is not offered at the next start.
+- [ ] Change a program, wait a minute, save it and close BiCAM as usual:
+      nothing is offered at the next start.
+- [ ] Two BiCAM windows open at once, each with unsaved work: starting a
+      third offers nothing, since neither has crashed.
+- [ ] File > Unsaved work: untick **Keep unsaved work against a crash**,
+      change a program, kill BiCAM: nothing is offered. Tick it again.
+- [ ] Machinist layout, two revisions of a program open in two tabs: Tools >
+      **Compare with...** shows them side by side. Changed lines are amber on
+      both sides, lines only on the left red, lines only on the right green,
+      and the counts at the top are right.
+- [ ] **Next difference** and **Previous difference** bring each run of
+      differences into view, with *2 of 5* beside them.
+- [ ] Click a line on the left, then one on the right: the editor shows that
+      program with the cursor on that line.
+- [ ] Renumber one of the two (Tools > Renumber lines): every numbered line
+      shows as changed. Tick **Ignore line numbers**: only the real changes
+      are left. Try **Ignore spacing** and **Ignore comments** the same way.
+- [ ] Type in the editor with the window open: the comparison follows.
+- [ ] Choose **A file...** in the second list and pick a program that is not
+      open: it is compared without being opened in a tab. **Read it again**
+      after saving the file from another program.
+- [ ] A long program (20,000 lines or more) against a copy with a few lines
+      changed: the window opens without a long wait and scrolls smoothly.
+- [ ] In the CAM layout, Tools > Compare with... is grey.
+
+## 0c. Fixtures from model files (CAM layout, mills)
+
+Checked by automated tests of the engine and a walk through the window's
+controls, with fixtures made up for the tests; not looked at by eye, and not
+tried with a model of a real fixture or with a STEP file from a CAD program.
+
+- [ ] Open `samples/plate.dxf` in the CAM layout, open **Holding devices**
+      and its **Fixtures** tab: **Add fixture from a file...** opens a file
+      dialog that offers STEP, STL and OBJ files.
+- [ ] Choose a model of one of your own fixtures. It appears under the
+      stock, in its true shape, in orange, with the stock sitting on it, and
+      the status line gives its size and how many triangles it has. Check
+      the size against the real fixture: an STL or OBJ drawn in inches comes
+      in 25.4 times too small.
+- [ ] The part and the stock are drawn over the fixture, not hidden by it,
+      looking from above and from the front. (From underneath it is drawn
+      wrongly behind them: say if that matters.)
+- [ ] **X**, **Y** and **Z** move it, **Turn** turns it a quarter turn about
+      its middle. With the window open, the round dot in the viewer moves
+      it and the arrow raises or lowers it; there are no squares to stretch
+      it by. Undo takes each change back.
+- [ ] Type a **Z** that lifts it into the stock: it is let down again until
+      the stock sits on it, with a line saying so.
+- [ ] A fixture with a pocket, a rail or a stop standing up beside the
+      stock: a Contour round the part to the full depth of the stock,
+      passing between the stock and the wall, is posted. A plate fixture of
+      the same outside size (**Add fixture > Plate under the stock**,
+      stretched up to the same height) would have left it out.
+- [ ] Make that Contour 0.5 mm deeper than the fixture's surface: its dot is
+      red, its line says LEFT OUT and names the fixture, and the program has
+      no Contour in it.
+- [ ] Set **Tools stay away by** to more than the gap between the cutter and
+      the wall: the Contour is left out and says how near it would come.
+- [ ] **Collisions** says "none found" on the sound job. Give the tool a
+      short stick-out and a wide holder and send it down beside a wall: the
+      holder is reported against the fixture by name.
+- [ ] **Keep**, then **Delete** it, then **From library > Your own**: it
+      comes back in its true shape, turned as it was kept. Restart BiCAM: it
+      is still in **Library...**, on the Fixtures tab, as "from a model
+      file". **x** forgets it.
+- [ ] Save the job, close it and open it again: the fixture is where it
+      was, in its true shape.
+- [ ] Choose a file that is not a model: a message says it could not be
+      read and why, and nothing is added to the job.
+- [ ] On a plasma or wire job the Fixtures tab has no **Add fixture from a
+      file...** button.
+
+## 0d. The zero on a fixture, and holding devices that follow the stock
+
+Checked by automated tests of the engine and a window test that clicks a
+corner and a face of a made-up fixture in the viewer; not looked at by eye.
+The second half changes how the clamps and plates you already use behave.
+
+- [ ] A job with a clamp, a vise and a plate fixture on it. In **Placement**
+      change **X0 Y0 at** from one choice to another: the part moves to the
+      new zero and the clamp, the vise and the plate go with it, still on
+      the stock where they were. (Before, they were left behind.) Undo puts
+      everything back.
+- [ ] Change **Z0 at**: the same, up and down.
+- [ ] Open a job saved before this change that has clamps on it: they are
+      where they were saved.
+- [ ] A job with two setups, each with its own clamps: switch between them
+      and each has its clamps where they were put.
+- [ ] Turn the part a quarter turn in Placement: the clamps move with the
+      middle of the stock but are not turned. Say if you want them turned.
+- [ ] With a fixture read from a file on the job: **Placement > Click a face
+      or feature**, then point at the fixture in the viewer. A corner, an
+      edge, the rim of a hole and a face each light up, with a label ending
+      "of the fixture". Where the part or an outline of the drawing is under
+      the pointer, that lights up instead.
+- [ ] Click a corner of the fixture: the zero mark is on that corner, the
+      status line names the fixture, and **X0 Y0 at** and **Z0 at** read "On
+      the fixture".
+- [ ] Click the rim of a dowel hole: the zero is at the hole's centre. Check
+      the centre against the fixture's drawing.
+- [ ] In **Holding devices > Fixtures** the fixture's line says the zero is
+      on it and shows **Stock X** and **Stock Y**. Change Stock X by 5 mm:
+      the stock and part move 5 mm on the fixture, the zero mark stays on
+      the same point of the fixture, and the program's X values change by 5.
+- [ ] Drag the fixture's round dot in the viewer, or press **Turn**: after
+      letting go, the zero is still on the same point of the fixture.
+- [ ] The posted program's SETUP remark and the **Setup sheet** both say
+      the zero is on the fixture, and name it.
+- [ ] **Keep** the fixture, start a new job from another drawing with the
+      same size of stock, **From library > Your own**: the zero is on the
+      fixture at once, and the status line says so. The part's coordinates
+      match the first job's.
+- [ ] Choose **Part corner** under **X0 Y0 at**: X0 Y0 leaves the fixture,
+      Z0 stays on it.
+- [ ] **Delete** the fixture: the zero does not jump. **X0 Y0 at** reads "A
+      picked point".
+
+## 0e. Several parts on one fixture (CAM layout, mills)
+
+Checked by automated tests of the engine and a window test; not looked at by
+eye, and no program from it has been run on a machine. Read a posted program
+through before running one: the changes of station above all.
+
+- [ ] A job with a fixture read from a file and two or three toolpaths with
+      two different tools. **Holding devices > Fixtures**: the fixture's
+      line has **Stations: 1** under it.
+- [ ] **Add station** twice: Station 2 and Station 3 appear with X and Y.
+      Type the real pitch of your fixture into them. In the viewer the stock
+      and the part's outline are drawn at each station, with its number.
+- [ ] **In rows**: set 3 along X and 2 along Y with your pitches, **Set
+      out**: six stations in two rows. Undo brings back what was there.
+- [ ] **Click on the fixture**, then click a dowel hole or a corner of the
+      fixture in the viewer: one more station, with its zero there. Check its
+      X and Y against the fixture's drawing.
+- [ ] **A work offset each**, **Tool by tool**: the program has a remark for
+      each station, each tool is called once, and each station's moves start
+      with its own G54, G55, G56. The moves themselves are the same in each.
+- [ ] Read the program at a change of station: the tool is at the clearance
+      height before it travels, and the new offset is on the line that moves
+      it there.
+- [ ] **Part by part**: the whole of part 1, then the whole of part 2, with
+      the tools changed again for each.
+- [ ] **One work offset, coordinates moved**: no G55 anywhere, and the X and
+      Y of station 2 are station 1's plus its distance. Arcs keep their I
+      and J.
+- [ ] The viewer shows the toolpath at every station in both ways of
+      reaching them.
+- [ ] With the job's work offset set to G58 and three stations: the notes
+      say only two are in the program, and why.
+- [ ] Put a clamp where it is in the way at station 2 only: the note names
+      station 2, and the toolpath lifts over it or is left out at every
+      station.
+- [ ] Type a pitch that is wrong for the fixture's nests: **Collisions**
+      says the fixture stands inside the stock at that station.
+- [ ] **Setup sheet**: a Stations table with each station's work offset and
+      its X and Y from station 1.
+- [ ] **Keep** the fixture, put it on a new job **From library**: its
+      stations come with it.
+- [ ] Tilt a toolpath (3+2): the notes say the program is for the first
+      station only.
+- [ ] At the machine, the first time: run it in the air, single block, over
+      every change of station.
+
 ## 1. Check against your handbooks before anything runs
 
 These were written from memory. Each is a line or a number in a program that
@@ -508,6 +731,47 @@ a machine will obey, so they matter more than anything else here.
 - [ ] **Sliding-headstock Z.** The program takes Z+ as feeding the bar out,
       with Z0 at the front face. Check that against your machine before
       anything else in Swiss mode.
+- [ ] **Sliding-headstock codes** (under Machine): collet open and close
+      `M11` / `M10`, sub-spindle collet `M111` / `M110`, spindles in step
+      `G199` and apart `G198`, sub-spindle on and off `G14` / `G15`, the
+      sub-spindle's moves on `B`, and `M99` to go round again. These are a
+      Haas lathe's. Part out is empty, so the program stops with `M0`.
+      Check every one against your machine's handbook.
+- [ ] **The cut-off blade as bar stop.** Bar feed brings the blade to `X-1.`
+      at rapid before the collet opens. Check that the end of the bar is
+      behind the blade on the first run, and that your machine opens its
+      collet with the spindle turning.
+- [ ] **Re-gripping the bar** (Re-grip the bar for a long part). The block
+      is: the tool clear across, `G0 Z..` to where the next cut begins,
+      `M11`, `G4 P0.5`, `G0 Z..` back along the bar at rapid with the
+      collet open, `M10`, `G4 P0.5`. The spindle is left turning, and only
+      the guide bushing holds the bar meanwhile unless **Hold the bar** and
+      **Let the bar go** are given. No `G50` and no work offset is written:
+      from there on the program's Z is simply less than the length along
+      the part, by what the remark says. Check all of it against your
+      machine, and try it on a piece of bar before a part.
+- [ ] **Two channels.** `$1` and `$2` begin the channels and `!2L1` /
+      `!1L1` are the waits, as on a Mitsubishi control; another control
+      wants its own (an M code that is the same in both channels, say). In
+      the second channel the sub-spindle's slide is `Z`: it comes up to the
+      pick up's **Grip at B** to take hold, and goes away with
+      `G53 G0 Z0.`. No `G14` / `G15` is written there. Check every one, and
+      that each channel has been given tools of its own.
+- [ ] **The Citizen Cincom M32 (type V) post** (Machine, Post for). Its
+      codes are from the lists Citizen publishes for its Cincom lathes and
+      from the M32's catalogue, not from the M32's own programming manual,
+      and none has been run. Check each against the manual: channels `$1`
+      (gang tool post), `$2` (turret, no work) and `$3` (back spindle);
+      waits `!3L1` / `!1L1`; a tool called `T0100` with its offset as `T01`
+      on the first move; `M3 S1=` / `M5` and `M23 S2=` / `M25`; coolant
+      `M52` / `M53`; `G4 U0.5`; main collet `M7` / `M6`; back collet `M16`
+      / `M15`; spindles in step `G114.1 H1 D-2` then `M77`, apart `G113`;
+      part out `M16`, `M10`, `M11`; and each channel ending `G999`, `N999`,
+      `M2`, `M99`, the first after `M56`. Check also the tool numbers
+      (T01 to T05, T11 to T15, T31 to T35), where the back spindle comes up
+      to (Grip at B), where its tools go away to, and that Z is nought for
+      the headstock where the program takes it to be: no `G50` is written.
+      Then tick **Checked against the machine's manual**.
 
 ---
 
@@ -684,10 +948,130 @@ Groove, Thread and Part off.
       Z values become positive along the part, with a remark at the top
       saying so, and none goes more than 3 mm negative.
 - [ ] The simulator still shows the cuts on the part, not mirrored off it.
-- [ ] With Rough then Finish over the whole length, a warning says the
-      finish pass draws turned bar back into the bushing. With Face, one
-      Finish pass and Part off there is no warning.
-- [ ] Set **Headstock travel** below the part's length: a warning.
+- [ ] Between toolpaths the tool goes clear across only (`G0 X..` with no
+      Z), and each toolpath begins with `G0 Z..` on a line of its own, then
+      its X.
+- [ ] With Rough turn then Finish turn on a part longer than 15 mm, the
+      program has them in turns: `( ROUGH TURN, 0 TO .. MM ALONG )`,
+      `( FINISH TURN, 0 TO .. MM ALONG )` and so on, no stretch longer than
+      15 mm, and no warning that begins Swiss.
+- [ ] Untick **Rough and finish a stretch at a time**: each runs the whole
+      length, and a warning says the Rough turn draws turned bar back into
+      the guide bushing. Tick it again: the warning goes.
+- [ ] Raise **Bar drawn back, turned** to 40: fewer, longer stretches.
+- [ ] On a Finish turn set **Begins** to 20 mm: it starts with `G0 Z20.`
+      and comes down on to the part at a feed. Untick Sliding headstock:
+      Begins is no longer shown, and the program takes no notice of it.
+- [ ] Add a Thread after the whole part has been turned: a warning says
+      how much turned bar the Thread draws back.
+- [ ] Add **Support > Bar feed** and drag it to the top, with a Part off in
+      the list. The program calls the cut-off blade, goes to `X-1.`, opens
+      the collet, moves Z to minus what is On the face, and closes the
+      collet. The tool list at the top has no bar stop, and the Bar feed's
+      settings say the cut-off blade is the stop.
+- [ ] Tick **Run again for the next part (M99)**: the program has no `G28`
+      and ends `M99`, and the last move before it is the Part off cut to
+      `X-1.`. Untick the Bar feed in the list: a warning says nothing feeds
+      the bar on.
+- [ ] Add Sub-spindle pick up, Part off, Sub-spindle take over, a Face and
+      Back to main spindle, in that order. The pick up has `G199` after the
+      sub-spindle's collet opens, and no `M5`. The take over has `G198`
+      then `G14`. The Face after it is drawn on the back end of the part in
+      the view. Back to main spindle stops with `M0` and a remark to take
+      the part out, until a code is given under Machine, **Part out**.
+- [ ] Untick **Guide bushing, fitted**: the stretch remarks go and nothing
+      warns of bar drawn back. Set **cut within** to 1 diameter: a warning
+      says a tool cuts too far out from the collet.
+- [ ] Tick **Tools sit on a gang** on a job with a Drill on T05: a warning
+      says T05 is not one of the gang's positions for tools that work on
+      the end of the bar. Press **Number the tools for the gang**: the
+      Drill becomes T11 and the warning goes.
+- [ ] Set **Headstock travel** below the part's length: a warning, which
+      says to turn on Re-grip the bar.
+- [ ] Tick **Re-grip the bar for a long part**: the warning goes, and the
+      program has `( RE-GRIP THE BAR ...` with `M11`, a `G0 Z..` and `M10`
+      under it, before the first stretch the headstock could not reach. No
+      Z in the program is more than the Headstock travel. Untick **Guide
+      bushing, fitted**: Re-grip is greyed out.
+- [ ] With Re-grip ticked, type `M68` into **Hold the bar** and `M69` into
+      **Let the bar go** (shown with the codes only while Re-grip is
+      ticked): `M68` comes before `M11` and `M69` after `M10`.
+- [ ] With Re-grip ticked and a Thread at the front put last in the list:
+      a warning says it works nearer the front than the headstock can
+      reach once the bar has been re-gripped.
+- [ ] On a Rough turn, **Last pass, Along the shape of the part** is
+      ticked. On a part with a shoulder inside a stretch, the roughing of
+      that stretch ends with one more pass that follows the part's shape
+      past the shoulder. Untick it: that pass goes. It is there on a
+      fixed-headstock lathe's Rough turn too.
+- [ ] With Sub-spindle pick up, Part off, Sub-spindle take over, a Face and
+      Back to main spindle in the list, tick **Two channels: both spindles
+      cut at once**. The program has `$1`, the main spindle's work, then
+      `$2` and the sub-spindle's; `!2L1`, `!2L2`, `!2L3` in the first match
+      `!1L1`, `!1L2`, `!1L3` in the second, with a fourth pair at the end
+      unless Run again is ticked; and the second has no `B`.
+- [ ] If the Face at the back has the same station as a tool at the front,
+      a warning says the station is called at both spindles. Give it
+      another: the warning goes.
+- [ ] With Two channels ticked the codes show **Channel 1 begins**,
+      **Channel 2 begins**, **Channel 1 waits**, **Channel 2 waits**,
+      **Sub-spindle slide** and **First wait**. Set the waits to `M{n}` and
+      First wait to 500: the waits become `M500`, `M501`, `M502` in both.
+      Empty a wait: the program stops there with `M0`.
+- [ ] Untick the Sub-spindle take over in the list with Two channels still
+      ticked: a warning says nothing is handed over, and the program is
+      one part again.
+- [ ] A sliding-headstock job has the **Play** bar under the view, with or
+      without Check the job against this lathe. The guide bushing and the
+      collet are drawn on the bar and named. Play: the bushing stays
+      beside the tool; the collet stays where it has hold of the bar, and
+      is further back after a re-grip; neither moves while the sub-spindle
+      has the part.
+- [ ] Setup sheet: The machine needs begins with sliding headstock with
+      its guide bushing, and says how many times the bar is re-gripped and
+      that the program is in two channels when it is. With roughing and
+      finishing in stretches, each toolpath's time looks right for all of
+      its stretches together (Rough turn well above Face).
+- [ ] Open `samples/swiss_pin.nc` in the CAM layout. It comes back with
+      Sliding headstock and Run again ticked, a Bar feed first, a 10 mm
+      bar, and Rough turn and Finish turn toolpaths that begin at the front
+      face, 20 mm along and 40 mm along. The notes say how much turned bar
+      the program draws back. Post it: no warnings.
+- [ ] In Machine, set **Post for** to **Citizen Cincom M32 (type V)**.
+      Sliding headstock, Run again, Two channels and Tools sit on a gang
+      are ticked, Headstock travel is 320 and the Spindle limit under
+      Properties is 8000. Problems has a warning that the post's codes have
+      not been proved on the machine. Press **Number the tools for the
+      gang**: any warnings about gang positions go.
+- [ ] The program begins `$1` and `G40 G97 G99`, has `$2` with only
+      `G999`, `N999`, `M2`, `M99` under it, and `$3`. Tools are called
+      `T0100`, the first move after each ends `T01`, the spindle is
+      `M3 S1=..`, coolant is `M52` / `M53`, and there is no `G28`, `G50`,
+      `G96`, `M8`, `M9` or `M30` in it. The view still draws the part.
+- [ ] Open **The words of this post** and change Coolant on to `M51`: the
+      program has `M51`. Put `G96 S1={s} M3` in At surface speed and
+      `G50 S{s}` in Speed limit: a toolpath set to a surface speed has
+      both. Empty them again.
+- [ ] Give a Rough turn station 22: a warning says T21 to T30 are on a
+      tool post this post does not program.
+- [ ] Tick **Checked against the machine's manual**: the warning about
+      unproved codes goes. Untick it: it is back.
+- [ ] Set Post for back to **Fanuc / Haas lathe**: the collet is `M11` /
+      `M10` again, the second channel is `$2`, and the program has
+      `G96 S.. M3` and `M8`.
+- [ ] Open `samples/citizen_m32_pin.nc`. No errors or warnings; the view
+      shows the pin with the facing and the 4 mm hole on its back end. In
+      the CAM layout it comes back with Post for at Citizen Cincom M32
+      (type V) and a note that the program is worded for that lathe.
+- [ ] Open `samples/swiss_long_shaft.nc` (350 mm long on 200 mm of
+      travel). In the view the whole shaft is drawn in one piece, with no
+      break where the bar is re-gripped. In the CAM layout it comes back
+      with Re-grip the bar ticked and a note that the program takes a new
+      hold of the bar once. Post it: no warnings.
+- [ ] Open `samples/swiss_two_channels.nc`. The view shows the pin, and the
+      facing and the 4 mm hole on its back end, with no stray move from far
+      off to the left. In the CAM layout a note says the program is in two
+      channels and that handing the part over is not made again.
 
 ---
 

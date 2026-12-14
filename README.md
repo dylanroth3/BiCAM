@@ -128,7 +128,8 @@ See [packaging/README.md](packaging/README.md) for how they are built.
   rotate in XY, XZ or YZ by any angle about any point,
   each for the whole program or for one work offset only; and move work from one
   work offset to another (G55 to G56, say),
-  scale feed rates, convert inch <-> mm. Each is revertible from the Edit menu.
+  scale feed rates, convert inch <-> mm (the program's own units are read first,
+  and what is not a length is left alone). Each is revertible from the Edit menu.
   Each transformation leaves a dated comment in the program's header saying what
   was done, for example `(EDIT 2026-01-05: ROTATED 90 DEG IN XY ABOUT X0 Y0)`;
   this can be turned off in the Transform window.
@@ -146,6 +147,49 @@ See [packaging/README.md](packaging/README.md) for how they are built.
 - **Layouts** (View menu): *Machinist* puts the preview and an X/Y/Z readout on top,
   the code below, and the panels behind an icon rail; *CAM* is a toolbar with
   toolpath buttons, the toolpaths panel and the viewer, without the editor.
+- **Cut, copy and paste with the mouse**: a right click in the editor brings up
+  Cut, Copy, Paste and Select all. A right click on the selection leaves it
+  selected; anywhere else it puts the cursor there.
+- **Unsaved work is kept against a crash**: every program with unsaved
+  changes, and the CAM job it is posted from, is written every 30 seconds to a
+  folder of BiCAM's own (never over your file). If BiCAM closes without
+  warning, the next start offers what was kept, to restore or discard. Saving
+  or closing as usual clears the kept copies. File > Unsaved work turns it off
+  or changes the interval.
+- **Compare two programs** (Machinist layout, Tools > Compare with...): the
+  program in front side by side with another open tab or a file, with changed,
+  added and removed lines marked and counted, Next and Previous difference, and
+  a click on a line going to it in the editor. Line numbers, spacing and
+  comments can each be left out of the comparison.
+- **Right-click a toolpath** (CAM layout) for Open its settings, Copy, Leave
+  out of the program, Move up, Move down and Delete.
+- **Fixtures from model files** (CAM layout, Holding devices > Fixtures > Add
+  fixture from a file...): a fixture read from a STEP, STL or OBJ file, stood
+  under the stock and drawn in its true shape. Tools are kept out of the shape
+  itself, not a box round it, so a cut can go down beside the stock into a
+  pocket or past a low wall. Kept in the library with its model. Checked as
+  seen from above; mills only.
+- **The zero on a fixture** (CAM layout, Placement > Click a face or feature):
+  click a corner, an edge, a hole or a face of a fixture read from a model
+  file and the work zero is the fixture's own. It stays on that point however
+  the fixture is moved or turned, is kept with the fixture in the library, and
+  comes with it onto the next job, so every job on that fixture has the same
+  work offset. Clamps, vises and fixtures now go with the stock when the zero
+  is moved.
+- **Several parts on one fixture** (CAM layout, Holding devices > Fixtures):
+  give a fixture read from a model file more stations, by typing how far
+  apart they are, setting them out in rows, or clicking points on the fixture.
+  The toolpaths are made once and the program makes them at every station,
+  with a work offset each (G54 to G59) or in one offset with X and Y moved,
+  tool by tool or part by part. The setup sheet lists the stations.
+- **Units**: the status bar under the editor says whether the program is in
+  millimetres or inches. A program with no G20 or G21 is judged by its numbers
+  (places written, feeds, reach, a lathe's feed per turn, sizes in remarks) and
+  can have the code written at its top. Click the status bar, or use the Tools
+  menu, to convert: lengths, feeds, surface speeds and tool-list sizes are
+  rewritten, and block numbers, counts, angles, dwells and spindle speeds are
+  left alone (a lathe's `G71 P Q` stays as it is; `G74`/`G75`/`G76` whole-number
+  depths are converted as least increments).
 - **CAM** (CAM layout): import a drawing (DXF, SVG, IGES wireframe, HPGL, or
   a CSV of hole positions) or a 3D model (STEP solids, STL and OBJ meshes, repaired and rescaled on
   import: shown in the viewer, its
@@ -193,8 +237,20 @@ See [packaging/README.md](packaging/README.md) for how they are built.
   the chuck, the bar and the turret's travel.
   The turret's other tools carried round with the one cutting, and checked
   against the chuck, the jaws and the bar.
-  Sliding-headstock (Swiss-type) lathes: the program turned round so Z feeds
-  the bar out, with checks on drawing turned bar back into the bushing.
+  Sliding-headstock (Swiss-type) lathes: Z feeds the bar out; roughing and
+  finishing take turns a stretch at a time, so turned bar is not drawn back
+  into the guide bushing; the cut-off blade is the bar's stop and the
+  program can go round part after part (M99); a sub-spindle picks the part
+  off turning in step; the bushing can be left out; and tools can be held
+  to their places on a gang. A part longer than the headstock's travel is
+  made by re-gripping the bar part of the way; the sub-spindle's work can
+  be written as a second channel that runs alongside the first; and the
+  guide bushing and collet are drawn on the bar and move as it is played.
+  Lathe roughing ends with a pass along the shape of the part, so no step
+  is left at a shoulder for the finishing tool.
+  A post for a Citizen Cincom M32 (type V): the program in that lathe's
+  three channels and its Mitsubishi control's words, every one of which
+  can be changed. Not yet proved on a machine, and it says so.
   Run times that allow for the machine's acceleration, corner slowing and
   rapid rate, for the mill and the lathe.
   Wire EDM: punches and die openings cut on the true outline with G41/G42,

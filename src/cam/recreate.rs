@@ -232,7 +232,7 @@ fn several(text: &str, a: &Analysis, name: &str, keys: &[(u8, u8)], how: Made) -
         let only = Some(([lo + by[0] - gap / 2.0, -super::FURTHEST * 10.0], [hi + by[0] + gap / 2.0, super::FURTHEST * 10.0]));
         // (a lathe's zero is on its own part whichever way the drawing lies: the profile is taken from the part)
         let placement = Placement { origin: if by[0] == 0.0 || how == Made::Lathe { OriginXY::AsDrawn } else { OriginXY::Picked }, zero: if by[2] == 0.0 { ZeroZ::AsDrawn } else { ZeroZ::Picked }, picked_xy: by, picked_z: by, only, ..Default::default() };
-        setups.push(SetupData { name: called(&k), placement, wcs, program: 1000 + n as u32, ops, clamps: Vec::new(), turn: r.job.turn });
+        setups.push(SetupData { name: called(&k), placement, wcs, program: 1000 + n as u32, ops, clamps: Vec::new(), held_at: None, turn: r.job.turn });
         stations.push(Station { pallet: k.0, wcs: k.1, summary: r.summary });
         if by[0] != 0.0 {
             moved.push(format!("{} by {} mm", called(&k), super::num(by[0]).trim_end_matches('.')));
@@ -999,6 +999,8 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     use super::turn::{TurnJob, TurnKind, TurnOp};
     use crate::gcode::interp::MODE_TURN;
     let mut notes = Vec::new();
+    // (a sliding headstock's program says so in a remark; the simulator has already put its cuts where they are on the part)
+    let sliding = a.lines.iter().any(|l| l.swiss);
     // (the view lays a lathe's Z along its X and the radius along its Z)
     let zr = |p: [f64; 3]| (p[0], p[2].abs());
     let turning: Vec<&crate::gcode::interp::Segment> = a.segments.iter().filter(|s| s.mode == MODE_TURN).collect();
@@ -1011,6 +1013,13 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     let along: Vec<f64> = cuts.iter().filter(|s| (s.to[0] - s.from[0]).abs() > (s.to[2] - s.from[2]).abs()).flat_map(|s| [zr(s.from).1, zr(s.to).1]).collect();
     let widest = if along.is_empty() { cuts.iter().flat_map(|s| [zr(s.from).1, zr(s.to).1]).fold(0.0, f64::max) } else { along.iter().copied().fold(0.0, f64::max) };
     let bar = ((widest * 2.0 - 1e-6).ceil() / 2.0).max(0.5);
+    // (a sliding headstock's bar is often the part's biggest diameter, left as it came: nothing cuts at it, so where
+    // the program says how big its bar is, that is taken)
+    let said_bar = if sliding { text.lines().find_map(said_bar).map(|d| d / 2.0).filter(|r| *r >= bar - 1e-6) } else { None };
+    let bar = said_bar.unwrap_or(bar);
+    // (a sliding headstock: how far along the bar has been turned smaller than it came, and the most of that the
+    // program draws back into the guide bushing)
+    let (mut turned, mut drawn) = (0.0f64, 0.0f64);
     // (as far back as any tool works, driven tools too: a hole drilled across the part behind the last turned
     // diameter is still on the part, and the chuck is further back than that)
     let back = a.segments.iter().filter(|s| s.kind != MoveKind::Rapid).flat_map(|s| [s.from[0], s.to[0]]).fold(f64::MAX, f64::min);
@@ -1096,6 +1105,15 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
         let near: Vec<f64> = mine.iter().filter(|s| s.kind == MoveKind::Rapid && s.to[0] <= front + 6.0).map(|s| zr(s.to).1).collect();
         let median = |v: &[f64]| { let mut v = v.to_vec(); v.sort_by(|a, b| a.total_cmp(b)); v.get(v.len() / 2).copied() };
         let inside = !axial && median(&near).zip(median(&radii)).is_some_and(|(r, c)| r < c - 0.05) && r_max < bar - 0.2;
+        if sliding {
+            for s in &mine {
+                let out = [(front - s.from[0]).max(0.0), (front - s.to[0]).max(0.0)];
+                drawn = drawn.max(turned - out[1]);
+                if s.kind != MoveKind::Rapid && !axial && !inside && zr(s.from).1.min(zr(s.to).1) < bar - 0.01 && out[0].max(out[1]) > 0.05 {
+                    turned = turned.max(out[0].max(out[1]));
+                }
+            }
+        }
         // how far along the part and how far across it the cutting goes
         let travel_z: f64 = feeds.iter().map(|s| (s.to[0] - s.from[0]).abs()).sum();
         let travel_r: f64 = feeds.iter().map(|s| (zr(s.to).1 - zr(s.from).1).abs()).sum();
@@ -1173,6 +1191,13 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
         // ---- the toolpath itself, as the program runs it ----
         let mut op = TurnOp::new(kind);
         op.name = title(&p.name);
+        if sliding {
+            // (a stretch of a toolpath is named for the toolpath: where it runs from and to is in its settings)
+            let low = op.name.to_ascii_lowercase();
+            if let Some(at) = low.rfind(", ").filter(|_| low.ends_with(" mm along")) {
+                op.name.truncate(at);
+            }
+        }
         // (a lathe calls its tools by station and offset together: T0101 is station 1)
         op.tool = if p.tool >= 100 { p.tool / 100 } else { p.tool };
         if !p.tool_name.is_empty() {
@@ -1215,6 +1240,10 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
         if matches!(kind, TurnKind::Rough | TurnKind::Finish | TurnKind::BoreRough | TurnKind::BoreFinish) && z_min > back + 0.5 {
             // (it stops this far along the part)
             op.length = (front - z_min).max(0.0);
+        }
+        if sliding && matches!(kind, TurnKind::Rough | TurnKind::Finish) && z_max < front - 1.0 {
+            // (a sliding headstock's toolpath that begins part of the way along, behind what is already finished)
+            op.start = (front - z_max).max(0.0);
         }
         ops.push(op);
         summary.push(Some((p.cut, p.to_line + 1 - p.from_line)));
@@ -1305,6 +1334,28 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     }
     let mut t = TurnJob::default();
     t.bar = bar * 2.0;
+    // (a program in the words of another make of lathe says which in a remark: the job is set up for that lathe)
+    let make = text.lines().take(16).find_map(|l| l.trim().strip_prefix("( POST: ")).map(|n| n.trim_end_matches(')').trim().to_ascii_uppercase());
+    if make.is_some_and(|n| n.starts_with("CITIZEN")) {
+        t.set_make(1);
+        notes.push(format!("The program is worded for a {}: the job is set up for that lathe, with its codes as BiCAM has them. Codes changed in this program by hand are not read back", super::turn::Wording::MAKES[1]));
+    }
+    if sliding {
+        // (a program that says it is a sliding headstock's comes back as one; and one that goes round again)
+        t.swiss.on = true;
+        t.swiss.again = text.lines().any(|l| l.trim() == "M99");
+        // (a program that takes a new hold of its bar part of the way along says so, and by how much its Z is less
+        // from there: the simulator has put what follows where it is on the part)
+        let holds = a.lines.iter().filter(|l| l.regrip.is_some_and(|z| z > 0.0)).count();
+        if holds > 0 {
+            t.swiss.regrip = true;
+            notes.push(format!("The program takes a new hold of the bar {}, further back along it: the job re-grips the bar too, wherever its own toolpaths need it", if holds == 1 { "once".to_string() } else { format!("{holds} times") }));
+        }
+        if a.lines.iter().any(|l| l.channel.is_some_and(|c| c > 1)) {
+            notes.push("The program is in two channels, and its second has the part at the sub-spindle. Handing the part over is not made again: the work at the back of the part comes back as toolpaths from the front, which the job would cut differently and the collision check may fault. To have it as the program has it, put Sub-spindle pick up, Sub-spindle take over and Back to main spindle into the list where the program has them, and tick Two channels under the lathe's sliding headstock settings".into());
+        }
+        notes.push("The program is a sliding headstock's, with Z+ feeding the bar out: the job is set up as one. Roughing and finishing come back a stretch at a time, as the program has them".into());
+    }
     // (what the program faces off the front, where it starts in front of Z0)
     let faced = cuts.iter().filter(|s| (s.to[2] - s.from[2]).abs() > (s.to[0] - s.from[0]).abs()).flat_map(|s| [s.from[0], s.to[0]]).fold(front, f64::max);
     t.face_stock = (faced - front).clamp(0.0, 10.0);
@@ -1313,7 +1364,14 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     if t.length() <= 0.0 {
         return None;
     }
-    notes.push(format!("The bar is taken to be {} mm in diameter, the biggest the program cuts at, and the part {:.1} mm long: {}", super::num(bar * 2.0).trim_end_matches('.'), t.length(), if parted.is_some() { "to where it is parted off" } else { "as far back as anything is cut" }));
+    notes.push(format!("The bar is taken to be {} mm in diameter, {}, and the part {:.1} mm long: {}", super::num(bar * 2.0).trim_end_matches('.'), if said_bar.is_some() { "as the program says in a remark" } else { "the biggest the program cuts at" }, t.length(), if parted.is_some() { "to where it is parted off" } else { "as far back as anything is cut" }));
+    if sliding {
+        // (what the program itself draws back is allowed: it is the program's own way of working)
+        if drawn > t.swiss.back_max + 1e-6 {
+            t.swiss.back_max = drawn.ceil();
+            notes.push(format!("The program draws {:.1} mm of turned bar back into the guide bushing: {} mm is allowed", drawn, super::num(t.swiss.back_max).trim_end_matches('.')));
+        }
+    }
     if unsized_drill {
         notes.push("A drill is not given a size in the program, so its hole is not in the profile: set the drill's diameter in its toolpath".into());
     }
@@ -1495,9 +1553,35 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
         notes.push(format!("{} toolpath{} with driven tools {} not made again ({}): what {} cannot be told for one of the shapes a job has (holes, flats, a keyway, a pocket centred on the part, a slot round the face, free-form milling of a part that is still round somewhere at its biggest diameter). The program you opened still has {}", driven.len(), if driven.len() == 1 { "" } else { "s" }, if driven.len() == 1 { "is" } else { "are" }, driven.join(", "), if driven.len() == 1 { "it does" } else { "they do" }, if driven.len() == 1 { "it" } else { "them" }));
     }
     notes.push("A groove or a parting cut is taken to be as wide as the blade the program names, cut forward from the blade's edge nearest the chuck; a thread comes back as a plain diameter".into());
+    // (a sliding headstock's bar brought up against its cut-off blade before anything is cut: the first move along
+    // the bar is made with the blade called, and leaves the end of the bar that far in front of the finished face)
+    let blade = ops.iter().find(|o| o.kind == TurnKind::PartOff).map(|o| o.tool);
+    let fed_first = if sliding {
+        a.segments.iter().take_while(|s| s.kind == MoveKind::Rapid).find(|s| (s.to[0] - s.from[0]).abs() > 1e-6).filter(|s| blade == Some(if s.tool >= 100 { s.tool / 100 } else { s.tool })).map(|s| s.to[0] - front).filter(|z| *z > 0.05 && *z <= 10.0)
+    } else {
+        None
+    };
+    if let Some(z) = fed_first {
+        t.face_stock = z;
+    }
+    if sliding && blade.is_some() && (t.swiss.again || fed_first.is_some()) {
+        // (a sliding headstock that goes round again, or brings its bar up before it cuts, feeds the bar against
+        // its cut-off blade: the entry for that is put first)
+        ops.insert(0, TurnOp::new(TurnKind::BarFeed));
+        summary.insert(0, None);
+        notes.push("A Bar feed is put first: the bar is fed on against the cut-off blade before each part".into());
+    }
     t.ops = ops;
     job.turn = Some(t);
     Some(Recreated { job, summary, notes, stations: Vec::new() })
+}
+
+/// How big a program says its bar is, in a remark such as "( 10 MM DIA BAR, ... )": its diameter.
+fn said_bar(line: &str) -> Option<f64> {
+    let up = line.to_ascii_uppercase();
+    let before = up[..up.find("MM DIA BAR")?].trim_end();
+    let from = before.rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(0, |i| i + 1);
+    before[from..].parse::<f64>().ok().filter(|d| *d > 0.0 && *d <= 1000.0)
 }
 
 /// A size given in a tool's name or a toolpath's ("10MM DRILL", "DRILL 8.5"): the number that goes with MM, DIA

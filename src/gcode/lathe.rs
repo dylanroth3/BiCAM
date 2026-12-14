@@ -77,6 +77,19 @@ struct Lathe<'a> {
     swiss: bool,
     /// The furthest towards the chuck anything has cut to the centre line: where the part was parted off.
     parted: Option<f64>,
+    /// A sliding headstock that has taken a new hold of its bar further back: by how much Z is now less
+    /// than the length along the part.
+    regrip: f64,
+    /// Which channel of a two-channel program the line is in: 1 the main spindle's, 2 the sub-spindle's.
+    channel: u8,
+    /// The program says in a remark where the back face of the part is: its second channel is the
+    /// sub-spindle's, which has the part only from there on.
+    handed: bool,
+    /// The program is in the words of another make of lathe (a `POST:` remark says which): its M codes are its own.
+    own: bool,
+    /// The sub-spindle has just been given the part in the second channel: its tool comes from wherever it
+    /// was, which is not a move over the part.
+    jump: bool,
     /// The work offset in force: 0 for G54, to 5 for G59 (see `interp::wcs_name`).
     wcs: usize,
     /// Sticky words of a live drilling cycle: depth, R distance, peck.
@@ -106,6 +119,11 @@ impl<'a> Lathe<'a> {
         let (y0, y1, c0, c1) = (self.y, self.y_next, self.c, self.c_next);
         self.y = y1;
         self.c = c1;
+        if self.channel > 1 && self.handed && (self.sub.is_none() || std::mem::take(&mut self.jump)) {
+            // (the second channel before it has the part: its sub-spindle coming up to take hold, which is not a
+            // tool moving over the part. Nor is the first move after it, from wherever that left things)
+            return;
+        }
         let len = ((to.x - from.x).powi(2) + (to.z - from.z).powi(2) + (y1 - y0).powi(2)).sqrt();
         let swing = (c1 - c0).abs();
         if len < 1e-12 && swing < 1e-9 {
@@ -148,11 +166,16 @@ impl<'a> Lathe<'a> {
         st.time += time;
         let (mut a, mut b) = (world(from, y0), world(to, y1));
         if kind != MoveKind::Rapid && to.x <= 0.01 && self.sub.is_none() {
-            self.parted = Some(self.parted.map_or(to.z, |z| z.min(to.z)));
+            // (a sliding headstock's Z counts the other way: how far the bar has been fed out)
+            let z = if self.swiss { -(to.z + self.regrip) } else { to.z };
+            self.parted = Some(self.parted.map_or(z, |p| p.min(z)));
         }
-        if self.swiss && self.sub.is_none() {
-            a[0] = -a[0];
-            b[0] = -b[0];
+        if self.swiss {
+            // (at either spindle of a sliding headstock, Z+ brings more of the part onto the tool; and at the main
+            // spindle, once the bar has been re-gripped, Z is that much less than the length along the part)
+            let more = if self.sub.is_none() { self.regrip } else { 0.0 };
+            a[0] = -(a[0] + more);
+            b[0] = -(b[0] + more);
         }
         if let Some(back) = self.sub {
             // at the sub-spindle the part is held by its front and Z runs the other way: its
@@ -304,7 +327,8 @@ impl<'a> Lathe<'a> {
             });
         }
         // with a driven tool the main spindle is meant to be still
-        if self.spindle_dir == 0 && !self.live_on && !self.w_spindle {
+        // (nor is it a cut where the second channel's sub-spindle comes up at a feed to take hold of the part)
+        if self.spindle_dir == 0 && !self.live_on && !self.w_spindle && !(self.channel > 1 && self.handed && self.sub.is_none()) {
             self.w_spindle = true;
             self.diag(Severity::Warning, "Feed move while the spindle and any driven tool are stopped (no M3/M4 or M133/M134 active)");
         }
@@ -552,6 +576,31 @@ impl<'a> Lathe<'a> {
     }
 
     fn exec(&mut self, l: &Line) {
+        // ---- what a line says in a remark, or by being the first of a channel: it need have no words ----
+        if let Some(n) = l.channel {
+            // (the next channel's part of the program: it has its own end, and the sub-spindle's has the part only
+            // from where it says where the back face is)
+            self.channel = n.max(1);
+            self.ended = false;
+            self.sub = None;
+            self.motion = 0;
+            self.skip_to_n = None;
+            return;
+        }
+        if !self.ended {
+            if self.channel > 1 {
+                if let Some(back) = l.back_face {
+                    self.jump = self.sub.is_none();
+                    self.sub = Some(back);
+                }
+            }
+            if let Some(less) = l.regrip.filter(|_| self.swiss && self.sub.is_none()) {
+                // (the headstock has let go and gone back along the bar: where the tool is on the part has not
+                // changed, so the position is said again in the new terms)
+                self.pos.z += self.regrip - less;
+                self.regrip = less;
+            }
+        }
         if l.block_delete || (l.words.is_empty() && l.flags.is_empty()) {
             return;
         }
@@ -630,23 +679,25 @@ impl<'a> Lathe<'a> {
                 }
             }
         }
-        if m(3.0) {
+        // (in the words of another make of lathe, M23, M24 and M25 are its back spindle's M3, M4 and M5)
+        if m(3.0) || (self.own && m(23.0)) {
             self.spindle_dir = 1;
             self.w_spindle = false;
-        } else if m(4.0) {
+        } else if m(4.0) || (self.own && m(24.0)) {
             self.spindle_dir = -1;
             self.w_spindle = false;
-        } else if m(5.0) {
+        } else if m(5.0) || (self.own && m(25.0)) {
             self.spindle_dir = 0;
         }
-        // driven tools: Haas M133/M134/M135, others M33/M34/M35 or M103/M104/M105
-        if m(133.0) || m(134.0) || m(33.0) || m(34.0) || m(103.0) || m(104.0) {
+        // driven tools: Haas M133/M134/M135, others M33/M34/M35 or M103/M104/M105 (which on a lathe with words
+        // of its own may be something else altogether)
+        if m(133.0) || m(134.0) || (!self.own && (m(33.0) || m(34.0) || m(103.0) || m(104.0))) {
             self.live_on = true;
             // the speed comes as P (Haas) or S
             if let Some(v) = l.get('P').or(l.get('S')) {
                 self.live_rpm = v.max(0.0);
             }
-        } else if m(135.0) || m(35.0) || m(105.0) {
+        } else if m(135.0) || (!self.own && (m(35.0) || m(105.0))) {
             self.live_on = false;
         }
         if m(154.0) {
@@ -941,6 +992,11 @@ pub fn run(lines: &[Line], opt: &Options) -> Output {
         sub: None,
         swiss: lines.iter().any(|l| l.swiss),
         parted: None,
+        regrip: 0.0,
+        channel: 1,
+        handed: lines.iter().any(|l| l.back_face.is_some()),
+        own: lines.iter().any(|l| l.worded),
+        jump: false,
         wcs: 0,
         drill_depth: None,
         drill_r: 0.0,
@@ -970,6 +1026,20 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn a_back_spindle_with_codes_of_its_own_is_seen_to_turn() {
+        // (M23 and M25 are the back spindle's M3 and M5 on a Citizen; M33 there is the parts separator, not a driven tool)
+        let cut = "G99\nT3100\nM23 S2=2000\nG0 X14. Z0. T31\nG1 X-1. F0.1\nM33\nM25\nM99";
+        let own = run_src(&format!("( POST: CITIZEN CINCOM M32 )\n{cut}"));
+        assert!(!own.diagnostics.iter().any(|d| d.message.contains("spindle")), "{:?}", own.diagnostics);
+        // (15 mm of diameter is 7.5 mm of travel, at 0.1 mm a turn and 2000 turns a minute: 2.25 s)
+        let feed: f64 = own.segments.iter().filter(|s| s.kind == MoveKind::Feed).map(|s| s.time).sum();
+        assert!(close(feed, 7.5 / (0.1 * 2000.0) * 60.0), "{feed}");
+        // without the remark M23 is no spindle code, and the feed move is warned of as it always was
+        let plain = run_src(cut);
+        assert!(plain.diagnostics.iter().any(|d| d.message.starts_with("Feed move while the spindle")), "{:?}", plain.diagnostics);
     }
 
     #[test]

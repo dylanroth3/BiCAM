@@ -4,7 +4,7 @@
 use super::parse::{parse_line, Line, Token, TokenKind};
 
 /// Apply `f` to every line; `None` removes the line. Line endings are preserved.
-fn map_lines(text: &str, mut f: impl FnMut(&str, &Line) -> Option<String>) -> String {
+pub(super) fn map_lines(text: &str, mut f: impl FnMut(&str, &Line) -> Option<String>) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 8);
     let mut first = true;
     for raw in text.split('\n') {
@@ -26,7 +26,7 @@ fn map_lines(text: &str, mut f: impl FnMut(&str, &Line) -> Option<String>) -> St
 }
 
 /// Rebuild a line, replacing the text of tokens for which `f` returns `Some`.
-fn rebuild(src: &str, line: &Line, mut f: impl FnMut(&Token, &str) -> Option<String>) -> String {
+pub(super) fn rebuild(src: &str, line: &Line, mut f: impl FnMut(&Token, &str) -> Option<String>) -> String {
     let mut out = String::with_capacity(src.len() + 8);
     for t in &line.tokens {
         let text = &src[t.start..t.end];
@@ -39,16 +39,16 @@ fn rebuild(src: &str, line: &Line, mut f: impl FnMut(&Token, &str) -> Option<Str
 }
 
 /// The numeric part of a word token's text (`X -1.50` -> `-1.50`).
-fn number_text(text: &str) -> &str {
+pub(super) fn number_text(text: &str) -> &str {
     text[1..].trim_start()
 }
 
-fn decimals(num: &str) -> Option<usize> {
+pub(super) fn decimals(num: &str) -> Option<usize> {
     num.find('.').map(|p| num.len() - p - 1)
 }
 
 /// Format `v` like the original number was written.
-fn fmt_like(v: f64, original: &str, min_prec: usize) -> String {
+pub(super) fn fmt_like(v: f64, original: &str, min_prec: usize) -> String {
     let orig = decimals(original);
     let prec = orig.unwrap_or(0).max(min_prec).min(6);
     let mut s = format!("{:.*}", prec, v);

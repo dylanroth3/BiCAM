@@ -7,6 +7,8 @@ use super::{Diagnostic, Severity};
 
 pub fn lint(lines: &[Line], source: &str, dialect: Dialect) -> Vec<Diagnostic> {
     let wire = lines.iter().any(|l| l.wire);
+    // (a program in the words of another make of lathe: codes a Fanuc does not have are that lathe's own)
+    let own = lines.iter().any(|l| l.worded);
     let text: Vec<&str> = source.split('\n').collect();
     let (mut told_tab, mut told_small) = (false, false);
     let mut out = Vec::new();
@@ -69,7 +71,10 @@ pub fn lint(lines: &[Line], source: &str, dialect: Dialect) -> Vec<Diagnostic> {
             continue;
         }
 
-        // line numbers
+        // line numbers (each channel of a program numbers its lines for itself)
+        if l.channel.is_some() {
+            last_n = None;
+        }
         if let Some(n) = l.n {
             if let Some(prev) = last_n {
                 if n <= prev && !warned_n {
@@ -130,6 +135,7 @@ pub fn lint(lines: &[Line], source: &str, dialect: Dialect) -> Vec<Diagnostic> {
                 }
                 // a wire machine's M codes are its own: nothing to say about them
                 None if wire && key.starts_with('M') => {}
+                None if own => {}
                 None => match lookup_any(&key) {
                     Some(info) => push(
                         w.start,
@@ -216,6 +222,17 @@ mod tests {
 
     fn msgs(src: &str, d: Dialect) -> Vec<String> {
         lint(&parse_program(src), src, d).into_iter().map(|d| d.message).collect()
+    }
+
+    #[test]
+    fn a_lathe_with_words_of_its_own_is_not_told_they_are_unknown() {
+        let body = "$1\nG40 G97 G99\nT0100\nM3 S1=3000\nG0 X10. Z0. T01 M52\nG1 X-1. F0.1\nM53\nM7\nM6\nM56\nG999\nN999\nM2\nM99\n$2\nG999\nN999\nM2\nM99\n$3\nM16\nG114.1 H1 D-2\nM77\nM15\nG113\nM23 S2=2000\nM25\nG999\nN999\nM2\nM99\n%\n";
+        // as a Fanuc lathe's it is full of codes that lathe does not have
+        let plain = msgs(&format!("%\nO1 (X)\n{body}"), Dialect::Lathe);
+        assert!(plain.iter().any(|m| m == "Unknown code M52") && plain.iter().any(|m| m.starts_with("M7 (")) && plain.iter().any(|m| m == "Unknown code G999"), "{plain:?}");
+        // said to be in a Citizen's words, they are that lathe's own; and each channel numbers its lines for itself
+        let own = msgs(&format!("%\nO1 (X)\n( POST: CITIZEN CINCOM M32 )\n{body}"), Dialect::Lathe);
+        assert!(!own.iter().any(|m| m.contains("Unknown code") || m.contains("is not supported") || m.contains("Line number")), "{own:?}");
     }
 
     #[test]

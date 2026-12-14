@@ -2,6 +2,7 @@
 //! linting and text transforms. Nothing in here depends on the GUI.
 
 pub mod complete;
+pub mod compare;
 pub mod detect;
 pub mod fix;
 pub mod interp;
@@ -13,6 +14,7 @@ pub mod reference;
 pub mod sequence;
 pub mod timing;
 pub mod transform;
+pub mod units;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {

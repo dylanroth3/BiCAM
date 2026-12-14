@@ -76,6 +76,14 @@ pub struct Line {
     pub swiss: bool,
     /// A remark saying the program is for a wire EDM machine (`WIRE EDM`): it has no spindle, and its own M codes.
     pub wire: bool,
+    /// A line that begins a channel of a program for a machine with more than one (`$1`, `$2`): which.
+    pub channel: Option<u8>,
+    /// A remark saying a sliding headstock has taken a new hold of its bar further back (`RE-GRIPPED: FROM
+    /// HERE Z IS 150. LESS ...`): by how much Z is less than the length along the part from here on.
+    pub regrip: Option<f64>,
+    /// A remark saying the program is in the words of another make of lathe (`POST: CITIZEN CINCOM M32`):
+    /// its M codes and its maker's own G codes are that lathe's, not a Fanuc's.
+    pub worded: bool,
 }
 
 impl Line {
@@ -114,6 +122,12 @@ pub fn code_key(letter: char, value: f64) -> String {
 /// Codes after which the rest of the line is free text.
 fn takes_text(letter: char, value: f64) -> bool {
     letter == 'M' && matches!(value as i64, 23 | 28 | 32 | 117 | 118) && value.fract() == 0.0
+}
+
+/// `S2=1500` after a code: a lathe's back spindle set turning (`M23 S2=1500`), not the name of a file.
+fn names_a_spindle(b: &[u8], i: usize) -> bool {
+    let k = skip_inline_ws(b, i);
+    k + 3 < b.len() && matches!(b[k], b'S' | b's') && b[k + 1].is_ascii_digit() && b[k + 2] == b'=' && b[k + 3].is_ascii_digit()
 }
 
 fn is_keyword(s: &str) -> bool {
@@ -194,6 +208,16 @@ fn scan_macro_operand(b: &[u8], mut i: usize) -> usize {
 }
 
 pub fn parse_line(src: &str) -> Line {
+    // (a program for a machine with two channels: `$1` and `$2` begin each one's part of it, and a line that
+    // begins `!` has one wait for the other. Neither is a word of the program: they are read as remarks are)
+    let bare = src.trim();
+    let digits = bare.strip_prefix('$').map(|r| r.split(|c: char| c == '(' || c == ';' || c.is_whitespace()).next().unwrap_or(""));
+    if bare.starts_with('!') || digits.is_some_and(|d| !d.is_empty() && d.len() <= 2 && d.bytes().all(|c| c.is_ascii_digit())) {
+        let mut line = Line::default();
+        line.tokens.push(Token { kind: TokenKind::Comment, start: 0, end: src.len(), letter: ' ', value: 0.0 });
+        line.channel = digits.and_then(|d| d.parse::<u8>().ok());
+        return line;
+    }
     let mut line = parse_words(src);
     if let Some(at) = src.find("BACK FACE AT Z") {
         let rest = &src[at + 14..];
@@ -203,6 +227,12 @@ pub fn parse_line(src: &str) -> Line {
     // (a wire machine, or a plasma, laser or waterjet table: none has a spindle, and M3 starts the cut)
     line.wire = src.contains("( WIRE EDM") || (src.contains(" CUTTING, KERF ") && src.trim_start().starts_with('('));
     line.swiss = src.contains("( SWISS: Z+");
+    line.worded = src.trim_start().starts_with("( POST: ");
+    if let Some(at) = src.find("RE-GRIPPED: FROM HERE Z IS ") {
+        let rest = &src[at + 27..];
+        let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(rest.len());
+        line.regrip = rest[..end].parse::<f64>().ok();
+    }
     line
 }
 
@@ -316,7 +346,15 @@ fn parse_words(src: &str) -> Line {
                     line.has_macro = true;
                     push(&mut line, TokenKind::MacroWord, start, i, letter, 0.0);
                 } else if let Some(end) = scan_number(b, after) {
-                    let value: f64 = src[after..end].parse().unwrap_or(0.0);
+                    let (mut end, mut value) = (end, src[after..end].parse::<f64>().unwrap_or(0.0));
+                    // (a control with more than one spindle names the spindle with its speed: `S1=3000`, `S2=1500`.
+                    // The speed is the word's value)
+                    if letter == 'S' && end == after + 1 && b[after].is_ascii_digit() && end < b.len() && b[end] == b'=' {
+                        if let Some(last) = scan_number(b, end + 1) {
+                            value = src[end + 1..last].parse().unwrap_or(0.0);
+                            end = last;
+                        }
+                    }
                     i = end;
                     if letter == 'N' && line.n.is_none() && line.words.is_empty() {
                         line.n = Some(value);
@@ -330,7 +368,7 @@ fn parse_words(src: &str) -> Line {
                             end: i,
                         });
                         push(&mut line, TokenKind::Word, start, i, letter, value);
-                        if takes_text(letter, value) {
+                        if takes_text(letter, value) && !names_a_spindle(b, i) {
                             let t0 = skip_inline_ws(b, i);
                             if t0 > i {
                                 push(&mut line, TokenKind::Whitespace, i, t0, ' ', 0.0);
@@ -416,6 +454,24 @@ pub fn parse_program(text: &str) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spindle_named_with_its_speed_is_one_word() {
+        // (a control with more than one spindle: S1=3000 is the first spindle at 3000, S2=1500 the second)
+        let l = parse_line("M3 S1=3000");
+        assert!(l.errors.is_empty(), "{:?}", l.errors);
+        assert_eq!(l.words.iter().map(|w| (w.letter, w.value)).collect::<Vec<_>>(), [('M', 3.0), ('S', 3000.0)]);
+        let l = parse_line("M23 S2=1500 ( BACK SPINDLE )");
+        assert!(l.errors.is_empty() && l.get('S') == Some(1500.0), "{:?}", l.tokens);
+        // (a 3D printer's M23 still takes the name of a file)
+        assert!(parse_line("M23 part.gco").get('S').is_none() && parse_line("M23 part.gco").errors.is_empty());
+        // (a plain speed is as it was, and so is a two-figure one followed by something else)
+        assert_eq!(parse_line("G97 S1200 M3").get('S'), Some(1200.0));
+        assert_eq!(parse_line("S5").get('S'), Some(5.0));
+        assert!(!parse_line("S12=30").errors.is_empty());
+        // (the remark that says whose words a program is in)
+        assert!(parse_line("( POST: CITIZEN CINCOM M32 )").worded && !parse_line("( POSTED BY HAND )").worded && !parse_line("G0 X1. ( POST: X )").worded);
+    }
 
     #[test]
     fn basic_words() {

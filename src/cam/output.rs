@@ -365,7 +365,11 @@ pub fn info_header(job: &Job) -> String {
                 o.push_str(&remark(&format!("TO CUT AWAY: {}, {:.0} PCT OF THE BAR USED", cm(bar - v, true), (bar - v) / bar * 100.0)));
             }
         }
-        o.push_str(&remark(&format!("STOCK: BAR {} DIA | {} OUT OF THE JAWS | {} ON THE FACE", n(t.bar_radius() * 2.0), n(t.stick_out()), n(t.face_stock.max(0.0)))));
+        if t.swiss.on {
+            o.push_str(&remark(&format!("STOCK: BAR {} DIA | {} | {} ON THE FACE", n(t.bar_radius() * 2.0), if t.swiss.bushing { "FED OUT THROUGH THE GUIDE BUSHING" } else { "FED OUT OF THE COLLET, NO GUIDE BUSHING" }, n(t.face_stock.max(0.0)))));
+        } else {
+            o.push_str(&remark(&format!("STOCK: BAR {} DIA | {} OUT OF THE JAWS | {} ON THE FACE", n(t.bar_radius() * 2.0), n(t.stick_out()), n(t.face_stock.max(0.0)))));
+        }
         return o;
     }
     if let Some((lo, hi)) = job.stock_box {
@@ -378,9 +382,15 @@ pub fn info_header(job: &Job) -> String {
     } else {
         o.push_str(&remark(&format!("MODEL: {} | {}", file, what)));
     }
-    o.push_str(&remark(&format!("SETUP: {} | G{} | {} UP | X0 Y0 {} | Z0 {}", job.setup_name, job.wcs, job.placement.up.name().split(' ').next().unwrap_or(""), job.placement.origin.name(), job.placement.zero.name())));
+    o.push_str(&remark(&format!("SETUP: {} | G{} | {} UP | X0 Y0 {} | Z0 {}", job.setup_name, job.wcs, job.placement.up.name().split(' ').next().unwrap_or(""), job.zero_says().0, job.zero_says().1)));
     if !job.clamps.is_empty() {
         o.push_str(&remark(&format!("HELD BY: {}", job.clamps.iter().filter(|c| !(c.vise != 0 && c.far)).map(|c| if c.vise != 0 { format!("VISE {}", c.vise) } else { c.name.clone() }).collect::<Vec<_>>().join(", "))));
+    }
+    // the same part at more than one station of a fixture
+    let stations = job.stations_posted().0;
+    if stations.len() > 1 {
+        let reached = if job.stations_by == super::StationsBy::Moved { format!("ALL IN G{} WITH X AND Y MOVED", stations[0].0) } else { format!("G{} TO G{}", stations[0].0, stations[stations.len() - 1].0) };
+        o.push_str(&remark(&format!("STATIONS: {} | {} | {}", stations.len(), reached, job.stations_order.name().to_uppercase())));
     }
     o
 }
@@ -921,6 +931,11 @@ fn lathe_sheet(job: &Job) -> String {
     // timed on the program as the post writes it, where each toolpath's lines are known
     let mut bare = job.clone();
     bare.post_edit = Default::default();
+    // (a sliding headstock's toolpaths take their turns at each stretch of the part, the bar may be re-gripped between
+    // them and the program may be in two channels: there each toolpath's lines are told by the remark that heads them)
+    if turn.swiss.on {
+        bare.post.info = true;
+    }
     let timed = post(&bare);
     let mut analysis = crate::gcode::analyze(&timed.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Lathe, rapid_rate: 5000.0 });
     crate::gcode::timing::apply(&mut analysis, &job.motion());
@@ -936,8 +951,28 @@ fn lathe_sheet(job: &Job) -> String {
             r
         }));
     }
+    let mut ranges: Vec<Vec<(usize, usize)>> = range.iter().map(|r| r.iter().copied().collect()).collect();
+    if turn.swiss.on {
+        ranges = vec![Vec::new(); turn.ops.len()];
+        let mut open: Option<(usize, usize)> = None;
+        for (n, l) in timed.text.lines().enumerate() {
+            let head = l.strip_prefix("( TOOLPATH ").and_then(|r| r.split(':').next()).and_then(|k| k.trim().parse::<usize>().ok());
+            // (a toolpath's lines end where the next begins, where the bar is re-gripped, and where a channel ends)
+            if head.is_some() || l.starts_with("( RE-GRIP THE BAR") || matches!(l.trim(), "M99" | "M30") || (!turn.ch2_head.trim().is_empty() && l.trim() == turn.ch2_head.trim()) {
+                if let Some((i, from)) = open.take() {
+                    ranges[i].push((from, n));
+                }
+            }
+            if let Some(k) = head.filter(|k| *k >= 1 && *k <= turn.ops.len()) {
+                open = Some((k - 1, n));
+            }
+        }
+        if let Some((i, from)) = open {
+            ranges[i].push((from, total));
+        }
+    }
     let time_of = |index: usize, cutting: bool| -> f64 {
-        range.get(index).copied().flatten().map_or(0.0, |(a, b)| analysis.segments.iter().filter(|g| g.line >= a && g.line < b && (!cutting || g.kind != MoveKind::Rapid)).map(|g| g.time).sum())
+        ranges.get(index).map_or(0.0, |all| all.iter().map(|(a, b)| analysis.segments.iter().filter(|g| g.line >= *a && g.line < *b && (!cutting || g.kind != MoveKind::Rapid)).map(|g| g.time).sum::<f64>()).sum())
     };
     let ops: Vec<(usize, &crate::cam::turn::TurnOp)> = turn.ops.iter().enumerate().filter(|(_, o)| o.enabled).collect();
     let cuts: Vec<&(usize, &crate::cam::turn::TurnOp)> = ops.iter().filter(|(_, o)| !o.kind.is_support()).collect();
@@ -990,6 +1025,17 @@ fn lathe_sheet(job: &Job) -> String {
     }
     if ops.iter().any(|(_, o)| o.kind == TurnKind::BarFeed) {
         needs.push("bar feed".to_string());
+    }
+    if turn.swiss.on {
+        needs.insert(0, if turn.swiss.bushing { "sliding headstock with its guide bushing".to_string() } else { "sliding headstock, guide bushing left out".to_string() });
+        // (what the program asks of it beyond that: a new hold of the bar part of the way, and a second channel)
+        let holds = posted.text.lines().filter(|l| l.starts_with("( RE-GRIP THE BAR")).count();
+        if holds > 0 {
+            needs.push(format!("the bar re-gripped {} ({} holds it still while the collet is open)", if holds == 1 { "once".to_string() } else { format!("{holds} times") }, if turn.regrip_hold.trim().is_empty() { "only the guide bushing".to_string() } else { esc(turn.regrip_hold.trim()) }));
+        }
+        if turn.swiss.channels && turn.hands_over() {
+            needs.push("two channels, the sub-spindle's work in the second".to_string());
+        }
     }
     if ops.iter().any(|(_, o)| o.kind == TurnKind::CatcherOut) {
         needs.push("parts catcher".to_string());
@@ -1232,10 +1278,15 @@ pub fn setup_sheet(job: &Job) -> String {
         let fact = |h: &mut String, name: &str, value: String| h.push_str(&format!("<div><b>{}</b>{}</div>\n", name, value));
         fact(&mut h, "Stock", stock);
         fact(&mut h, "Material", material.to_string());
-        fact(&mut h, "Work offset", format!("G{}", job.wcs));
+        let stations = job.stations_posted().0;
+        let moved = job.stations_by == crate::cam::StationsBy::Moved;
+        fact(&mut h, "Work offset", if stations.len() > 1 && !moved { format!("G{} to G{}, a station each", stations[0].0, stations[stations.len() - 1].0) } else { format!("G{}", job.wcs) });
+        if stations.len() > 1 {
+            fact(&mut h, "Parts in the program", format!("{}, {}", stations.len(), job.stations_order.name().to_lowercase()));
+        }
         fact(&mut h, "Side up", job.placement.up.name().to_string());
-        fact(&mut h, "X0 Y0", job.placement.origin.name().to_string());
-        fact(&mut h, "Z0", job.placement.zero.name().to_string());
+        fact(&mut h, "X0 Y0", esc(&job.zero_says().0));
+        fact(&mut h, "Z0", esc(&job.zero_says().1));
         fact(&mut h, "Top of stock", format!("Z{}", num(job.top).trim_end_matches('.')));
         fact(&mut h, "Run time", format!("{}{}", minutes(analysis.stats.time), if job.motion().on { " (with acceleration)" } else { "" }));
         let cutting: f64 = analysis.segments.iter().filter(|s| s.kind != crate::gcode::interp::MoveKind::Rapid).map(|s| s.time).sum();
@@ -1251,9 +1302,24 @@ pub fn setup_sheet(job: &Job) -> String {
                     seen.push(o.tool);
                 }
             }
-            fact(&mut h, "Tool changes", changes.to_string());
+            fact(&mut h, "Tool changes", if stations.len() > 1 && job.stations_order == crate::cam::StationsOrder::ByPart { format!("{} for each part", changes) } else { changes.to_string() });
         }
         h.push_str("</div>\n");
+        // ---- the same part at more than one station: where each is, to set the offsets by ----
+        if stations.len() > 1 {
+            let n = |v: f64| num(v).trim_end_matches('.').to_string();
+            h.push_str("<h3>Stations</h3>\n");
+            h.push_str(&if moved {
+                format!("<p>The same part is made at each station. All of them are in G{}: set it at station 1, and the program adds how far each of the others is from it to its X and Y.</p>\n", stations[0].0)
+            } else {
+                "<p>The same part is made at each station, each in a work offset of its own. Set every one of them at the machine before the program is run: the program does not set them. Each is this far from the first.</p>\n".to_string()
+            });
+            h.push_str("<table><tr><th class=\"n\">Station</th><th>Work offset</th><th class=\"n\">X from station 1</th><th class=\"n\">Y from station 1</th><th>Set</th></tr>\n");
+            for (k, (wcs, at)) in stations.iter().enumerate() {
+                h.push_str(&format!("<tr><td class=\"n\">{}</td><td>G{}</td><td class=\"n\">{} mm</td><td class=\"n\">{} mm</td><td style=\"min-width:60px\"></td></tr>\n", k + 1, wcs, n(at[0]), n(at[1])));
+            }
+            h.push_str("</table>\n");
+        }
         // ---- a picture from above: stock, part, clamps, and where zero is -----------------
         if job.stock_box.is_some() {
             let mut lo = [slo[0], slo[1]];

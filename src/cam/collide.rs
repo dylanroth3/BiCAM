@@ -434,9 +434,21 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
         let (lo, hi) = c.span(job.top);
         (if c.name.trim().is_empty() { format!("holding device {}", k + 1) } else { c.name.clone() }, lo, hi, c.fixture, c.vise)
     }).collect();
+    // (a fixture read from a model file is known by its shape as well: seen from above, where it stands)
+    let shaped: Vec<Option<super::fixture::Placed>> = job.clamps.iter().map(|c| c.placed(job.top)).collect();
     for (k, c) in job.clamps.iter().enumerate() {
         if job.clamp_in_stock(c) {
             scan.hits.push(Hit { kind: HitKind::HoldingInStock, toolpath: String::new(), tool: 0, with: format!("{} stands inside the stock", boxes[k].0), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new() });
+        }
+    }
+    // (and at every other station the same part is held at: what stands there, where that station's stock is)
+    let stations = job.stations_posted().0;
+    for (n, (_, at)) in stations.iter().enumerate().skip(1) {
+        for (k, c) in job.clamps.iter().enumerate() {
+            let there = super::Clamp { at: [c.at[0] - at[0], c.at[1] - at[1]], ..c.clone() };
+            if job.clamp_in_stock(&there) {
+                scan.hits.push(Hit { kind: HitKind::HoldingInStock, toolpath: String::new(), tool: 0, with: format!("{} stands inside the stock at station {}", boxes[k].0, n + 1), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new() });
+            }
         }
     }
     for a in 0..boxes.len() {
@@ -445,7 +457,19 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
             if boxes[a].4 != 0 && boxes[a].4 == boxes[b].4 {
                 continue;
             }
-            if (0..3).all(|k| boxes[a].1[k] < boxes[b].2[k] - 0.01 && boxes[a].2[k] > boxes[b].1[k] + 0.01) {
+            // (a fixture read from a file against a box: by how high the fixture stands under the box, for a
+            // clamp may sit in a recess of it; and two such fixtures cannot be told apart from above at all)
+            let apart = match (&shaped[a], &shaped[b]) {
+                (Some(_), Some(_)) => true,
+                (Some(shape), None) | (None, Some(shape)) => {
+                    let (fixture, other) = if shaped[a].is_some() { (a, b) } else { (b, a) };
+                    let in_by = job.clamps[fixture].shape.as_ref().map_or(0.0, |s| s.cell() * 1.5);
+                    let (lo, hi) = (boxes[other].1, boxes[other].2);
+                    !shape.top_over([lo[0] + in_by, lo[1] + in_by], [hi[0] - in_by, hi[1] - in_by]).is_some_and(|z| z > lo[2] + 0.01)
+                }
+                _ => false,
+            };
+            if !apart && (0..3).all(|k| boxes[a].1[k] < boxes[b].2[k] - 0.01 && boxes[a].2[k] > boxes[b].1[k] + 0.01) {
                 scan.hits.push(Hit { kind: HitKind::HoldingOverlap, toolpath: String::new(), tool: 0, with: format!("{} and {} are in the same place", boxes[a].0, boxes[b].0), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new() });
             }
         }
@@ -500,6 +524,13 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
         }
         owner.push(now);
     }
+    // ---- the same part at more than one station of a fixture, each station with a work offset of its own:
+    // the program's moves in an offset are as far across the table as that station is from the first ----
+    let offset_at: Vec<(u8, [f64; 2])> = if job.stations_by == super::StationsBy::Offsets && station.is_none() {
+        job.stations_posted().0.iter().skip(1).map(|(wcs, at)| (((*wcs).clamp(54, 59) - 54) as u8, *at)).collect()
+    } else {
+        Vec::new()
+    };
     let top = job.top;
     let mut tilted = false;
     let mut aloft = false;
@@ -516,6 +547,15 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
         if station.is_some_and(|k| (s.pallet, s.wcs) != k) {
             continue;
         }
+        // (a station with a work offset of its own: its moves are made where that station is on the table)
+        let on_the_table;
+        let s = match offset_at.iter().find(|(wcs, _)| *wcs == s.wcs) {
+            Some((_, d)) => {
+                on_the_table = crate::gcode::interp::Segment { from: [s.from[0] + d[0], s.from[1] + d[1], s.from[2]], to: [s.to[0] + d[0], s.to[1] + d[1], s.to[2]], ..*s };
+                &on_the_table
+            }
+            None => s,
+        };
         if s.rot_from.iter().chain(s.rot_to.iter()).any(|a| a.abs() > 1e-4) {
             // ---- tilted: the tool followed as it leans, along its length, against whatever holds the stock ----
             tilted = true;
@@ -613,7 +653,29 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
                 }
             }
             // ---- whatever holds the stock ----
-            for b in &boxes {
+            for (k, b) in boxes.iter().enumerate() {
+                if let Some(shape) = &shaped[k] {
+                    // a fixture read from a model file: the tool may come down to its surface anywhere, and go
+                    // where it is not; the cutter, its shank and its holder are kept out of the shape itself
+                    let wide = holder.map_or(r, |h| h.1.max(r)) + keep;
+                    if p[2] >= b.2[2] - 0.01 || p[0] < b.1[0] - wide || p[0] > b.2[0] + wide || p[1] < b.1[1] - wide || p[1] > b.2[1] + wide {
+                        continue;
+                    }
+                    let low = shape.floor(p[0], p[1], r + keep);
+                    if p[2] < low - 0.01 {
+                        if !seen[3] {
+                            seen[3] = true;
+                            add(&mut scan.hits, HitKind::ToolInHolding, toolpath, s.tool, &b.0, p, s.line, low - p[2]);
+                        }
+                    } else if let Some((up, hr)) = holder {
+                        let low = shape.floor(p[0], p[1], hr + keep);
+                        if p[2] + up < low - 0.01 && !seen[4] {
+                            seen[4] = true;
+                            add(&mut scan.hits, HitKind::HolderInHolding, toolpath, s.tool, &b.0, p, s.line, low - (p[2] + up));
+                        }
+                    }
+                    continue;
+                }
                 // (a fixture the stock sits on may be come down to; everything else is kept off from above as well)
                 let above = b.2[2] + if b.3 { 0.0 } else { keep };
                 let (lo, hi) = (b.1, b.2);
@@ -1332,6 +1394,274 @@ mod tests {
         assert!(rapid.len() == 1 && rapid[0].moves == 1 && rapid[0].says().contains("wire still threaded"), "{:?}", found.hits);
     }
 
+    /// A nest for the plate's stock, as a model: a base 170 x 130 x 10 with a wall 10 thick and 10 tall
+    /// all round it. The stock sits in the pocket with 20 mm to spare on every side.
+    fn nest() -> crate::cam::fixture::Solid {
+        use crate::cam::fixture::tests::block;
+        let mut tris = block([0.0, 0.0, 0.0], [170.0, 130.0, 10.0]);
+        tris.extend(block([0.0, 0.0, 10.0], [10.0, 130.0, 20.0]));
+        tris.extend(block([160.0, 0.0, 10.0], [170.0, 130.0, 20.0]));
+        tris.extend(block([10.0, 0.0, 10.0], [160.0, 10.0, 20.0]));
+        tris.extend(block([10.0, 120.0, 10.0], [160.0, 130.0, 20.0]));
+        crate::cam::fixture::Solid::new(crate::cam::mesh::Mesh { tris, face: Vec::new() }, "nest.stl").unwrap()
+    }
+
+    #[test]
+    fn a_fixture_from_a_model_file_sits_the_stock_in_its_pocket() {
+        let mut j = plate();
+        let k = j.add_fixture_model("Nest", nest());
+        // centred under the stock, and raised until the stock sits on the floor of the pocket: the walls
+        // stand 10 mm up its sides, and that is not being inside it
+        let (lo, hi) = j.clamps[k].span(j.top);
+        assert!((lo[0] - -35.0).abs() < 1e-9 && (lo[1] - -35.0).abs() < 1e-9 && (lo[2] - -30.0).abs() < 1e-6, "{:?}", lo);
+        assert!((hi[0] - 135.0).abs() < 1e-9 && (hi[1] - 95.0).abs() < 1e-9 && (hi[2] - -10.0).abs() < 1e-6, "{:?}", hi);
+        assert!(j.clamps[k].fixture && !j.clamp_in_stock(&j.clamps[k]));
+        assert!(!scan(&j, &post(&j)).hits.iter().any(|h| matches!(h.kind, HitKind::HoldingInStock | HitKind::HoldingOverlap)));
+        // the same box with no shape to it is a block the stock is buried in
+        let boxed = Clamp { shape: None, ..j.clamps[k].clone() };
+        assert!(j.clamp_in_stock(&boxed));
+        // raised 5 mm it is in the stock, and is let down again until the stock sits on it
+        j.clamps[k].height += 5.0;
+        j.clamps[k].fit_shape();
+        assert!(j.clamp_in_stock(&j.clamps[k]));
+        assert!(j.settle_clamp(k) && !j.settle_clamp(k));
+        assert!((j.clamps[k].span(j.top).1[2] - -10.0).abs() < 1e-6);
+        // moved until a wall is under the stock: let down until the stock sits on the wall
+        j.clamps[k].at[0] += 40.0;
+        assert!(j.settle_clamp(k));
+        assert!((j.clamps[k].span(j.top).1[2] - -20.0).abs() < 1e-6, "{:?}", j.clamps[k].span(j.top));
+        j.clamps[k].at[0] -= 40.0;
+        j.clamps[k].height += 10.0;
+        j.clamps[k].fit_shape();
+        // a quarter turn is about its middle, and its box turns with it
+        let before = j.clamps[k].span(j.top);
+        j.clamps[k].turn_shape();
+        let (lo, hi) = j.clamps[k].span(j.top);
+        assert!((hi[0] - lo[0] - 130.0).abs() < 1e-9 && (hi[1] - lo[1] - 170.0).abs() < 1e-9 && (lo[0] + hi[0] - 100.0).abs() < 1e-9 && (lo[1] + hi[1] - 60.0).abs() < 1e-9, "{:?} {:?}", lo, hi);
+        assert_eq!((lo[2], hi[2]), (before.0[2], before.1[2]));
+        for _ in 0..3 {
+            j.clamps[k].turn_shape();
+        }
+        assert_eq!(j.clamps[k].span(j.top), before);
+        // what the library keeps of it: its size, and its model by name
+        let item = j.held_item(k, "My nest").unwrap();
+        assert!(item.kind == 2 && item.size == [170.0, 130.0] && item.height == 20.0 && item.model.ends_with(".stl") && item.model.len() == 20, "{:?}", item);
+        assert_eq!(item.more(), "from a model file");
+        // and the job, written to a file and read back, has the same fixture standing in the same place
+        let back: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!(back.clamps, j.clamps);
+        let (was, now) = (j.clamps[k].placed(j.top).unwrap(), back.clamps[k].placed(back.top).unwrap());
+        for at in [[-30.0, 30.0], [-15.0, 30.0], [50.0, 30.0], [200.0, 30.0]] {
+            assert_eq!(was.floor(at[0], at[1], 3.0), now.floor(at[0], at[1], 3.0), "{:?}", at);
+        }
+    }
+
+    #[test]
+    fn a_fixture_from_a_model_file_is_kept_out_of_by_its_shape_and_not_its_box() {
+        let mut j = plate();
+        j.hold_clear = 0.0;
+        let k = j.add_fixture_model("Nest", nest());
+        // round the outside of the part, right down to the underside of the stock: in the gap between the
+        // stock and the walls of the nest, and down to the floor of its pocket
+        j.ops.push(Op { chains: vec![0], depth: 20.0, step_down: 5.0, diameter: 6.0, ..Op::new(OpKind::Contour) });
+        let posted = post(&j);
+        assert!(!posted.notes.iter().any(|n| n.contains("left out")), "{:#?}", posted.notes);
+        let found = scan(&j, &posted);
+        assert!(!found.hits.iter().any(|h| matches!(h.kind, HitKind::ToolInHolding | HitKind::HolderInHolding)), "{:#?}", found.hits.iter().map(|h| (h.kind, h.line, h.says())).collect::<Vec<_>>());
+        // the same fixture as nothing but its box would have stopped it: the box takes in the gap
+        let mut boxed = j.clone();
+        boxed.clamps[k].shape = None;
+        assert!(post(&boxed).notes.iter().any(|n| n.starts_with("Contour: left out of the program, because the tool would run into Nest")), "{:#?}", post(&boxed).notes);
+        // half a millimetre deeper is into the floor of the pocket, and is not posted
+        j.ops[0].depth = 20.5;
+        assert!(post(&j).notes.iter().any(|n| n.starts_with("Contour: left out of the program, because the tool would run into Nest")), "{:#?}", post(&j).notes);
+        j.ops[0].depth = 20.0;
+        // (the cutter runs 19 mm from the wall.) With tools kept 15 mm from what holds the stock it still goes;
+        // kept 20 mm from it, the cutter in the gap is too near the wall
+        j.hold_clear = 15.0;
+        assert!(!post(&j).notes.iter().any(|n| n.contains("left out")), "{:#?}", post(&j).notes);
+        j.hold_clear = 20.0;
+        assert!(post(&j).notes.iter().any(|n| n.contains("left out of the program, because the tool would come within 20 mm of Nest")), "{:#?}", post(&j).notes);
+        j.hold_clear = 0.0;
+        // an outline drawn out across the left-hand wall: above the wall's top it passes over, below it it is stopped
+        j.geometry.chains.push(Chain { pts: vec![[-45.0, 20.0], [-12.0, 20.0], [-12.0, 40.0], [-45.0, 40.0]], closed: true, ..Default::default() });
+        j.ops.push(Op { name: "Across".into(), chains: vec![2], depth: 8.0, step_down: 4.0, diameter: 6.0, ..Op::new(OpKind::Contour) });
+        assert!(!post(&j).notes.iter().any(|n| n.contains("left out")), "{:#?}", post(&j).notes);
+        j.ops[1].depth = 15.0;
+        assert!(post(&j).notes.iter().any(|n| n.starts_with("Across: left out of the program, because the tool would run into Nest")), "{:#?}", post(&j).notes);
+    }
+
+    #[test]
+    fn the_tool_and_its_holder_are_found_in_a_fixture_from_a_model_file() {
+        let mut j = plate();
+        j.hold_clear = 0.0;
+        j.add_fixture_model("Nest", nest());
+        j.ops.push(Op { chains: vec![0], depth: 5.0, diameter: 6.0, ..Op::new(OpKind::Contour) });
+        // down in the gap beside the stock, to the floor of the pocket: nothing met
+        let gap = by_hand(&j, "G0 X-15. Y30.\nG1 Z-20. F100.\nG1 Y40. F300.\nG0 Z30.\n");
+        let found = scan(&j, &gap);
+        assert!(found.hits.is_empty(), "{:#?}", found.hits.iter().map(|h| (h.kind, h.line, h.says())).collect::<Vec<_>>());
+        // half a millimetre further is into the floor
+        let floor = by_hand(&j, "G0 X-15. Y30.\nG1 Z-20.5 F100.\nG0 Z30.\n");
+        let found = scan(&j, &floor);
+        let hit = found.hits.iter().find(|h| h.kind == HitKind::ToolInHolding).expect("the floor of the pocket");
+        assert!((hit.deep - 0.5).abs() < 0.01 && hit.with == "Nest", "{:?}", hit);
+        // down onto the wall, which stands 10 mm above the floor: 5 mm into it
+        let wall = by_hand(&j, "G0 X-30. Y30.\nG1 Z-15. F100.\nG0 Z30.\n");
+        let found = scan(&j, &wall);
+        let hit = found.hits.iter().find(|h| h.kind == HitKind::ToolInHolding).expect("the wall");
+        assert!((hit.deep - 5.0).abs() < 0.01 && hit.with == "Nest" && hit.says().contains("Nest"), "{:?} {}", hit, hit.says());
+        // over the wall, above its top, is clear
+        let over = by_hand(&j, "G0 X-15. Y30.\nG0 Z-9.\nG1 X-45. F300.\nG0 Z30.\n");
+        assert!(!scan(&j, &over).hits.iter().any(|h| h.kind == HitKind::ToolInHolding), "{:?}", scan(&j, &over).hits);
+        // a short tool in a wide holder, down in the gap: the cutter is clear, the holder comes down on the wall
+        j.ops[0].stickout = 6.0;
+        j.ops[0].holder_dia = 30.0;
+        let short = by_hand(&j, "G0 X-15. Y30.\nG1 Z-19. F100.\nG0 Z30.\n");
+        let found = scan(&j, &short);
+        let hit = found.hits.iter().find(|h| h.kind == HitKind::HolderInHolding).expect("the holder on the wall");
+        assert!((hit.deep - 3.0).abs() < 0.01 && hit.with == "Nest", "{:?}", hit);
+        assert!(!found.hits.iter().any(|h| h.kind == HitKind::ToolInHolding), "{:?}", found.hits);
+    }
+
+    #[test]
+    fn what_holds_the_stock_goes_with_it_when_the_zero_moves() {
+        use crate::cam::{OriginXY, Placement, ZeroZ};
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-9);
+        let mut j = plate();
+        j.clamps.push(Clamp { name: "Strap".into(), at: [40.0, 50.0], size: [20.0, 30.0], height: 15.0, ..Default::default() });
+        j.add_fixture_plate(None, 18.0);
+        j.add_fixture_model("Nest", nest());
+        let before: Vec<([f64; 3], [f64; 3])> = j.clamps.iter().map(|c| c.span(j.top)).collect();
+        // the zero moved from the part's corner to the middle of the stock: everything is 50 mm and 30 mm
+        // nearer the zero, the strap, the plate and the nest with it
+        j.placement.origin = OriginXY::StockCentre;
+        j.place();
+        assert_eq!(j.stock_box.map(|b| [b.0[0], b.0[1]]), Some([-55.0, -35.0]));
+        for (c, was) in j.clamps.iter().zip(&before) {
+            let (lo, hi) = c.span(j.top);
+            assert!(near(lo, [was.0[0] - 50.0, was.0[1] - 30.0, was.0[2]]) && near(hi, [was.1[0] - 50.0, was.1[1] - 30.0, was.1[2]]), "{}: {:?} {:?}", c.name, lo, hi);
+            assert!(!j.clamp_in_stock(c), "{}", c.name);
+        }
+        // Z0 moved to the bottom of the part: they stand as high against the stock as before
+        j.placement.zero = ZeroZ::PartBottom;
+        j.place();
+        assert_eq!(j.top, 20.0);
+        for (c, was) in j.clamps.iter().zip(&before) {
+            assert!(near(c.span(j.top).0, [was.0[0] - 50.0, was.0[1] - 30.0, was.0[2] + 20.0]), "{}", c.name);
+        }
+        // and back again: where they began
+        j.placement = Placement::default();
+        j.place();
+        for (c, was) in j.clamps.iter().zip(&before) {
+            assert!(near(c.span(j.top).0, was.0) && near(c.span(j.top).1, was.1), "{}", c.name);
+        }
+        // more stock left all round moves nothing: the middle of the stock is where it was
+        j.stock.side = 12.0;
+        j.place();
+        assert!(near(j.clamps[0].span(j.top).0, before[0].0));
+        j.stock.side = 5.0;
+        j.place();
+        // each setup has its own holding devices, where they were put against its own stock
+        j.placement.origin = OriginXY::StockCentre;
+        j.place();
+        let first = j.clamps.clone();
+        j.add_setup();
+        assert!(j.clamps.is_empty());
+        j.placement.origin = OriginXY::PartCorner;
+        j.place();
+        j.clamps.push(Clamp { name: "Other side".into(), at: [10.0, 10.0], ..Default::default() });
+        let second = j.clamps.clone();
+        j.activate(0);
+        assert_eq!(j.clamps, first);
+        j.activate(1);
+        assert_eq!(j.clamps, second);
+        // a job written before any of this was kept reads as it was, and its clamps stay put until its stock moves
+        let mut old: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap().replace("\"held_at\":", "\"held_at_was\":")).unwrap();
+        assert!(old.held_at.is_none());
+        old.place();
+        assert_eq!(old.clamps, second);
+    }
+
+    #[test]
+    fn a_zero_put_on_a_fixture_stays_on_the_fixture() {
+        use crate::cam::{OriginXY, ZeroZ};
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-6);
+        let mut j = plate();
+        j.hold_clear = 0.0;
+        j.clamps.push(Clamp { name: "Strap".into(), at: [40.0, 50.0], size: [20.0, 30.0], height: 15.0, ..Default::default() });
+        let k = j.add_fixture_model("Nest", nest());
+        assert_eq!(j.zero_on_fixture(), (false, false));
+        // the zero put on the nest's front left corner, at the top of its wall: the part's own corner is then
+        // 35 mm in from it each way, and the top of the stock 10 mm above it
+        assert!(j.set_zero_on_fixture(k, [-35.0, -35.0, -10.0], true, true));
+        assert_eq!((j.placement.origin, j.placement.zero), (OriginXY::Fixture, ZeroZ::Fixture));
+        j.place();
+        assert_eq!(j.zero_on_fixture(), (true, true));
+        assert!(near(j.fixture_zero().unwrap().1, [0.0; 3]), "{:?}", j.fixture_zero());
+        assert!(near(j.clamps[k].span(j.top).0, [0.0, 0.0, -20.0]) && near(j.clamps[k].span(j.top).1, [170.0, 130.0, 0.0]), "{:?}", j.clamps[k].span(j.top));
+        let (slo, shi) = j.stock_box.unwrap();
+        assert!(near(slo, [30.0, 30.0, -10.0]) && near(shi, [140.0, 100.0, 10.0]), "{:?} {:?}", slo, shi);
+        assert!((j.geometry.chains[0].pts[0][0] - 35.0).abs() < 1e-6 && (j.geometry.chains[0].pts[0][1] - 35.0).abs() < 1e-6 && j.top == 10.0);
+        // (the strap is on the stock still, and the stock still sits in the nest)
+        assert!(near(j.clamps[0].span(j.top).0, [75.0, 85.0, 10.0]) && !j.clamp_in_stock(&j.clamps[k]));
+        // placed again, nothing moves
+        let was = (j.clamps.clone(), j.stock_box, j.geometry.clone());
+        j.place();
+        assert!(near(j.clamps[k].span(j.top).0, was.0[k].span(j.top).0) && j.stock_box == was.1 && j.geometry.chains == was.2.chains);
+        // the program is in the fixture's coordinates: the contour round the part runs 35 mm in from the zero
+        j.ops.push(Op { chains: vec![0], depth: 20.0, step_down: 5.0, diameter: 6.0, ..Op::new(OpKind::Contour) });
+        let posted = post(&j);
+        assert!(!posted.notes.iter().any(|n| n.contains("left out")), "{:#?}", posted.notes);
+        assert!(posted.text.contains("X0 Y0 ON THE FIXTURE NEST") && posted.text.contains("Z0 ON THE FIXTURE NEST"), "{}", posted.text.lines().take(12).collect::<Vec<_>>().join("\n"));
+        assert!(scan(&j, &posted).hits.is_empty(), "{:#?}", scan(&j, &posted).hits.iter().map(|h| (h.kind, h.says())).collect::<Vec<_>>());
+        // ---- the fixture moved 7 mm to the right under the part: in the program's coordinates the fixture is
+        // where it was, and the part, its stock and the strap on it are 7 mm to the left ----
+        j.clamps[k].at[0] += 7.0;
+        j.place();
+        assert!(near(j.clamps[k].span(j.top).0, [0.0, 0.0, -20.0]) && near(j.fixture_zero().unwrap().1, [0.0; 3]));
+        assert!(near(j.stock_box.unwrap().0, [23.0, 30.0, -10.0]) && near(j.clamps[0].span(j.top).0, [68.0, 85.0, 10.0]));
+        j.clamps[k].at[0] -= 7.0;
+        j.place();
+        // ---- turned a quarter turn about its middle: the zero is on the same corner of the fixture, which is
+        // now its front right one, and still the zero ----
+        j.clamps[k].turn_shape();
+        j.place();
+        let (lo, hi) = j.clamps[k].span(j.top);
+        assert!(near(j.fixture_zero().unwrap().1, [0.0; 3]) && near([hi[0], lo[1], hi[2]], [0.0; 3]), "{:?} {:?}", lo, hi);
+        for _ in 0..3 {
+            j.clamps[k].turn_shape();
+        }
+        j.place();
+        assert!(near(j.stock_box.unwrap().0, [30.0, 30.0, -10.0]));
+        // ---- kept in the library, it takes its zero with it; on another job with the same stock the part is
+        // at the same place from the zero ----
+        let item = j.held_item(k, "Nest with a zero").unwrap();
+        assert!(item.zero_axes == 3 && item.zero.is_some() && item.more() == "from a model file, with X0 Y0 Z0 on it", "{:?}", item);
+        let mut other = plate();
+        let n = other.add_fixture_model(&item.name, nest());
+        assert!(other.give_fixture_zero(n, item.zero.unwrap(), item.zero_axes & 1 != 0, item.zero_axes & 2 != 0));
+        other.place();
+        assert!(near(other.stock_box.unwrap().0, [30.0, 30.0, -10.0]) && near(other.fixture_zero().unwrap().1, [0.0; 3]));
+        // ---- the job written to a file and read back is the same, and placing it moves nothing ----
+        let mut back: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!(back.clamps, j.clamps);
+        back.place();
+        assert!(near(back.stock_box.unwrap().0, [30.0, 30.0, -10.0]) && near(back.fixture_zero().unwrap().1, [0.0; 3]));
+        // ---- X0 Y0 put back on the part's corner: Z0 is still the fixture's ----
+        j.placement.origin = OriginXY::PartCorner;
+        j.place();
+        assert_eq!(j.zero_on_fixture(), (false, true));
+        let z = j.fixture_zero().unwrap().1;
+        assert!((z[0] - -35.0).abs() < 1e-6 && (z[1] - -35.0).abs() < 1e-6 && z[2].abs() < 1e-6 && j.top == 10.0, "{:?}", z);
+        assert!(j.held_item(k, "Z only").unwrap().zero_axes == 2);
+        // ---- the fixture taken off the job: the zero stays where it is, as a picked height ----
+        j.remove_clamp(k);
+        assert_eq!(j.placement.zero, ZeroZ::Picked);
+        j.place();
+        assert!(j.top == 10.0 && j.fixture_zero().is_none() && j.zero_on_fixture() == (false, false));
+    }
+
     #[test]
     fn a_torch_keeps_off_clamps_and_may_cut_over_a_fixture() {
         use crate::cam::torch::{TorchJob, TorchKind};
@@ -1385,5 +1715,225 @@ mod tests {
         // far from the clamp, leaning or not, nothing
         let away = by_hand(&j, "G0 X10. Y10. Z30.\nG1 X10. Y12. Z20. A20. F300.\nG0 Z40. A0.\n");
         assert!(!scan(&j, &away).hits.iter().any(|h| h.kind == HitKind::ToolInHolding), "{:?}", scan(&j, &away).hits);
+    }
+
+    /// Three nests side by side on one plate, 200 mm apart, the first under the stock: the same part at each.
+    fn on_three_nests() -> (Job, usize) {
+        use crate::cam::fixture::tests::block;
+        let mut tris = Vec::new();
+        for n in 0..3 {
+            let x = 200.0 * n as f32;
+            tris.extend(block([x, 0.0, 0.0], [x + 170.0, 130.0, 10.0]));
+            tris.extend(block([x, 0.0, 10.0], [x + 10.0, 130.0, 20.0]));
+            tris.extend(block([x + 160.0, 0.0, 10.0], [x + 170.0, 130.0, 20.0]));
+            tris.extend(block([x + 10.0, 0.0, 10.0], [x + 160.0, 10.0, 20.0]));
+            tris.extend(block([x + 10.0, 120.0, 10.0], [x + 160.0, 130.0, 20.0]));
+        }
+        let mut j = plate();
+        j.hold_clear = 0.0;
+        let k = j.add_fixture_model("Nests", crate::cam::fixture::Solid::new(crate::cam::mesh::Mesh { tris, face: Vec::new() }, "nests.stl").unwrap());
+        // (it comes in with its middle nest under the stock)
+        j.clamps[k].at[0] += 200.0;
+        j.clamps[k].shape.as_mut().unwrap().set_stations_across(&[[200.0, 0.0], [400.0, 0.0]]);
+        j.ops.push(Op { chains: vec![0], depth: 20.0, step_down: 5.0, diameter: 6.0, ..Op::new(OpKind::Contour) });
+        j.ops.push(Op { name: "Pocket".into(), chains: vec![1], depth: 6.0, step_down: 3.0, diameter: 6.0, ..Op::new(OpKind::Pocket) });
+        j.ops.push(Op { name: "Slot".into(), chains: vec![1], depth: 8.0, step_down: 4.0, diameter: 4.0, tool: 2, ..Op::new(OpKind::Contour) });
+        (j, k)
+    }
+
+    /// Every cutting move of a program: the work offset it is made in, and where from and to.
+    fn cuts(text: &str) -> Vec<(u8, [f64; 3], [f64; 3])> {
+        let out = crate::gcode::interp::run(&crate::gcode::parse::parse_program(text), &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        out.segments.iter().filter(|s| s.kind != MoveKind::Rapid).map(|s| (s.wcs, s.from, s.to)).collect()
+    }
+
+    fn same(a: &[([f64; 3], [f64; 3])], b: &[([f64; 3], [f64; 3])], by: [f64; 2]) -> bool {
+        let near = |p: [f64; 3], q: [f64; 3]| (p[0] + by[0] - q[0]).abs() < 2e-3 && (p[1] + by[1] - q[1]).abs() < 2e-3 && (p[2] - q[2]).abs() < 2e-3;
+        a.len() == b.len() && a.iter().zip(b).all(|(m, n)| near(m.0, n.0) && near(m.1, n.1))
+    }
+
+    #[test]
+    fn the_same_part_is_made_at_every_station_with_a_work_offset_each() {
+        let (j, k) = on_three_nests();
+        assert_eq!((j.stations_on(), j.stations()), (Some(k), vec![[0.0, 0.0], [200.0, 0.0], [400.0, 0.0]]));
+        assert_eq!(j.stations_posted(), (vec![(54, [0.0, 0.0]), (55, [200.0, 0.0]), (56, [400.0, 0.0])], Vec::new()));
+        // the one part, as it is made with no stations
+        let mut alone = j.clone();
+        alone.clamps[k].shape.as_mut().unwrap().stations.clear();
+        let one = post(&alone);
+        assert!(!one.text.contains("STATION") && !one.text.contains("G55"));
+        let once: Vec<([f64; 3], [f64; 3])> = cuts(&one.text).into_iter().map(|c| (c.1, c.2)).collect();
+        assert!(once.len() > 20);
+
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:#?}", posted.notes);
+        // not a mark is left in the program
+        assert!(!posted.text.contains("(<<") && !posted.text.contains("(>>)") && !posted.text.contains("(-") && !posted.text.contains("(!"), "{}", posted.text);
+        // every move of the part is made in G54, in G55 and in G56, the same in each
+        let all = cuts(&posted.text);
+        for wcs in 0..3u8 {
+            let there: Vec<([f64; 3], [f64; 3])> = all.iter().filter(|c| c.0 == wcs).map(|c| (c.1, c.2)).collect();
+            assert!(same(&once, &there, [0.0, 0.0]), "G{}: {} moves for {}", 54 + wcs, there.len(), once.len());
+        }
+        assert_eq!(all.len(), once.len() * 3);
+        // each tool is called once, and does all three parts before the next: the first tool's two toolpaths
+        // are both done at a station before it goes to the next
+        assert_eq!(posted.text.lines().filter(|l| l.ends_with(" M6")).count(), 2);
+        let order: Vec<&str> = posted.text.lines().filter(|l| l.starts_with("( STATION ") || *l == "( CONTOUR )" || *l == "( POCKET )" || *l == "( SLOT )").collect();
+        assert_eq!(order, [
+            "( STATION 1 OF 3 - G54 )", "( CONTOUR )", "( POCKET )", "( STATION 2 OF 3 - G55 )", "( CONTOUR )", "( POCKET )", "( STATION 3 OF 3 - G56 )", "( CONTOUR )", "( POCKET )",
+            "( STATION 1 OF 3 - G54 )", "( SLOT )", "( STATION 2 OF 3 - G55 )", "( SLOT )", "( STATION 3 OF 3 - G56 )", "( SLOT )",
+        ]);
+        // how far each toolpath cuts is for all three, and how many lines it comes to, near enough (a tool is not
+        // called and put away at every station)
+        for n in 0..3 {
+            let (a, b) = (one.summary[n].unwrap(), posted.summary[n].unwrap());
+            assert!((b.0 - a.0 * 3.0).abs() < 1e-6 && b.1 + 15 >= a.1 * 3 && b.1 <= a.1 * 3 + 15, "toolpath {}: {:?} {:?}", n + 1, a, b);
+        }
+        // the tool is followed where each station is on the table: nothing is met, in a nest or out of one
+        let found = scan(&j, &posted);
+        assert!(found.hits.is_empty(), "{:#?}", found.hits.iter().map(|h| (h.kind, h.line, h.says())).collect::<Vec<_>>());
+
+        // ---- part by part: the whole of one part, then the whole of the next ----
+        let mut by_part = j.clone();
+        by_part.stations_order = crate::cam::StationsOrder::ByPart;
+        let posted = post(&by_part);
+        let order: Vec<&str> = posted.text.lines().filter(|l| l.starts_with("( STATION ") || *l == "( CONTOUR )" || *l == "( POCKET )" || *l == "( SLOT )").collect();
+        assert_eq!(order, [
+            "( STATION 1 OF 3 - G54 )", "( CONTOUR )", "( POCKET )", "( SLOT )", "( STATION 2 OF 3 - G55 )", "( CONTOUR )", "( POCKET )", "( SLOT )", "( STATION 3 OF 3 - G56 )", "( CONTOUR )", "( POCKET )", "( SLOT )",
+        ]);
+        assert_eq!(posted.text.lines().filter(|l| l.ends_with(" M6")).count(), 6);
+        assert_eq!(cuts(&posted.text).len(), once.len() * 3);
+        assert!(scan(&by_part, &posted).hits.is_empty());
+
+        // ---- said at the head of the program, and listed on the setup sheet to set the offsets by ----
+        assert!(post(&j).text.contains("( STATIONS: 3 | G54 TO G56 | TOOL BY TOOL )"), "{}", post(&j).text);
+        let sheet = crate::cam::output::setup_sheet(&j);
+        assert!(sheet.contains("<h3>Stations</h3>") && sheet.contains("<td class=\"n\">3</td><td>G56</td><td class=\"n\">400 mm</td><td class=\"n\">0 mm</td>"), "{}", sheet);
+        assert!(sheet.contains("G54 to G56, a station each") && !crate::cam::output::setup_sheet(&alone).contains("<h3>Stations</h3>"));
+
+        // ---- feeds set from what each move takes off: worked out on the one part, and the same at every station ----
+        let mut fed = j.clone();
+        fed.feed_opt.on = true;
+        let mut fed_alone = alone.clone();
+        fed_alone.feed_opt.on = true;
+        let (posted, one_fed) = (post(&fed), post(&fed_alone));
+        assert!(!posted.text.contains("(<<") && !posted.text.contains("(>>)") && !posted.text.contains("(-") && !posted.text.contains("(!"), "{}", posted.text);
+        assert_eq!(posted.gain.is_some(), one_fed.gain.is_some(), "{:#?}", posted.notes);
+        let feeds = |text: &str, wcs: &str| -> Vec<String> {
+            // (the F words of the moves made in one work offset, in order)
+            let mut now = "G54";
+            let mut out = Vec::new();
+            for l in text.lines().filter(|l| !l.starts_with('(')) {
+                if let Some(w) = l.split_whitespace().find(|w| matches!(*w, "G54" | "G55" | "G56")) {
+                    now = w;
+                }
+                if now == wcs {
+                    out.extend(l.split_whitespace().filter(|w| w.starts_with('F')).map(str::to_string));
+                }
+            }
+            out
+        };
+        let want = feeds(&one_fed.text, "G54");
+        assert!(want.len() > 5);
+        for wcs in ["G54", "G55", "G56"] {
+            assert_eq!(feeds(&posted.text, wcs), want, "{wcs}");
+        }
+
+        // ---- a work offset each goes no further than G59 ----
+        let mut late = j.clone();
+        late.wcs = 58;
+        let (stations, said) = late.stations_posted();
+        assert_eq!(stations, vec![(58, [0.0, 0.0]), (59, [200.0, 0.0])]);
+        assert!(said.iter().any(|n| n.starts_with("Stations: only the first 2 of 3 are in the program")), "{:#?}", said);
+        let posted = post(&late);
+        assert!(posted.text.contains("( STATION 2 OF 2 - G59 )") && posted.notes.iter().any(|n| n.starts_with("Stations: only the first 2 of 3")));
+    }
+
+    #[test]
+    fn the_same_part_is_made_at_every_station_with_the_coordinates_moved() {
+        let (mut j, k) = on_three_nests();
+        j.stations_by = crate::cam::StationsBy::Moved;
+        assert_eq!(j.stations_posted().0, vec![(54, [0.0, 0.0]), (54, [200.0, 0.0]), (54, [400.0, 0.0])]);
+        let mut alone = j.clone();
+        alone.clamps[k].shape.as_mut().unwrap().stations.clear();
+        let once: Vec<([f64; 3], [f64; 3])> = cuts(&post(&alone).text).into_iter().map(|c| (c.1, c.2)).collect();
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:#?}", posted.notes);
+        assert!(!posted.text.contains("G55") && posted.text.contains("( STATION 3 OF 3 )"), "{}", posted.text);
+        // all of it in G54: the first tool's moves at each station in turn, then the second tool's
+        let all: Vec<([f64; 3], [f64; 3])> = cuts(&posted.text).into_iter().inspect(|c| assert_eq!(c.0, 0)).map(|c| (c.1, c.2)).collect();
+        assert_eq!(all.len(), once.len() * 3);
+        // (where the second tool's moves start in the one part: the first cutting move of Slot)
+        let slot = cuts(&post(&Job { ops: alone.ops[..2].to_vec(), ..alone.clone() }).text).len();
+        let (first, second) = (&once[..slot], &once[slot..]);
+        for n in 0..3 {
+            let by = [200.0 * n as f64, 0.0];
+            assert!(same(first, &all[slot * n..slot * (n + 1)], by), "the first tool at station {}", n + 1);
+            let from = slot * 3 + second.len() * n;
+            assert!(same(second, &all[from..from + second.len()], by), "the second tool at station {}", n + 1);
+        }
+        // followed as it is on the table: nothing met
+        let found = scan(&j, &posted);
+        assert!(found.hits.is_empty(), "{:#?}", found.hits.iter().map(|h| (h.kind, h.line, h.says())).collect::<Vec<_>>());
+        // sub-programs are for a work offset each: with the coordinates moved they are not written, and it is said
+        j.post.subs = true;
+        let posted = post(&j);
+        assert!(!posted.text.contains("M98") && posted.notes.iter().any(|n| n.starts_with("Sub-programs are not written while the stations")), "{:#?}", posted.notes);
+        j.stations_by = crate::cam::StationsBy::Offsets;
+        let with_subs = post(&j);
+        assert!(!with_subs.notes.iter().any(|n| n.contains("Sub-programs")), "{:#?}", with_subs.notes);
+        // (called or written out, the moves made are the same)
+        assert_eq!(cuts(&with_subs.text).len(), once.len() * 3);
+    }
+
+    #[test]
+    fn what_is_in_the_way_at_one_station_stops_the_toolpath_at_all_of_them() {
+        let (mut j, k) = on_three_nests();
+        // a strap across the left-hand edge of the second part, and nowhere near the first
+        j.clamps.push(Clamp { name: "Strap".into(), at: [190.0, 20.0], size: [12.0, 20.0], height: 15.0, ..Default::default() });
+        // with collisions avoided the cutter lifts over it, at every station alike: the parts stay the same
+        let posted = post(&j);
+        assert!(posted.notes.iter().any(|n| n.starts_with("Contour: lifts over Strap (as it stands at station 2) in 1 place")), "{:#?}", posted.notes);
+        assert_eq!(posted.text.matches("( CONTOUR )").count(), 3);
+        assert!(!scan(&j, &posted).hits.iter().any(|h| h.kind == HitKind::ToolInHolding), "{:#?}", scan(&j, &posted).hits.iter().map(|h| h.says()).collect::<Vec<_>>());
+        // not avoided, the toolpath is left out
+        j.collide.avoid = false;
+        let posted = post(&j);
+        assert!(posted.notes.iter().any(|n| n.starts_with("Contour: left out of the program, because the tool would run into Strap (as it stands at station 2)")), "{:#?}", posted.notes);
+        // the toolpath is at no station, and the others are at all three
+        assert!(!posted.text.contains("( CONTOUR )") && posted.text.matches("( POCKET )").count() == 3 && posted.text.matches("( SLOT )").count() == 3, "{}", posted.text);
+        // the strap is on the second part's stock, which is found too
+        let found = scan(&j, &posted);
+        assert!(found.hits.iter().any(|h| h.kind == HitKind::ToolInHolding && h.says().contains("Strap (as it stands at station 2)")), "{:#?}", found.hits.iter().map(|h| h.says()).collect::<Vec<_>>());
+        j.clamps.pop();
+
+        // ---- the stations set 150 mm apart where the nests are 200: the second part would sit on a wall ----
+        j.clamps[k].shape.as_mut().unwrap().set_stations_across(&[[150.0, 0.0]]);
+        let posted = post(&j);
+        let found = scan(&j, &posted);
+        assert!(found.hits.iter().any(|h| h.kind == HitKind::HoldingInStock && h.says().contains("Nests stands inside the stock at station 2")), "{:#?}", found.hits.iter().map(|h| h.says()).collect::<Vec<_>>());
+        assert!(posted.notes.iter().any(|n| n.contains("left out of the program, because the tool would run into Nests (as it stands at station 2)")), "{:#?}", posted.notes);
+
+        // ---- nearer each other than the stock is wide: said ----
+        j.clamps[k].shape.as_mut().unwrap().set_stations_across(&[[60.0, 0.0]]);
+        assert!(j.stations_posted().1.iter().any(|n| n.starts_with("Stations: the stock at station 1 and at station 2 is in the same place")), "{:#?}", j.stations_posted().1);
+
+        // ---- a tool tilted: the program is for the first station only, and says why ----
+        j.clamps[k].shape.as_mut().unwrap().set_stations_across(&[[200.0, 0.0], [400.0, 0.0]]);
+        j.ops[2].tilt_a = 20.0;
+        let (stations, said) = j.stations_posted();
+        assert_eq!(stations, vec![(54, [0.0, 0.0])]);
+        assert!(said.iter().any(|n| n.starts_with("Stations: the program is for the first station only, because the toolpath Slot has the tool tilted")), "{:#?}", said);
+
+        // ---- the stations go where the fixture goes: a quarter turn, and they are up the table ----
+        j.ops[2].tilt_a = 0.0;
+        j.clamps[k].turn_shape();
+        let across = j.stations();
+        assert!((across[1][0]).abs() < 1e-9 && (across[1][1] - 200.0).abs() < 1e-9 && (across[2][1] - 400.0).abs() < 1e-9, "{:?}", across);
+        // and are saved with it
+        let read: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        assert_eq!(read.stations(), across);
+        assert_eq!(read.held_item(k, "Nests").unwrap().stations, j.clamps[k].shape.as_ref().unwrap().stations);
     }
 }

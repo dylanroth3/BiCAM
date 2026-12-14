@@ -1,5 +1,6 @@
 //! The code editor widget: syntax highlighting, line-number gutter,
-//! diagnostics underlines, find-match highlights and hover help.
+//! diagnostics underlines, find-match highlights, hover help, and the menu a right click brings up to
+//! cut, copy and paste.
 
 use crate::gcode::complete::{complete, next_line_number, uses_padded_codes, Suggestion};
 use crate::gcode::parse::{code_key, parse_line, TokenKind};
@@ -237,6 +238,15 @@ pub struct EditorOutput {
     pub changed: bool,
 }
 
+/// What was chosen from the menu a right click on the program brings up.
+#[derive(Clone, Copy)]
+enum Chosen {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
 pub fn show(ui: &mut Ui, text: &mut String, st: &mut EditorState, p: EditorParams<'_>) -> EditorOutput {
     let pal = Palette::new(p.dark);
     let font = FontId::monospace(p.font_size);
@@ -299,6 +309,7 @@ pub fn show(ui: &mut Ui, text: &mut String, st: &mut EditorState, p: EditorParam
     let digits = line_count.to_string().len().max(3);
     let char_w = ui.fonts(|f| f.glyph_width(&font, '0'));
     let gutter_w = digits as f32 * char_w + 22.0;
+    let mut chosen: Option<Chosen> = None;
 
     egui::ScrollArea::both()
         .auto_shrink([false, false])
@@ -361,12 +372,52 @@ pub fn show(ui: &mut Ui, text: &mut String, st: &mut EditorState, p: EditorParam
                     )
                 };
 
+                // ---- a right click on the program: the menu to cut, copy and paste --------
+                // (the text box takes a press of any button as a click, which puts the cursor there and lets
+                // the selection go, and a button held down as a drag that selects. A right click on the
+                // selection has to leave it as it is, for the menu to act on; anywhere else it puts the cursor
+                // there, which is where Paste will go)
+                let mut kept = false;
+                if out.response.hovered() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)) {
+                    ui.ctx().stop_dragging();
+                    let (a, b) = st.selection;
+                    let at = ui.input(|i| i.pointer.interact_pos()).map(|pos| out.galley.cursor_from_pos(pos - out.galley_pos).ccursor.index);
+                    if a < b && at.is_some_and(|at| (a..=b).contains(&at)) {
+                        let mut state = out.state.clone();
+                        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+                        state.store(ui.ctx(), p.id);
+                        kept = true;
+                        ui.ctx().request_repaint();
+                    }
+                }
+
                 if let Some(range) = out.cursor_range {
                     st.cursor_line = range.primary.rcursor.row;
                     st.cursor_col = range.primary.rcursor.column;
-                    let (a, b) = (range.primary.ccursor.index, range.secondary.ccursor.index);
-                    st.selection = (a.min(b), a.max(b));
+                    if !kept {
+                        let (a, b) = (range.primary.ccursor.index, range.secondary.ccursor.index);
+                        st.selection = (a.min(b), a.max(b));
+                    }
                 }
+
+                let selected = st.selection.0 < st.selection.1;
+                let keys = |key: egui::Key| ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key));
+                let (cut_keys, copy_keys, paste_keys, all_keys) = (keys(egui::Key::X), keys(egui::Key::C), keys(egui::Key::V), keys(egui::Key::A));
+                out.response.context_menu(|ui| {
+                    ui.set_min_width(170.0);
+                    let mut item = |ui: &mut Ui, on: bool, name: &str, keys: &str, what: Chosen| {
+                        if ui.add_enabled(on, egui::Button::new(name).shortcut_text(keys)).clicked() {
+                            chosen = Some(what);
+                            ui.close_menu();
+                        }
+                    };
+                    item(ui, selected, "Cut", &cut_keys, Chosen::Cut);
+                    item(ui, selected, "Copy", &copy_keys, Chosen::Copy);
+                    item(ui, true, "Paste", &paste_keys, Chosen::Paste);
+                    ui.separator();
+                    item(ui, true, "Select all", &all_keys, Chosen::SelectAll);
+                });
+                let menu_open = out.response.context_menu_opened();
 
                 if let Some(line) = st.scroll_to_line.take() {
                     let r = row_rect(line.min(line_count - 1));
@@ -514,7 +565,7 @@ pub fn show(ui: &mut Ui, text: &mut String, st: &mut EditorState, p: EditorParam
                 }
 
                 // ---- hover help ----------------------------------------------
-                if let Some(pos) = out.response.hover_pos() {
+                if let Some(pos) = out.response.hover_pos().filter(|_| !menu_open) {
                     if pos.x > g_rect.right() {
                         let c = galley.cursor_from_pos(pos - origin);
                         let (line, col) = (c.rcursor.row, c.rcursor.column);
@@ -536,6 +587,44 @@ pub fn show(ui: &mut Ui, text: &mut String, st: &mut EditorState, p: EditorParam
                 }
             });
         });
+
+    // ---- what was chosen from the right-click menu ----
+    match chosen {
+        Some(Chosen::Copy) => {
+            let (a, b) = st.selection;
+            if a < b {
+                ui.ctx().copy_text(text[char_to_byte(text, a)..char_to_byte(text, b)].to_string());
+            }
+            // (the keys go back to the program, with what was copied still selected)
+            st.pending_cursor = Some(st.selection);
+        }
+        Some(Chosen::Cut) => {
+            let (a, b) = st.selection;
+            if a < b {
+                let (from, to) = (char_to_byte(text, a), char_to_byte(text, b));
+                ui.ctx().copy_text(text[from..to].to_string());
+                text.replace_range(from..to, "");
+                st.selection = (a, a);
+                st.pending_cursor = Some((a, a));
+                changed = true;
+            }
+        }
+        // (what is on the clipboard is the window system's to give. It is asked for, and comes to the program
+        // on the next frame as if Ctrl+V had been pressed: over the selection, or where the cursor is)
+        Some(Chosen::Paste) => {
+            st.pending_cursor = Some(st.selection);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        Some(Chosen::SelectAll) => {
+            let all = text.chars().count();
+            st.selection = (0, all);
+            st.pending_cursor = Some((0, all));
+        }
+        None => {}
+    }
+    if chosen.is_some() {
+        ui.ctx().request_repaint();
+    }
 
     EditorOutput { changed }
 }

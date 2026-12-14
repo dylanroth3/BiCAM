@@ -16,6 +16,7 @@ pub mod nest;
 pub mod offsets;
 pub mod order;
 pub mod features;
+pub mod fixture;
 pub mod feeds;
 pub mod machine;
 pub mod subs;
@@ -24,6 +25,7 @@ pub mod torch;
 pub mod output;
 pub mod probe;
 pub mod recreate;
+pub mod stations;
 pub mod step;
 pub mod turn;
 pub mod wire;
@@ -1092,6 +1094,9 @@ pub enum OriginXY {
     StockCentre,
     /// A point picked on the part: `Placement::picked_xy`.
     Picked,
+    /// The zero of a fixture read from a model file: it stays on the fixture, wherever the fixture or the
+    /// part on it is moved.
+    Fixture,
 }
 
 impl OriginXY {
@@ -1104,6 +1109,7 @@ impl OriginXY {
             OriginXY::StockCorner => "Stock corner (front left)",
             OriginXY::StockCentre => "Stock centre",
             OriginXY::Picked => "A picked point",
+            OriginXY::Fixture => "On the fixture",
         }
     }
 }
@@ -1119,6 +1125,8 @@ pub enum ZeroZ {
     PartCentre,
     /// The height of a point picked on the part: `Placement::picked_z`.
     Picked,
+    /// The height of the zero of a fixture read from a model file.
+    Fixture,
 }
 
 impl ZeroZ {
@@ -1131,6 +1139,7 @@ impl ZeroZ {
             ZeroZ::PartBottom => "Bottom of the part",
             ZeroZ::PartCentre => "Middle of the part (rotary axis)",
             ZeroZ::Picked => "A picked height",
+            ZeroZ::Fixture => "On the fixture",
         }
     }
 }
@@ -1216,6 +1225,10 @@ pub struct Clamp {
     /// A fixture: something the stock is mounted on or against, such as a plate under it. The tool may
     /// come down to its surface, which the stock sits on, but not into it.
     pub fixture: bool,
+    /// A fixture read from a model file: its true shape. The box above is then the model's own box where
+    /// it stands, and is what anything that does not look at the shape goes by.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "fixture::lenient")]
+    pub shape: Option<fixture::Solid>,
 }
 
 /// A clamp, a vise or a fixture kept by name, to put on any job: its sizes without its place.
@@ -1236,11 +1249,23 @@ pub struct HoldItem {
     /// A vise: how much of the model is in the jaws, and how wide the ledge it sits on.
     pub grip: f64,
     pub ledge: f64,
+    /// A fixture read from a model file: the name its model is kept under in the library's folder, and how
+    /// many quarter turns it stood at when it was kept.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    pub turn: u8,
+    /// A fixture kept with a zero of its own: the point of its model the zero is on, and what is taken
+    /// from it (1 X0 Y0, 2 Z0, 3 both). A job the fixture is put on has its zero there at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zero: Option<[f64; 3]>,
+    pub zero_axes: u8,
+    /// A fixture read from a model file: its stations after the first (see `fixture::Solid::stations`).
+    pub stations: Vec<[f64; 2]>,
 }
 
 impl Default for HoldItem {
     fn default() -> Self {
-        Self { name: String::new(), group: String::new(), kind: 0, size: [20.0, 15.0], height: 20.0, drop: 0.0, jaw: Jaw::Plain, grip: 12.0, ledge: 0.0 }
+        Self { name: String::new(), group: String::new(), kind: 0, size: [20.0, 15.0], height: 20.0, drop: 0.0, jaw: Jaw::Plain, grip: 12.0, ledge: 0.0, model: String::new(), turn: 0, zero: None, zero_axes: 0, stations: Vec::new() }
     }
 }
 
@@ -1338,6 +1363,11 @@ impl HoldItem {
         match self.kind {
             1 if self.jaw == Jaw::Plain => format!("plain, {} mm in the jaws", n(self.grip)),
             1 => format!("{} {} mm, ledge {} mm", self.jaw.name().to_lowercase(), n(self.grip), n(self.ledge)),
+            2 if !self.model.is_empty() => {
+                let zero = if self.zero.is_some() { format!(", with {} on it", ["its zero", "X0 Y0", "Z0", "X0 Y0 Z0"][self.zero_axes.min(3) as usize]) } else { String::new() };
+                let stations = if self.stations.is_empty() { String::new() } else { format!(", {} stations", self.stations.len() + 1) };
+                format!("from a model file{}{}", zero, stations)
+            }
             2 => "under the stock".to_string(),
             _ if self.drop > 0.0 => format!("beside the stock, {} mm down", n(self.drop)),
             _ => format!("on the stock, {} mm high", n(self.height)),
@@ -1383,11 +1413,35 @@ impl Jaw {
 
 impl Default for Clamp {
     fn default() -> Self {
-        Self { name: "Clamp".into(), at: [0.0, 0.0], size: [20.0, 15.0], height: 20.0, drop: 0.0, vise: 0, far: false, left_right: false, jaw: Jaw::Plain, ledge: 0.0, fixture: false }
+        Self { name: "Clamp".into(), at: [0.0, 0.0], size: [20.0, 15.0], height: 20.0, drop: 0.0, vise: 0, far: false, left_right: false, jaw: Jaw::Plain, ledge: 0.0, fixture: false, shape: None }
     }
 }
 
 impl Clamp {
+    /// A fixture read from a model file, where it stands with the top of the stock at `top`.
+    pub fn placed(&self, top: f64) -> Option<fixture::Placed<'_>> {
+        self.shape.as_ref().map(|s| s.at(self.span(top).0))
+    }
+
+    /// Bring the box of a fixture read from a file back to the size of its model, wherever it has been
+    /// moved to. Its underside is never above the top of the stock.
+    pub fn fit_shape(&mut self) {
+        if let Some(size) = self.shape.as_ref().map(|s| s.size()) {
+            self.size = [size[0], size[1]];
+            self.height = self.height.min(size[2]);
+            self.drop = size[2] - self.height;
+        }
+    }
+
+    /// Turn a fixture read from a file a quarter turn anticlockwise, seen from above, about its middle.
+    pub fn turn_shape(&mut self) {
+        let Some(shape) = self.shape.as_mut() else { return };
+        let mid = [self.at[0] + self.size[0] / 2.0, self.at[1] + self.size[1] / 2.0];
+        shape.turn = (shape.turn + 1) % 4;
+        self.fit_shape();
+        self.at = [mid[0] - self.size[0] / 2.0, mid[1] - self.size[1] / 2.0];
+    }
+
     /// The box it fills, with the top of the stock at `top`: its least and greatest corner.
     pub fn span(&self, top: f64) -> ([f64; 3], [f64; 3]) {
         // (lowest corner first whatever the signs of its sizes: a box given back to front is still a box)
@@ -1482,6 +1536,8 @@ pub struct SetupData {
     pub program: u32,
     pub ops: Vec<Op>,
     pub clamps: Vec<Clamp>,
+    /// The middle of the stock the clamps stand against: see `Job::held_at`.
+    pub held_at: Option<[f64; 2]>,
     /// A lathe job's setup: its own turning work, with the profile it is cut to. `None` for a setup of
     /// any other machine, whose toolpaths are `ops`.
     pub turn: Option<turn::TurnJob>,
@@ -1489,7 +1545,7 @@ pub struct SetupData {
 
 impl Default for SetupData {
     fn default() -> Self {
-        Self { name: "Setup 1".into(), placement: Placement::default(), wcs: 54, program: 1000, ops: Vec::new(), clamps: Vec::new(), turn: None }
+        Self { name: "Setup 1".into(), placement: Placement::default(), wcs: 54, program: 1000, ops: Vec::new(), clamps: Vec::new(), held_at: None, turn: None }
     }
 }
 
@@ -1634,6 +1690,46 @@ impl History {
     }
 }
 
+/// How the program gets to each station of a fixture that holds the same part more than once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StationsBy {
+    /// A work offset each: G54, G55 and so on, each set at the machine.
+    #[default]
+    Offsets,
+    /// One work offset, with how far each station is from the first added to the program's X and Y.
+    Moved,
+}
+
+impl StationsBy {
+    pub const ALL: [StationsBy; 2] = [StationsBy::Offsets, StationsBy::Moved];
+    pub fn name(self) -> &'static str {
+        match self {
+            StationsBy::Offsets => "A work offset each",
+            StationsBy::Moved => "One work offset, coordinates moved",
+        }
+    }
+}
+
+/// The order a program with more than one station works in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StationsOrder {
+    /// Each tool does every part before the next tool is called.
+    #[default]
+    ByTool,
+    /// Each part is finished before the next is started.
+    ByPart,
+}
+
+impl StationsOrder {
+    pub const ALL: [StationsOrder; 2] = [StationsOrder::ByTool, StationsOrder::ByPart];
+    pub fn name(self) -> &'static str {
+        match self {
+            StationsOrder::ByTool => "Tool by tool",
+            StationsOrder::ByPart => "Part by part",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Job {
@@ -1720,20 +1816,31 @@ pub struct Job {
     pub measured: Vec<offsets::Measured>,
     /// How far the tool keeps from whatever holds the stock, mm: clamps, vises and fixtures.
     pub hold_clear: f64,
+    /// The middle of the stock, across, that the holding devices stand against. When the stock is placed
+    /// somewhere else (the zero moved, the part turned) they go with it by as far as its middle has gone.
+    pub held_at: Option<[f64; 2]>,
+    /// The clamps have just been taken up from a setup that did not say what they stand against.
+    /// (Set and cleared here alone; open only so that a job can be made from its defaults elsewhere.)
+    #[serde(skip)]
+    pub held_unknown: bool,
+    /// A fixture that holds the same part at more than one station: how the program gets to each.
+    pub stations_by: StationsBy,
+    /// And whether each tool does every part before the next is called, or each part is finished in turn.
+    pub stations_order: StationsOrder,
     /// Collision detection: whether it is on, and whether collisions hold the program back.
     pub collide: collide::Collide,
 }
 
 impl Default for Job {
     fn default() -> Self {
-        Self { name: "PART".into(), program: 1000, geometry: Geometry::default(), ops: Vec::new(), top: 0.0, clearance: 10.0, retract: 2.0, wcs: 54, coolant: true, scale: 1.0, source: None, stock: StockDef::default(), stock_box: None, setup_name: "Setup 1".into(), placement: Placement::default(), clamps: Vec::new(), setups: Vec::new(), active: 0, traced: None, arcs: true, machine: Machine::default(), post: output::PostConfig::default(), post_edit: output::PostEdit::default(), tool_life: 0.0, source_file: String::new(), source_mark: 0, source_chains: 0, source_holes: 0, feed_opt: feeds::FeedOpt::default(), placed_from: None, placed_full: None, material: 0, max_rpm: 10000.0, rotary: RotaryAxes::None, turn: None, wire: None, torch: None, setter: ToolSetter::default(), measured: Vec::new(), hold_clear: 0.0, collide: collide::Collide::default() }
+        Self { name: "PART".into(), program: 1000, geometry: Geometry::default(), ops: Vec::new(), top: 0.0, clearance: 10.0, retract: 2.0, wcs: 54, coolant: true, scale: 1.0, source: None, stock: StockDef::default(), stock_box: None, setup_name: "Setup 1".into(), placement: Placement::default(), clamps: Vec::new(), setups: Vec::new(), active: 0, traced: None, arcs: true, machine: Machine::default(), post: output::PostConfig::default(), post_edit: output::PostEdit::default(), tool_life: 0.0, source_file: String::new(), source_mark: 0, source_chains: 0, source_holes: 0, feed_opt: feeds::FeedOpt::default(), placed_from: None, placed_full: None, material: 0, max_rpm: 10000.0, rotary: RotaryAxes::None, turn: None, wire: None, torch: None, setter: ToolSetter::default(), measured: Vec::new(), hold_clear: 0.0, held_at: None, held_unknown: false, collide: collide::Collide::default(), stations_by: StationsBy::Offsets, stations_order: StationsOrder::ByTool }
     }
 }
 
 impl Job {
     /// The setup in hand, as it would be put away.
     fn in_hand(&self) -> SetupData {
-        SetupData { name: self.setup_name.clone(), placement: self.placement, wcs: self.wcs, program: self.program, ops: self.ops.clone(), clamps: self.clamps.clone(), turn: self.turn.clone() }
+        SetupData { name: self.setup_name.clone(), placement: self.placement, wcs: self.wcs, program: self.program, ops: self.ops.clone(), clamps: self.clamps.clone(), held_at: self.held_at, turn: self.turn.clone() }
     }
 
     /// The drawing or model a lathe job's profile is taken from: as it came in, not as placed for milling;
@@ -1760,6 +1867,10 @@ impl Job {
         self.program = next.program;
         self.ops = next.ops;
         self.clamps = next.clamps;
+        // (what these clamps stand against. A setup put away before that was kept has none: the stock in hand
+        // is another setup's, and is not gone by)
+        self.held_at = next.held_at;
+        self.held_unknown = next.held_at.is_none();
         // (a lathe job's setup has its own turning work. A job that is not a lathe job just now keeps what
         // its setups had as lathe setups, put away, and does not become one by changing setup)
         if self.turn.is_some() {
@@ -1807,6 +1918,7 @@ impl Job {
             program: self.setups.iter().map(|s| s.program).max().unwrap_or(999) + 1,
             ops: Vec::new(),
             clamps: Vec::new(),
+            held_at: None,
             // (on a lathe, the other side is the other end: the same bar and machine, the part turned end for
             // end, with no toolpaths yet)
             turn: self.turn.clone().map(|mut t| {
@@ -1823,6 +1935,10 @@ impl Job {
     /// rests on its top and a vise jaw bears on its side.
     pub fn clamp_in_stock(&self, c: &Clamp) -> bool {
         let Some((slo, shi)) = self.stock_box else { return false };
+        if c.shape.is_some() {
+            // a fixture read from a file: by its shape, not its box. The stock may sit down in a pocket of it
+            return self.fixture_under_stock(c).is_some_and(|z| z > slo[2] + 0.01);
+        }
         let (lo, hi) = c.span(self.top);
         (0..3).all(|k| lo[k] < shi[k] - 1e-6 && hi[k] > slo[k] + 1e-6)
     }
@@ -1835,6 +1951,15 @@ impl Job {
             return false;
         }
         let Some((slo, shi)) = self.stock_box else { return false };
+        if c.shape.is_some() {
+            // a fixture read from a file is lowered until the stock sits on it
+            if let Some(z) = self.fixture_under_stock(&c) {
+                let c = &mut self.clamps[index];
+                c.height -= z - slo[2];
+                c.fit_shape();
+            }
+            return true;
+        }
         let (lo, hi) = c.span(self.top);
         // how far each way out is: left, right, front, back, and up
         let ways = [hi[0] - slo[0], shi[0] - lo[0], hi[1] - slo[1], shi[1] - lo[1], shi[2] - lo[2]];
@@ -1893,6 +2018,40 @@ impl Job {
         });
     }
 
+    /// How high a fixture read from a file stands anywhere under the stock, or `None` if no part of it is
+    /// under the stock at all. (Under the stock but for its very rim, by as much as the shape's heights
+    /// are fine: a pocket the stock just fits is not in its way.)
+    pub fn fixture_under_stock(&self, c: &Clamp) -> Option<f64> {
+        let (slo, shi) = self.stock_box?;
+        let in_by = c.shape.as_ref()?.cell() * 1.5;
+        c.placed(self.top)?.top_over([slo[0] + in_by, slo[1] + in_by], [shi[0] - in_by, shi[1] - in_by])
+    }
+
+    /// A fixture read from a model file: centred under the stock, and raised until the stock sits on it.
+    /// A fixture with a pocket the stock fits has the stock down in the pocket.
+    pub fn add_fixture_model(&mut self, name: &str, shape: fixture::Solid) -> usize {
+        let (slo, shi) = self.stock_box.unwrap_or(([0.0; 3], [50.0, 50.0, 0.0]));
+        let tall = (shi[2] - slo[2]).max(0.0);
+        let size = shape.size();
+        let mut c = Clamp {
+            name: if name.trim().is_empty() { format!("Fixture {}", self.clamps.iter().filter(|c| c.fixture).count() + 1) } else { name.trim().to_string() },
+            at: [(slo[0] + shi[0] - size[0]) / 2.0, (slo[1] + shi[1] - size[1]) / 2.0],
+            size: [size[0], size[1]],
+            // (its highest point at the stock's underside, to begin with)
+            height: -tall,
+            drop: tall + size[2],
+            fixture: true,
+            shape: Some(shape),
+            ..Default::default()
+        };
+        if let (Some(z), true) = (self.fixture_under_stock(&c), self.stock_box.is_some()) {
+            c.height += slo[2] - z;
+            c.fit_shape();
+        }
+        self.clamps.push(c);
+        self.clamps.len() - 1
+    }
+
     /// A fixture block beside the stock, to locate it against: a stop or a rail, standing on the same
     /// level as the stock and half as tall.
     pub fn add_fixture_block(&mut self) {
@@ -1939,6 +2098,11 @@ impl Job {
         Some(if c.vise != 0 {
             let (along, thick) = if c.left_right { (1, 0) } else { (0, 1) };
             HoldItem { name: name.into(), group: HoldItem::OWN.into(), kind: 1, size: [c.size[along], c.size[thick]], jaw: c.jaw, grip: self.vise_grip(c.vise), ledge: c.ledge, ..Default::default() }
+        } else if let Some(shape) = &c.shape {
+            // (with its zero, if the job's zero is on it)
+            let (xy, z) = self.zero_on_fixture();
+            let axes = if shape.zero.is_some() { xy as u8 + 2 * z as u8 } else { 0 };
+            HoldItem { name: name.into(), group: HoldItem::OWN.into(), kind: 2, size: c.size, height: shape.size()[2], model: shape.kept_as(), turn: shape.turn, zero: shape.zero.filter(|_| axes != 0), zero_axes: axes, stations: shape.stations.clone(), ..Default::default() }
         } else if c.fixture {
             let (lo, hi) = c.span(self.top);
             HoldItem { name: name.into(), group: HoldItem::OWN.into(), kind: 2, size: c.size, height: hi[2] - lo[2], ..Default::default() }
@@ -2004,7 +2168,182 @@ impl Job {
     }
 
     /// Take a clamp away; a vise jaw takes the other jaw of its vise with it.
+    /// Where X0 Y0 is, and where Z0 is, in words: with the fixture named, when the zero is a fixture's own.
+    pub fn zero_says(&self) -> (String, String) {
+        let fixture = self.fixture_zero().and_then(|f| self.clamps.get(f.0)).map(|c| c.name.trim().to_string()).filter(|n| !n.is_empty());
+        let on = |name: &str, on_fixture: bool| match (&fixture, on_fixture) {
+            (Some(f), true) => format!("On the fixture {}", f),
+            _ => name.to_string(),
+        };
+        (on(self.placement.origin.name(), self.placement.origin == OriginXY::Fixture), on(self.placement.zero.name(), self.placement.zero == ZeroZ::Fixture))
+    }
+
+    /// The fixture that holds the same part at more than one station, if one does.
+    pub fn stations_on(&self) -> Option<usize> {
+        if self.turn.is_some() || self.wire.is_some() || self.torch.is_some() {
+            return None;
+        }
+        self.clamps.iter().position(|c| c.shape.as_ref().is_some_and(|s| !s.stations.is_empty()))
+    }
+
+    /// Give the fixture `index` these stations after its first (how far each is from the first, across, as the
+    /// fixture now stands), and take them from any other: one fixture holds the job's parts. Says whether it could.
+    pub fn set_stations(&mut self, index: usize, across: &[[f64; 2]]) -> bool {
+        if self.clamps.get(index).is_none_or(|c| c.shape.is_none()) {
+            return false;
+        }
+        for (k, c) in self.clamps.iter_mut().enumerate() {
+            if let Some(shape) = c.shape.as_mut() {
+                if k == index {
+                    shape.set_stations_across(across);
+                } else if !across.is_empty() {
+                    shape.stations.clear();
+                }
+            }
+        }
+        true
+    }
+
+    /// Every station the same part is held at: how far each is from the first, across. The first, at 0 0,
+    /// is where the job's own zero is; a job has that one and no more unless a fixture gives it others.
+    pub fn stations(&self) -> Vec<[f64; 2]> {
+        let mut all = vec![[0.0, 0.0]];
+        if let Some(shape) = self.stations_on().and_then(|k| self.clamps[k].shape.as_ref()) {
+            all.extend(shape.stations_across());
+        }
+        all
+    }
+
+    /// The stations the program is written for, as the job now is: for each its work offset (54 to 59) and
+    /// how far it is from the first. And what is to be said of any that are left out.
+    pub fn stations_posted(&self) -> (Vec<(u32, [f64; 2])>, Vec<String>) {
+        let first = self.wcs.clamp(54, 59);
+        let all = self.stations();
+        let mut notes = Vec::new();
+        if all.len() < 2 {
+            return (vec![(first, [0.0, 0.0])], notes);
+        }
+        // (the tool upright, on a table that does not turn: the stations are side by side on it)
+        let leaning = self.ops.iter().find(|o| o.enabled && (o.tilt_a.abs() > 1e-9 || o.turn_c.abs() > 1e-9 || o.lean.abs() > 1e-9));
+        if self.rotary != RotaryAxes::None || leaning.is_some() {
+            notes.push(format!("Stations: the program is for the first station only, because {}. The same part at several stations is written for an upright tool on a fixed table", match leaning {
+                Some(op) => format!("the toolpath {} has the tool tilted", op.name),
+                None => "the job is on a rotary table".to_string(),
+            }));
+            return (vec![(first, [0.0, 0.0])], notes);
+        }
+        let moved = self.stations_by == StationsBy::Moved;
+        let fit = if moved { all.len() } else { all.len().min((59 - first) as usize + 1) };
+        if fit < all.len() {
+            notes.push(format!("Stations: only the first {} of {} are in the program, because a work offset each goes from G{} no further than G59. Choose One work offset, coordinates moved, to have them all", fit, all.len(), first));
+        }
+        if !moved {
+            // (a work offset another setup is already set to)
+            for (n, setup) in self.setups.iter().enumerate().filter(|(n, _)| *n != self.active) {
+                let other = setup.wcs.clamp(54, 59);
+                if other > first && ((other - first) as usize) < fit {
+                    notes.push(format!("Stations: station {} is on G{}, which is also the work offset of the setup {}", other - first + 1, other, if setup.name.trim().is_empty() { format!("{}", n + 1) } else { setup.name.clone() }));
+                }
+            }
+        }
+        // (two stations nearer each other than the stock is wide are not two places)
+        if let Some((lo, hi)) = self.stock_box {
+            'near: for a in 0..fit {
+                for b in a + 1..fit {
+                    if (all[a][0] - all[b][0]).abs() < hi[0] - lo[0] - 1e-6 && (all[a][1] - all[b][1]).abs() < hi[1] - lo[1] - 1e-6 {
+                        notes.push(format!("Stations: the stock at station {} and at station {} is in the same place: they are nearer each other than the stock is wide", a + 1, b + 1));
+                        break 'near;
+                    }
+                }
+            }
+        }
+        (all[..fit].iter().enumerate().map(|(k, at)| (if moved { first } else { first + k as u32 }, *at)).collect(), notes)
+    }
+
+    /// The job with what holds the stock set down again as it stands at every station after the first, seen
+    /// from the part: at each station the part is the same, and what is round it is not. A toolpath that keeps
+    /// clear of all of it keeps clear at every station.
+    pub fn held_at_every_station(&self, stations: &[(u32, [f64; 2])]) -> Job {
+        let mut all = self.clone();
+        for (k, (_, at)) in stations.iter().enumerate().skip(1) {
+            for (n, c) in self.clamps.iter().enumerate() {
+                let mut c = c.clone();
+                c.at = [c.at[0] - at[0], c.at[1] - at[1]];
+                c.name = format!("{} (as it stands at station {})", if c.name.trim().is_empty() { format!("{} {}", if c.shape.is_some() || c.fixture { "fixture" } else { "clamp" }, n + 1) } else { c.name.clone() }, k + 1);
+                // (a jaw of a vise there is a jaw of another vise)
+                if c.vise != 0 {
+                    c.vise += 1000 * k as u32;
+                }
+                all.clamps.push(c);
+            }
+        }
+        all
+    }
+
+    /// The fixture that carries a zero of its own, and where that zero is now, in the program's coordinates.
+    pub fn fixture_zero(&self) -> Option<(usize, [f64; 3])> {
+        self.clamps.iter().enumerate().find_map(|(k, c)| c.placed(self.top).and_then(|p| p.zero()).map(|z| (k, z)))
+    }
+
+    /// Whether X0 Y0, Z0 or both are on a fixture just now: which is asked of the placement, and needs a
+    /// fixture that has a zero.
+    pub fn zero_on_fixture(&self) -> (bool, bool) {
+        let has = self.fixture_zero().is_some();
+        (has && self.placement.origin == OriginXY::Fixture, has && self.placement.zero == ZeroZ::Fixture)
+    }
+
+    /// Put the zero on a fixture read from a model file, at a point given in the program's coordinates as
+    /// they now are: X0 Y0, Z0 or both. From then on it is that point of the fixture, wherever the fixture
+    /// goes; `place` moves the part to suit. Says whether there was such a fixture.
+    pub fn set_zero_on_fixture(&mut self, index: usize, at: [f64; 3], xy: bool, z: bool) -> bool {
+        let top = self.top;
+        match self.clamps.get(index).and_then(|c| c.placed(top)).map(|p| p.own3(at)) {
+            Some(own) => self.give_fixture_zero(index, own, xy, z),
+            None => false,
+        }
+    }
+
+    /// The same, with the point given on the fixture's own model: what a fixture kept with its zero brings.
+    pub fn give_fixture_zero(&mut self, index: usize, own: [f64; 3], xy: bool, z: bool) -> bool {
+        if !(xy || z) || self.clamps.get(index).is_none_or(|c| c.shape.is_none()) {
+            return false;
+        }
+        // one fixture carries the zero. What another carried and is not being set now stays where it is,
+        // as a picked point
+        if let Some((_, p)) = self.fixture_zero().filter(|f| f.0 != index) {
+            let (on_xy, on_z) = self.zero_on_fixture();
+            if (on_xy && !xy) || (on_z && !z) {
+                self.zero_at(p, on_xy && !xy, on_z && !z);
+            }
+        }
+        for (k, c) in self.clamps.iter_mut().enumerate() {
+            if let (true, Some(s)) = (k != index, c.shape.as_mut()) {
+                s.zero = None;
+            }
+        }
+        let Some(shape) = self.clamps[index].shape.as_mut() else { return false };
+        let mut zero = shape.zero.unwrap_or(own);
+        if xy {
+            (zero[0], zero[1]) = (own[0], own[1]);
+            self.placement.origin = OriginXY::Fixture;
+        }
+        if z {
+            zero[2] = own[2];
+            self.placement.zero = ZeroZ::Fixture;
+        }
+        shape.zero = Some(zero);
+        true
+    }
+
     pub fn remove_clamp(&mut self, index: usize) {
+        // (a fixture that carries the zero does not take it away with it: the zero stays where it is, as a
+        // picked point)
+        if let Some((_, p)) = self.fixture_zero().filter(|f| f.0 == index) {
+            let (xy, z) = self.zero_on_fixture();
+            if xy || z {
+                self.zero_at(p, xy, z);
+            }
+        }
         match self.clamps.get(index).map(|c| c.vise) {
             Some(0) => {
                 self.clamps.remove(index);
@@ -2440,6 +2779,17 @@ impl Job {
             (a, b)
         };
         let ((plo, phi), (slo, shi)) = (turned(plo, phi), turned(slo, shi));
+        // ---- a zero that is a fixture's own: where that point of the fixture is, before the part is moved.
+        // The fixture keeps its place against the middle of the stock across, and against its top up and down ----
+        let middle = [(slo[0] + shi[0]) / 2.0, (slo[1] + shi[1]) / 2.0];
+        let held = if self.held_unknown { None } else { self.held_at.or(self.stock_box.map(|(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0])) };
+        let on_fixture = self.clamps.iter().find_map(|c| {
+            let off = c.shape.as_ref()?.zero_from_corner()?;
+            let held = held.unwrap_or(middle);
+            Some([middle[0] + c.at[0] - held[0] + off[0], middle[1] + c.at[1] - held[1] + off[1], shi[2] - c.drop.max(0.0) + off[2]])
+        });
+        // (asked for on a fixture when no fixture has a zero: the part stays where it last was)
+        let last = self.placed_full.map_or([0.0; 3], |p| p.1);
         // ---- and moved so the origin is where it was asked for ----------------------------
         let t = [
             match self.placement.origin {
@@ -2452,6 +2802,7 @@ impl Job {
                     let q = rot(self.placement.picked_xy);
                     [-q[0], -q[1]]
                 }
+                OriginXY::Fixture => on_fixture.map_or([last[0], last[1]], |p| [-p[0], -p[1]]),
             },
             [match self.placement.zero {
                 ZeroZ::AsDrawn => 0.0,
@@ -2460,6 +2811,7 @@ impl Job {
                 ZeroZ::PartBottom => -plo[2],
                 ZeroZ::PartCentre => -(plo[2] + phi[2]) / 2.0,
                 ZeroZ::Picked => -rot(self.placement.picked_z)[2],
+                ZeroZ::Fixture => on_fixture.map_or(last[2], |p| -p[2]),
             }, 0.0],
         ];
         let t = [t[0][0], t[0][1], t[1][0]];
@@ -2511,6 +2863,19 @@ impl Job {
         self.geometry = g;
         self.stock_box = Some((slo, shi));
         self.top = shi[2];
+        // ---- what holds the stock goes with it, across, by as far as the middle of the stock has gone. (Up
+        // and down it is measured from the top of the stock already) ----
+        let now = [(slo[0] + shi[0]) / 2.0, (slo[1] + shi[1]) / 2.0];
+        if let Some(was) = held {
+            let by = [now[0] - was[0], now[1] - was[1]];
+            if by[0].abs() > 1e-9 || by[1].abs() > 1e-9 {
+                for c in &mut self.clamps {
+                    c.at = [c.at[0] + by[0], c.at[1] + by[1]];
+                }
+            }
+        }
+        self.held_at = Some(now);
+        self.held_unknown = false;
         // outlines traced from another side are different outlines: picks made before no longer point at them
         let key = (up, if upright { 0 } else { (self.placement.turn * 1000.0).round() as i64 });
         if has_model && self.traced.is_some_and(|k| k != key) {
@@ -5961,6 +6326,22 @@ pub fn post(job: &Job) -> Posted {
     let mut notes = Vec::new();
     let ops: Vec<(usize, &Op)> = job.ops.iter().enumerate().filter(|(_, op)| op.enabled).collect();
     let mut summary: Vec<Option<(f64, usize)>> = vec![None; job.ops.len()];
+    // ---- the same part at more than one station of a fixture: the program is written for the first, with
+    // marks in it, and written out for them all at the end (see `stations`) ----
+    let (stations, said) = job.stations_posted();
+    notes.extend(said);
+    let many = stations.len() > 1;
+    let moved = job.stations_by == StationsBy::Moved;
+    // (what holds the stock, as it stands at every station: each toolpath is kept clear of all of it)
+    let held_everywhere;
+    let held: &Job = if many {
+        held_everywhere = job.held_at_every_station(&stations);
+        &held_everywhere
+    } else {
+        job
+    };
+    // (a toolpath being written that has not been closed yet)
+    let mut open = false;
     o.push_str("%\n");
     o.push_str(&format!("O{:04} ({})\n", job.program, plain(&job.name)));
     o.push_str("( PROGRAMMED WITH BICAM )\n");
@@ -6001,6 +6382,11 @@ pub fn post(job: &Job) -> Posted {
         o.push_str("G91 G28 Z0.\nG90\n");
     };
     for (index, op) in &ops {
+        if open {
+            o.push_str(stations::CLOSE);
+            o.push('\n');
+            open = false;
+        }
         let lines_before = o.lines().count();
         if op.kind == OpKind::ToolSet {
             // ---- the table's tool setter: each tool called and measured, the spindle left stopped ----
@@ -6049,6 +6435,10 @@ pub fn post(job: &Job) -> Posted {
             o.push_str("G91 G28 Z0.\nG90\n");
             in_spindle = None;
             summary[*index] = Some((0.0, o.lines().count() - lines_before));
+            if many {
+                o.push_str(stations::NO_TOOL);
+                o.push('\n');
+            }
             continue;
         }
         if op.kind == OpKind::Probe {
@@ -6060,6 +6450,9 @@ pub fn post(job: &Job) -> Posted {
             match probe::lines(op, job, clear) {
                 Ok((lines, went, said)) => {
                     notes.extend(said.into_iter().map(|n| format!("{}: {}", op.name, n)));
+                    if many {
+                        notes.push(format!("{}: probing is done at the first station only", op.name));
+                    }
                     o.push_str(&format!("( {} )\n", plain(&op.name)));
                     let first = went[0];
                     if in_spindle != Some(op.tool) {
@@ -6083,6 +6476,9 @@ pub fn post(job: &Job) -> Posted {
                         }
                     }
                     summary[*index] = Some((0.0, o.lines().count() - lines_before));
+                    if many {
+                        o.push_str(&format!("{}{})\n", stations::TOOL, op.tool));
+                    }
                 }
                 Err(why) => notes.push(format!("{}: {}", op.name, why)),
             }
@@ -6091,7 +6487,7 @@ pub fn post(job: &Job) -> Posted {
         let mut plan = plan_oriented(op, job, cut_so_far.as_ref());
         // ---- collisions avoided: where the cutter would meet what holds the stock, it lifts over it ----
         if job.collide.on && job.collide.avoid {
-            for (name, places) in collide::avoid(&mut plan, op, job) {
+            for (name, places) in collide::avoid(&mut plan, op, held) {
                 notes.push(format!("{}: lifts over {} in {} place{}, to keep clear of it: the stock there is left uncut", op.name, name, places, if places == 1 { "" } else { "s" }));
             }
         }
@@ -6237,10 +6633,46 @@ pub fn post(job: &Job) -> Posted {
         // (a toolpath that would is not posted at all: the tool is never sent into a clamp or a vise jaw)
         let r = op.diameter / 2.0;
         let mut hits: Vec<String> = Vec::new();
-        for (n, clamp) in job.clamps.iter().enumerate() {
+        // (the tool standing straight up: leaning, it is checked against a fixture's box, as for any other)
+        let upright = op.tilt_a.abs() < 1e-9 && op.turn_c.abs() < 1e-9 && op.lean.abs() < 1e-9;
+        for (n, clamp) in held.clamps.iter().enumerate() {
             // the cutter keeps the distance asked for from it, to the side and above. (A fixture the stock sits
             // on is the one thing not kept off from above: a cut through the stock comes down to its surface)
             let keep = job.hold_clear.max(0.0);
+            if let (Some(shape), true) = (clamp.placed(job.top), upright) {
+                // ---- a fixture read from a model file: by its true shape, seen from above. The tool may
+                // come down to its surface anywhere, and go where it is not; only into it is it stopped ----
+                let (blo, bhi) = clamp.span(job.top);
+                let step = clamp.shape.as_ref().map_or(0.5, |s| s.cell()).max(0.1);
+                let wide = r + keep;
+                let into = |x: f64, y: f64, z: f64| z < bhi[2] - 0.01 && x > blo[0] - wide && x < bhi[0] + wide && y > blo[1] - wide && y < bhi[1] + wide && z < shape.floor(x, y, wide) - 0.01;
+                // (along a move, a look every so often: as often as the shape's heights are fine)
+                let along = |a: [f64; 3], b: [f64; 3]| {
+                    if a[2].min(b[2]) >= bhi[2] - 0.01 || a[0].min(b[0]) > bhi[0] + wide || a[0].max(b[0]) < blo[0] - wide || a[1].min(b[1]) > bhi[1] + wide || a[1].max(b[1]) < blo[1] - wide {
+                        return false;
+                    }
+                    let n = ((((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt() / step).ceil() as usize).clamp(1, 100_000);
+                    (0..=n).any(|k| {
+                        let t = k as f64 / n as f64;
+                        into(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t)
+                    })
+                };
+                let deepest = job.top - op.depth.max(0.0);
+                let flat = plan.paths.iter().any(|p| {
+                    let k = p.pts.len();
+                    let last = if p.closed { k } else { k.saturating_sub(1) };
+                    (0..last).any(|i| along([p.pts[i][0], p.pts[i][1], deepest], [p.pts[(i + 1) % k][0], p.pts[(i + 1) % k][1], deepest]))
+                });
+                let deep = plan.paths3.iter().any(|p| p.windows(2).any(|w| along(w[0], w[1])));
+                let hole = plan.holes.iter().any(|h| into(h[0], h[1], deepest));
+                if flat || deep || hole {
+                    let name = if clamp.name.trim().is_empty() { format!("fixture {}", n + 1) } else { clamp.name.clone() };
+                    if !hits.contains(&name) {
+                        hits.push(name);
+                    }
+                }
+                continue;
+            }
             let (lo, hi) = ([clamp.at[0] - r - keep, clamp.at[1] - r - keep], [clamp.at[0] + clamp.size[0] + r + keep, clamp.at[1] + clamp.size[1] + r + keep]);
             // a 3D pass may go over a clamp, if it is high enough there; and a flat one passes over a vise jaw
             // whose top is below the deepest the toolpath cuts
@@ -6266,9 +6698,23 @@ pub fn post(job: &Job) -> Posted {
         }
         let first = plan.holes.first().copied().or_else(|| plan.paths.first().and_then(|p| p.pts.first().copied())).or_else(|| plan.paths3.first().and_then(|p| p.first().map(|q| [q[0], q[1]]))).unwrap_or([0.0, 0.0]);
         let tcp = job.rotary == RotaryAxes::Five;
+        if many {
+            o.push_str(&format!("{}{})\n", stations::OPEN, op.tool));
+            open = true;
+        }
         if job.post.info { o.push_str(&output::info_toolpath(job, op, *index + 1)); }
         o.push_str(&format!("( {} )\n", plain(&op.name)));
-        if in_spindle != Some(op.tool) {
+        if many {
+            // (how the tool gets to the toolpath's first point, written both ways: with the tool called, and with
+            // it in the spindle already. Which it is at each station is known when the stations are written out)
+            let wcs = job.wcs.clamp(54, 59);
+            o.push_str(&format!("{}\nT{} M6\n", stations::WITH_TOOL, op.tool));
+            o.push_str(&format!("G0 G90 G{} X{} Y{} S{:.0} M3\n", wcs, num(first[0]), num(first[1]), op.rpm.max(1.0)));
+            o.push_str(&format!("G43 H{} Z{}{}\n", op.tool, num(clear), if job.coolant { " M8" } else { "" }));
+            // (with a work offset each, the offset is said every time: the tool may come from another station)
+            o.push_str(&format!("{}\nS{:.0} M3\nG0 {}X{} Y{}\n{}\n", stations::SAME_TOOL, op.rpm.max(1.0), if moved { String::new() } else { format!("G{} ", wcs) }, num(first[0]), num(first[1]), stations::MOVES));
+            in_spindle = Some(op.tool);
+        } else if in_spindle != Some(op.tool) {
             if in_spindle.is_some() {
                 leave_tool(&mut o);
             }
@@ -6696,7 +7142,30 @@ pub fn post(job: &Job) -> Posted {
             * plan.depths.len() as f64;
         summary[*index] = Some((length + length3, o.lines().count() - lines_before));
     }
-    if in_spindle.is_some() {
+    if open {
+        o.push_str(stations::CLOSE);
+        o.push('\n');
+    }
+    if many {
+        // (every toolpath is made at every station: so far along, and near enough so many lines. The marks, and
+        // one of the two ways to the first point, are not lines of the program)
+        for (k, done) in summary.iter_mut().enumerate() {
+            if let (Some((length, lines)), false) = (done.as_mut(), matches!(job.ops[k].kind, OpKind::ToolSet | OpKind::Probe)) {
+                *length *= stations.len() as f64;
+                *lines = lines.saturating_sub(6) * stations.len();
+            }
+        }
+        // (the tool is put away when the last station is done: see `stations::expand`)
+        o.push_str(stations::END);
+        o.push('\n');
+        // the stations are side by side on the table: the tool goes as far as the farthest of them
+        if reach.0[0] <= reach.1[0] {
+            for a in 0..2 {
+                reach.0[a] += stations.iter().map(|s| s.1[a]).fold(0.0, f64::min);
+                reach.1[a] += stations.iter().map(|s| s.1[a]).fold(0.0, f64::max);
+            }
+        }
+    } else if in_spindle.is_some() {
         if job.rotary != RotaryAxes::None {
             // everything square again before going home
             o.push_str(&format!("G0 Z{}\nG0 A0.{}\n", num(safe_turn), if job.rotary == RotaryAxes::Five { " C0." } else { "" }));
@@ -6716,11 +7185,26 @@ pub fn post(job: &Job) -> Posted {
         }
     }
     o.push_str("M30\n%\n");
+    let leave = {
+        let mut l = String::new();
+        leave_tool(&mut l);
+        l
+    };
+    let spec = stations::Spec { stations: &stations, moved, by_part: job.stations_order == StationsOrder::ByPart, leave: &leave };
     // ---- the spindle head, taken through the program ---------------------------------------
     // (a toolpath with the tool leaning keeps no reach of its own: the program is followed all the same)
     if job.machine.on && (job.machine.head_on || job.machine.vice) && (reach.0[0] <= reach.1[0] || job.rotary != RotaryAxes::None) {
         // (on a rotary setup the height the part turns at is the one that counts as going home)
-        notes.extend(machine::check(job, &o, if job.rotary == RotaryAxes::None { reach.1[2] } else { safe_turn.max(reach.1[2]) - 1e-3 }, model_map.as_ref()));
+        // (with stations: through the program as it goes on the table, every station where it is, whichever way
+        // the program gets to them)
+        let on_the_table;
+        let followed: &str = if many {
+            on_the_table = stations::expand(&o, &stations::Spec { moved: true, ..spec });
+            &on_the_table
+        } else {
+            &o
+        };
+        notes.extend(machine::check(job, followed, if job.rotary == RotaryAxes::None { reach.1[2] } else { safe_turn.max(reach.1[2]) - 1e-3 }, model_map.as_ref()));
     }
     if job.post.control == output::Control::Grbl && ops.iter().any(|(_, op)| op.kind == OpKind::Contour && op.comp != CutComp::Computed && op.side != Side::On && op.chamfer <= 1e-6 && op.tabs == 0) {
         notes.push("Grbl has no cutter compensation (G41): set the Contour's Tool radius to In the program".into());
@@ -6740,12 +7224,18 @@ pub fn post(job: &Job) -> Posted {
         }
     }
     // ---- moves cut more than once, written once and called -----------------------------------
-    if job.post.subs {
+    if job.post.subs && many && moved {
+        notes.push("Sub-programs are not written while the stations are reached by moving the coordinates: each part's moves are its own. With a work offset each they are".into());
+    } else if job.post.subs {
         if matches!(job.post.control, output::Control::Fanuc | output::Control::Mach) {
             o = subs::factor(&o, (job.program + 1).min(9000), 4).0;
         } else {
             notes.push(format!("Sub-programs are written for Fanuc, Haas and Mach controls only: {} gets the program in full", job.post.control.name()));
         }
+    }
+    // ---- and the whole of it again at every station ------------------------------------------
+    if many {
+        o = stations::expand(&o, &spec);
     }
     Posted { text: output::finish(&o, job), notes, summary, gain }
 }

@@ -218,7 +218,7 @@ fn damaged_bytes(bytes: &[u8], rng: &mut Rng) -> Vec<u8> {
     b
 }
 
-const PROGRAMS: [(&str, &str); 18] = [
+const PROGRAMS: [(&str, &str); 23] = [
     ("mill", include_str!("../samples/mill.nc")),
     ("mastercam", include_str!("../samples/mastercam.nc")),
     ("recreate_example", include_str!("../samples/recreate_example.nc")),
@@ -228,8 +228,13 @@ const PROGRAMS: [(&str, &str); 18] = [
     ("offsets_mill", include_str!("../samples/offsets_mill.nc")),
     ("pallets", include_str!("../samples/pallets.nc")),
     ("grbl", include_str!("../samples/grbl.nc")),
+    ("inch_no_units", include_str!("../samples/inch_no_units.nc")),
     ("lathe", include_str!("../samples/lathe.nc")),
     ("lathe_wrong_order", include_str!("../samples/lathe_wrong_order.nc")),
+    ("swiss_pin", include_str!("../samples/swiss_pin.nc")),
+    ("swiss_long_shaft", include_str!("../samples/swiss_long_shaft.nc")),
+    ("swiss_two_channels", include_str!("../samples/swiss_two_channels.nc")),
+    ("citizen_m32_pin", include_str!("../samples/citizen_m32_pin.nc")),
     ("mill_turn", include_str!("../samples/mill_turn.nc")),
     ("offsets_lathe", include_str!("../samples/offsets_lathe.nc")),
     ("wire_punch", include_str!("../samples/wire_punch.nc")),
@@ -318,6 +323,12 @@ fn damaged_programs_do_no_harm() {
             faults.run("mirror", &show, || tf::geometry_in(&text, tf::Geometry::Mirror(0), printer, Some(0)));
             faults.run("feed", &show, || tf::scale_feed(&text, 0.5, printer));
             faults.run("units", &show, || tf::convert_units(&text, false, printer));
+            // the units read from the program, said in it, and the program rewritten in each
+            let kind = if printer { bicam::gcode::units::Kind::Printer } else if dialect.is_lathe() { bicam::gcode::units::Kind::Lathe } else { bicam::gcode::units::Kind::Mill };
+            faults.run("units read", &show, || bicam::gcode::units::detect(&text, kind).says());
+            faults.run("units said", &show, || bicam::gcode::units::state(&text, false));
+            faults.run("to millimetres", &show, || bicam::gcode::units::convert(&text, true, kind));
+            faults.run("to inches", &show, || bicam::gcode::units::convert(&text, false, kind));
             faults.run("pallets", &show, || tf::restate_pallets(&text));
             faults.run("note", &show, || tf::add_note(&text, "TRIED", printer));
             // what the CAM layout does on opening it

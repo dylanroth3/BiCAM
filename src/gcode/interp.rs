@@ -36,6 +36,9 @@ pub struct Segment {
     /// How the tool is cutting: [`MODE_MILL`], or on a lathe one of
     /// [`MODE_TURN`], [`MODE_LIVE_AXIAL`], [`MODE_LIVE_RADIAL`].
     pub mode: u8,
+    /// On a lathe: the part is at the sub-spindle during the move, held by its front, and the tool works on
+    /// its back. The move is laid out where it happens on the part.
+    pub back: bool,
 }
 
 /// A rotating tool, pointing along the (possibly tilted) Z axis.
@@ -117,6 +120,12 @@ pub struct Stats {
     /// The program was read as a lathe program: segments are laid out with the
     /// spindle axis along world X and the radius along world Z.
     pub lathe: bool,
+    /// A lathe program for a sliding headstock (Swiss type): its Z feeds the bar out, so the part lies along
+    /// Z+ from its front face. Said by the program in a remark, or read from which way its cuts go.
+    pub sliding: bool,
+    /// A lathe program that works on the back of the part at a sub-spindle: where the back face is along
+    /// the part, as the view has it (the front face is 0, the part lies on the minus side), the last it was said.
+    pub back_face: Option<f64>,
     /// A lathe program that also mills or drills with driven tools.
     pub live_tooling: bool,
     /// The lathe's Y axis is used.
@@ -357,6 +366,7 @@ impl<'a> Machine<'a> {
             rot_from: rot_from.map(|v| v as f32),
             rot_to: rot_to.map(|v| v as f32),
             mode: MODE_MILL,
+            back: false,
         });
     }
 

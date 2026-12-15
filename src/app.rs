@@ -523,7 +523,12 @@ impl CamState {
                 let turn = self.kept_turn.take().unwrap_or_else(|| {
                     let mut t = bicam::cam::turn::TurnJob::default();
                     // from the drawing or model as it came in, not as placed for milling
-                    t.rebuild(&job.lathe_source());
+                    let source = job.lathe_source();
+                    // (a model that is round about Y or Z lies along that axis: it is not spun about X)
+                    if let Some(axis) = source.model.as_ref().and_then(bicam::cam::turn::round_about) {
+                        t.axis = axis;
+                    }
+                    t.rebuild(&source);
                     t
                 });
                 self.job.turn = Some(turn);
@@ -1098,6 +1103,8 @@ pub struct Shot {
     sim: Option<f64>,
     /// The cut stock is shown as a solid.
     solid: bool,
+    /// The Tool library window is open in the picture.
+    library: bool,
     /// When the first frame was drawn, and whether the picture has been asked for.
     since: Option<f64>,
     asked: bool,
@@ -1108,8 +1115,8 @@ impl Shot {
     /// checked and the cut stock worked out over its first frames.
     const WAIT: f64 = 1.5;
 
-    pub fn new(to: PathBuf, layout: Option<Layout>, sim: Option<f64>, solid: bool) -> Self {
-        Self { to, layout, sim, solid, since: None, asked: false }
+    pub fn new(to: PathBuf, layout: Option<Layout>, sim: Option<f64>, solid: bool, library: bool) -> Self {
+        Self { to, layout, sim, solid, library, since: None, asked: false }
     }
 }
 
@@ -1161,6 +1168,9 @@ impl App {
         }
         if let (true, Some(doc)) = (shot.solid, self.docs.get_mut(self.active)) {
             doc.preview.solid = true;
+        }
+        if shot.library {
+            self.library_open = true;
         }
         if let (Some(t), Some(doc)) = (shot.sim, self.docs.get_mut(self.active)) {
             doc.preview.sim_t = t;
@@ -3140,6 +3150,7 @@ impl App {
             doc.analysis.count(Severity::Info),
         );
         let theme = crate::theme::Theme::new(self.settings.dark);
+        let mut open_tools = false;
         ui.horizontal(|ui| {
             // the bar is small and quiet: it is there to be glanced at
             ui.spacing_mut().item_spacing.x = 7.0;
@@ -3193,6 +3204,22 @@ impl App {
             } else {
                 ui.label(run_time);
             }
+            // the program's tools: how many there are, and a click for the list of them over the viewer
+            let n_tools = doc.analysis.stats.tools.len();
+            if n_tools > 0 {
+                dot(ui);
+                let dialect = self.settings.dialect;
+                let colour = ui.visuals().text_color();
+                let said = ui
+                    .add(egui::Button::new(RichText::new(format!("{} tool{}", n_tools, if n_tools == 1 { "" } else { "s" })).color(colour)).frame(false))
+                    .on_hover_ui(|ui| {
+                        Self::overview_tip(ui, &doc.analysis, dialect);
+                        ui.weak("Click for the list of tools");
+                    });
+                if said.clicked() {
+                    open_tools = true;
+                }
+            }
             dot(ui);
             ui.label(self.settings.dialect.name());
             if let Some(units) = &units {
@@ -3218,6 +3245,11 @@ impl App {
                 ui.weak(msg);
             }
         });
+        if open_tools {
+            // (the list opens under the viewer's row of buttons, so the viewer has to be showing)
+            self.settings.show_preview = true;
+            self.docs[self.active].preview.open_tools();
+        }
     }
 
     fn bottom_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, show_tabs: bool) {
@@ -5964,6 +5996,11 @@ impl App {
         if let Some(doc) = self.docs.get_mut(self.active) {
             doc.preview.sim_t = seconds;
         }
+    }
+
+    /// Whether the viewer's list of the program's tools is open.
+    pub(crate) fn walk_tools_open(&self) -> bool {
+        self.docs.get(self.active).is_some_and(|d| d.preview.tools_open())
     }
 
     /// The lathe tool the viewer last drew, and which way along the spindle it pointed.
@@ -12437,7 +12474,7 @@ impl App {
                                 _ => "from here on, no steady".to_string(),
                             })
                         } else {
-                            let collides = state.scan.hits.iter().filter(|h| h.toolpath == op.name).count();
+                            let collides = state.scan.hits.iter().filter(|h| h.op.map_or(h.toolpath == op.name, |at| at == k)).count();
                             let (dot, says) = match summary {
                                 Some(_) if collides > 0 => (egui::Color32::from_rgb(232, 72, 72), format!("{} COLLISION{}: see Collisions", collides, if collides == 1 { "" } else { "S" })),
                                 Some((mm, lines)) if mm >= 1000.0 => (TREE_GOOD, format!("{:.2} m of cut, {} lines", mm / 1000.0, lines)),

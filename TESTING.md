@@ -703,6 +703,21 @@ through before running one: the changes of station above all.
 - [ ] **Boring bars:** play a turning program of your own that bores, with the tool named in a remark (as in `(T0606 16MM BORING BAR)`). The bar should lie along the spindle inside the bore with its insert turned outwards. A tool with ID in its name (ID GROOVE, ID THREAD) should be drawn the same way with a blade or a pointed insert. Note any tool that is drawn the wrong way round or the wrong kind, with what the program calls it.
 - [ ] **The bar's size:** open `samples/citizen_m32_pin.nc` in the Machinist layout with Solid on. The note over the picture should say the bar is 10 mm, and nothing about rapid moves cutting into the bar; it used to say 38 mm.
 
+## 0h. Which way round a lathe part is modelled (new 2026-12-15)
+
+- [ ] **A program from the sliding-headstock lathe:** open a program that runs on the Citizen, or one typed in its style (face at Z0, turning towards Z+, cut-off at the far end), in the Machinist layout with Solid on. The end of the viewer row should say "Lathe, sliding headstock (Z+ feeds the bar out)", the front face should be at Z0 with the bar running back from it, and nothing should say rapid moves cut into the bar. Note any program that is modelled the wrong way round.
+- [ ] **A fixed-headstock program:** open `samples/lathe.nc`. The row should say "Lathe" only, with the chuck at the minus end as before.
+- [ ] **A turned part's model along Z:** in the CAM layout, import a STEP or STL of a turned part that was drawn along Z (or Y), and switch the job to Lathe. Under Stock, Turns about should already be on that axis, and the bar should lie along the part. `samples/camshaft.stl` lies along X and should stay on X.
+
+## 0i. A program that hands the part to the sub-spindle (new 2026-12-15)
+
+- [ ] **No false alarms:** open `samples/citizen_m32_pin.nc` in the CAM layout. The toolbar should say "No problems" and the status bar "0 errors, 0 warnings". Before, it showed 6 errors and 2 warnings. Collisions in the tree should read "none found", and its window should list "Work on the sub-spindle, after the part is handed over" under what was not checked.
+- [ ] **The list:** 14 toolpaths, with Sub-spindle pick up before Part off, Sub-spindle take over after it, then Face and Drill, then Back to main spindle. The drill should be T32, a 4MM DRILL, 12 deep.
+- [ ] **The model:** a stepped pin 80 mm long (about 6, 8 and 10 mm in diameter), not a thin 4 mm rod. Stock should read "10 mm bar, part 80.0 mm long".
+- [ ] **Posted again:** press Post from the job. The last channel (`$3`) should be the same as in the sample, but for the numbers in the TOOLPATH lines.
+- [ ] **The same on `samples/swiss_two_channels.nc`**, whose sub-spindle work is in `$2`.
+- [ ] **A real collision is still found:** make a copy of `swiss_two_channels.nc`, add the lines `G0 Z70.` and `G0 X6.` after the `G0 Z39.5 M8` line of its third ROUGH TURN, and open the copy in the CAM layout. One collision should show, on the third Rough turn (toolpath 7), not the first.
+
 ## 0f. The new look (new 2026-12-13)
 
 The colours, the toolbar icons, the simulation bar and the status bar are in
@@ -727,9 +742,15 @@ tests and in pictures of the window; not used by hand. Open
       port in the send window: it should turn green and say CONNECTED. This
       state has not been seen, even in a picture.
 - [ ] **Viewer buttons**: 3D, Top, Front, Side and **Fit to View** in one
-      frame; Path, Rapids, Grid and Solid in the next. **More** has Tool and,
-      with Solid on, Tool colours, Smooth, Stock and Tools. A panel opened
-      from More has a button beside More to close it.
+      frame; Path, Rapids, Grid, Tool and Solid in the next, then **Tools (n)**
+      and, with Solid on, Stock. **More** has, with Solid on, Tool colours and
+      Smooth.
+- [ ] **The tool list** (changed 2026-12-15): click **Tools (n)** in the
+      viewer's row with Solid off, in each layout. The list of the program's
+      tools should open under the row, each with its description, size and
+      type and a library tool to pick. It should stay open when Solid is
+      turned on and off. In the Machinist layout the status bar says how many
+      tools there are, and a click on that opens the same list.
 - [ ] **View cube**: it turns as the view is turned. Click TOP, FRONT and a
       side face: the view looks straight at the part from there.
 - [ ] **Legend**: the grid's spacing and the mouse hints are on a card at the

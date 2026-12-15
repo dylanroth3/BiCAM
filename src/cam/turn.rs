@@ -1004,6 +1004,72 @@ impl Default for TurnJob {
 /// and across a triangle longer than two stations a point every two stations or so. They are handed over one
 /// at a time and not kept, since a fine model has tens of millions of them. Without `radii` the distance is
 /// not worked out (it is given as 0), for a caller that wants only how far along the part goes.
+/// The axis a model is round about, where it is clearly rounder about one than about the other two: 0 X, 1 Y,
+/// 2 Z. A turned part drawn in another program most often lies along Z, and a lathe job that spun it about X
+/// would model the bar across it.
+///
+/// The model is cut into slices along each axis in turn. Seen along the axis it turns about, every slice of a
+/// turned part reaches as far from the middle in one direction as in any other; seen along another axis a slice
+/// is as long one way as the part and as wide the other way as its diameter.
+pub fn round_about(m: &super::mesh::Mesh) -> Option<usize> {
+    const SLICES: usize = 32;
+    const SECTORS: usize = 8;
+    let (lo, hi) = m.bounds()?;
+    let size = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
+    if size <= 0.0 {
+        return None;
+    }
+    let step = size / 96.0;
+    let mut score = [1.0f64; 3];
+    for a in 0..3 {
+        let (p, q) = [(1, 2), (0, 2), (0, 1)][a];
+        let mid = [(lo[p] + hi[p]) / 2.0, (lo[q] + hi[q]) / 2.0];
+        let long = (hi[a] - lo[a]).max(1e-9);
+        // how far the model reaches from the middle, in each slice and in each eighth of a turn about the axis
+        let mut far = vec![[0.0f64; SECTORS]; SLICES];
+        let mut put = |c: [f64; 3]| {
+            let slice = (((c[a] - lo[a]) / long * SLICES as f64) as usize).min(SLICES - 1);
+            let (u, v) = (c[p] - mid[0], c[q] - mid[1]);
+            let r = u.hypot(v);
+            let turn = (v.atan2(u) / std::f64::consts::TAU + 1.0 + 0.5 / SECTORS as f64).fract();
+            let sector = ((turn * SECTORS as f64) as usize).min(SECTORS - 1);
+            if r > far[slice][sector] {
+                far[slice][sector] = r;
+            }
+        };
+        for t in &m.tris {
+            let c = t.map(|c| [c[0] as f64, c[1] as f64, c[2] as f64]);
+            let edge = (0..3).map(|k| (0..3).map(|x| (c[k][x] - c[(k + 1) % 3][x]).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max);
+            // (a big flat triangle is walked across, so that a face with few corners still fills its slices)
+            let n = ((edge / step).ceil() as usize).clamp(1, 48);
+            for i in 0..=n {
+                for j in 0..=(n - i) {
+                    let (wa, wb) = (i as f64 / n as f64, j as f64 / n as f64);
+                    let wc = 1.0 - wa - wb;
+                    put([0, 1, 2].map(|x| c[0][x] * wa + c[1][x] * wb + c[2][x] * wc));
+                }
+            }
+        }
+        let (mut out_of_round, mut weight, mut slices) = (0.0, 0.0, 0);
+        for s in &far {
+            let (least, most) = s.iter().fold((f64::MAX, 0.0f64), |(l, h), r| (l.min(*r), h.max(*r)));
+            if most <= size * 1e-4 {
+                continue;
+            }
+            // (a direction nothing reaches in counts as a radius of nought: the slice is not round there)
+            out_of_round += most - least;
+            weight += most;
+            slices += 1;
+        }
+        if slices >= 3 && weight > 0.0 {
+            score[a] = out_of_round / weight;
+        }
+    }
+    let mut order = [0, 1, 2];
+    order.sort_by(|x, y| score[*x].total_cmp(&score[*y]));
+    (score[order[0]] < 0.2 && score[order[1]] - score[order[0]] > 0.05).then_some(order[0])
+}
+
 fn dotted(m: &super::mesh::Mesh, axis: usize, mid: [f64; 2], radii: bool, mut f: impl FnMut([f64; 2])) {
     let ax = axis.min(2);
     let (p, q) = [(1, 2), (0, 2), (0, 1)][ax];
@@ -5343,6 +5409,57 @@ mod tests {
         t.rebuild(&g);
         assert!((t.length() - 40.0).abs() < 0.06);
         assert!((t.radius(-20.0) - 200f64.sqrt()).abs() < 0.01, "{}", t.radius(-20.0));
+    }
+
+    /// A model of a turned part is spun about the axis it is round about, whichever that is: a shaft drawn
+    /// along Z is not modelled as a bar across it. Where no axis stands out, nothing is chosen.
+    #[test]
+    fn a_model_turns_about_the_axis_it_is_round_about() {
+        // a stepped shaft along `axis`: 20 dia for 30, then 12 dia for 50, in 24 flats, with its ends closed
+        let shaft = |axis: usize, sides: usize| {
+            let mut m = mesh::Mesh::default();
+            let at = |z: f64, r: f64, k: usize| {
+                let a = k as f64 / sides as f64 * std::f64::consts::TAU;
+                let (u, v) = (r * a.cos(), r * a.sin());
+                let p = match axis {
+                    0 => [z, u, v],
+                    1 => [v, z, u],
+                    _ => [u, v, z],
+                };
+                p.map(|x| x as f32)
+            };
+            let rings = [(0.0, 0.0), (0.0, 10.0), (30.0, 10.0), (30.0, 6.0), (80.0, 6.0), (80.0, 0.0)];
+            for w in rings.windows(2) {
+                for k in 0..sides {
+                    let (a, b, c, d) = (at(w[0].0, w[0].1, k), at(w[0].0, w[0].1, k + 1), at(w[1].0, w[1].1, k + 1), at(w[1].0, w[1].1, k));
+                    m.tris.push([a, b, c]);
+                    m.tris.push([a, c, d]);
+                }
+            }
+            m
+        };
+        for axis in 0..3 {
+            assert_eq!(round_about(&shaft(axis, 24)), Some(axis), "a shaft along axis {axis}");
+            // hexagon bar is round enough to be told by
+            assert_eq!(round_about(&shaft(axis, 6)), Some(axis), "a hexagon shaft along axis {axis}");
+        }
+        // a job made from a shaft along Z turns about Z, and is as long as the shaft
+        let mut t = TurnJob::default();
+        let g = Geometry { model: Some(shaft(2, 24)), ..Default::default() };
+        t.axis = round_about(g.model.as_ref().unwrap()).unwrap();
+        t.rebuild(&g);
+        assert!((t.length() - 80.0).abs() < 0.06, "{}", t.length());
+        // a block: no axis stands out, so none is chosen and the job stays about X
+        let c: Vec<[f32; 3]> = (0..8).map(|k| [if k & 1 == 0 { 0.0 } else { 40.0 }, if k & 2 == 0 { 0.0 } else { 30.0 }, if k & 4 == 0 { 0.0 } else { 20.0 }]).collect();
+        let mut block = mesh::Mesh::default();
+        for q in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [1, 3, 7, 5], [3, 2, 6, 7], [2, 0, 4, 6]] {
+            block.tris.push([c[q[0]], c[q[1]], c[q[2]]]);
+            block.tris.push([c[q[0]], c[q[2]], c[q[3]]]);
+        }
+        assert_eq!(round_about(&block), None);
+        // the sample camshaft lies along X, lobes and all
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("camshaft.stl")).unwrap();
+        assert_eq!(round_about(&mesh::load("stl", &bytes).unwrap()), Some(0));
     }
 
     #[test]

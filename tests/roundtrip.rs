@@ -64,7 +64,7 @@ fn trip(name: &str) -> Trip {
 /// A program's own toolpaths do not collide with, or cut into, the model made from them.
 #[test]
 fn a_recreated_job_finds_no_fault_with_its_own_program() {
-    for name in ["mill.nc", "mastercam.nc", "recreate_example.nc", "grbl.nc", "pallets.nc", "two_offsets.nc", "lathe.nc", "lathe_wrong_order.nc", "mill_turn.nc", "wire_punch.nc", "laser_sheet.nc", "plasma_sheet.nc", "waterjet_sheet.nc", "two_ends.nc", "driven_tools.nc", "camshaft.nc", "swiss_pin.nc", "swiss_long_shaft.nc"] {
+    for name in ["mill.nc", "mastercam.nc", "recreate_example.nc", "grbl.nc", "pallets.nc", "two_offsets.nc", "lathe.nc", "lathe_wrong_order.nc", "mill_turn.nc", "wire_punch.nc", "laser_sheet.nc", "plasma_sheet.nc", "waterjet_sheet.nc", "two_ends.nc", "driven_tools.nc", "camshaft.nc", "swiss_pin.nc", "swiss_long_shaft.nc", "swiss_two_channels.nc", "citizen_m32_pin.nc"] {
         let t = trip(name);
         assert!(t.hits.is_empty(), "{name}: collisions in the program as opened: {:?}", t.hits);
         for (posted, again) in t.all() {
@@ -101,22 +101,84 @@ fn a_re_gripped_program_comes_back_whole() {
     assert!((reach(&t.opened) - reach(&t.again)).abs() < 0.6, "{} {}", reach(&t.opened), reach(&t.again));
 }
 
-/// A two-channel program is read, and says what does not come back: the hand-over to the sub-spindle.
-#[test]
-fn a_two_channel_program_is_read_and_says_what_is_not_made_again() {
-    let t = trip("swiss_two_channels.nc");
-    assert_eq!(t.opened.count(Severity::Error), 0);
+/// The part of a program from the line that begins its last channel: the sub-spindle's work. The numbers its
+/// toolpaths are given are left out, since a job that has more toolpaths in front numbers them on.
+fn last_channel(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let from = lines.iter().rposition(|l| l.starts_with('$')).expect("a program in channels");
+    lines[from..].iter().map(|l| match l.strip_prefix("( TOOLPATH ").and_then(|r| r.split_once(": ")) {
+        Some((_, rest)) => format!("( TOOLPATH: {rest}"),
+        None => l.to_string(),
+    }).collect()
+}
+
+/// A program that hands its part over to the sub-spindle comes back as a job that does: the hand-over is in the
+/// list where the program has it, the toolpaths after it are the back's, and the part is the part, not a rod
+/// the size of the drill that goes into its back. Before 2026-12-15 the hand-over was not made again: the face
+/// and the hole at the back came back as work at the front, the model as a 4 mm rod, and the job's own program
+/// as six collisions and two toolpaths out of order.
+fn handed_over(name: &str) -> Trip {
+    use bicam::cam::turn::TurnKind::*;
+    let t = trip(name);
     let turn = t.made.job.turn.as_ref().expect("a lathe job");
-    assert!(turn.swiss.on && turn.swiss.again && !turn.swiss.channels, "{:?}", turn.swiss);
-    assert!(t.made.notes.iter().any(|n| n.starts_with("The program is in two channels") && n.contains("is not made again")), "{:?}", t.made.notes);
-    // (the drill in the back of the part is drawn there: 68 to 80 mm along)
-    assert!(t.opened.segments.iter().any(|s| s.kind != MoveKind::Rapid && s.to[2].abs() < 1e-6 && (s.to[0] + 68.0).abs() < 1e-6), "{:?}", t.opened.segments.iter().filter(|s| s.kind != MoveKind::Rapid && s.to[2].abs() < 1e-6).map(|s| s.to[0]).collect::<Vec<_>>());
+    assert!(turn.swiss.on && turn.swiss.again && turn.swiss.channels && turn.swiss.wait_from == 1, "{name}: {:?}", turn.swiss);
+    // ---- the list: the part picked up before it is cut off, taken over after, its back worked on, and back ----
+    let kinds: Vec<_> = turn.ops.iter().map(|o| o.kind).collect();
+    assert_eq!(kinds, vec![BarFeed, Face, Rough, Finish, Rough, Finish, Rough, Finish, SubPickup, PartOff, SubReturn, Face, Drill, MainSpindle], "{name}");
+    assert_eq!((0..kinds.len()).filter(|k| turn.on_back(*k)).collect::<Vec<_>>(), vec![11, 12, 13], "{name}");
+    assert_eq!(t.made.summary.len(), kinds.len(), "{name}");
+    assert!(t.made.summary[8].is_none() && t.made.summary[9].is_some() && t.made.summary[10].is_none() && t.made.summary[12].is_some() && t.made.summary[13].is_none(), "{name}: {:?}", t.made.summary);
+    // ---- the part: 80 long to its back face, with half a millimetre left there at the cut-off; its diameters
+    // as they are turned, and the 4 mm hole 12 deep in its back and nowhere else ----
+    let near = |a: f64, b: f64| (a - b).abs() < 0.06;
+    assert!(near(turn.length(), 80.0) && near(turn.back_stock, 0.5), "{name}: {} {}", turn.length(), turn.back_stock);
+    assert!(near(turn.radius(-5.0), 3.0) && near(turn.radius(-50.0), 4.0) && near(turn.radius(-79.5), 5.0), "{name}: {} {} {}", turn.radius(-5.0), turn.radius(-50.0), turn.radius(-79.5));
+    assert!(near(turn.bore_radius(-79.0), 2.0) && near(turn.bore_radius(-68.5), 2.0) && near(turn.bore_radius(-67.0), 0.0) && near(turn.bore_radius(-10.0), 0.0), "{name}");
+    let drill = &turn.ops[12];
+    assert!(near(drill.depth, 12.0) && near(drill.width, 4.0) && drill.tool == 32 && drill.tool_name == "4MM DRILL", "{name}: {} {} {} {}", drill.depth, drill.width, drill.tool, drill.tool_name);
+    // ---- what is said: that it was handed over, and nothing of an order gone wrong ----
+    assert!(t.made.notes.iter().any(|n| n.starts_with("The program hands the part over to the sub-spindle") && n.contains("Back to main spindle") && n.contains("two channels") && n.contains("0.5 mm is left")), "{name}: {:?}", t.made.notes);
+    assert!(!t.made.notes.iter().any(|n| n.contains("is not made again")), "{name}: {:?}", t.made.notes);
+    assert!(cam::order::check(&t.made.job).is_empty(), "{name}: {:?}", cam::order::check(&t.made.job));
+    // ---- the checks: nothing found in the program as it was opened, nor in what the job posts; and it is said
+    // that the sub-spindle's work was not followed ----
+    assert!(t.hits.is_empty(), "{name}: {:?}", t.hits);
+    for posted in [cam::Posted { text: sample(name), notes: vec![], summary: vec![], gain: None }, cam::post(&t.made.job)] {
+        let scan = cam::collide::scan(&t.made.job, &posted);
+        assert!(scan.hits.is_empty(), "{name}: {:?}", scan.hits.iter().map(|h| h.says()).collect::<Vec<_>>());
+        assert!(scan.skipped.iter().any(|s| s.starts_with("Work on the sub-spindle")), "{name}: {:?}", scan.skipped);
+    }
+    // ---- posted again, the sub-spindle's channel is line for line the program's ----
+    assert_eq!(last_channel(&t.posted.text), last_channel(&sample(name)), "{name}");
+    assert_eq!(t.again.count(Severity::Error), 0, "{name}");
+    t
+}
+
+/// A two-channel program comes back with its hand-over to the sub-spindle, and posts its second channel again.
+#[test]
+fn a_two_channel_program_comes_back_with_its_hand_over() {
+    let t = handed_over("swiss_two_channels.nc");
+    assert_eq!(t.opened.count(Severity::Error), 0);
+    assert!(t.posted.text.contains("\n$1\n") && t.posted.text.contains("\n$2\n") && !t.posted.text.contains("\n$3\n"));
+    // (the drill in the back of the part is drawn there: 68 to 80 mm along, and every move of it is the back's)
+    assert!(t.opened.segments.iter().any(|s| s.kind != MoveKind::Rapid && s.to[2].abs() < 1e-6 && (s.to[0] + 68.0).abs() < 1e-6 && s.back), "{:?}", t.opened.segments.iter().filter(|s| s.kind != MoveKind::Rapid && s.to[2].abs() < 1e-6).map(|s| s.to[0]).collect::<Vec<_>>());
+    assert!(t.opened.segments.iter().filter(|s| s.back).all(|s| s.tool == 31 || s.tool == 32) && t.opened.segments.iter().filter(|s| s.tool == 32).all(|s| s.back));
+    assert_eq!(t.opened.stats.back_face, Some(-80.0));
+    // ---- what is wrong at the main spindle is still found, and on the toolpath it is in: a rapid into the bar in
+    // the third stretch that is roughed is the third Rough turn's, the seventh in the list, not the first's ----
+    let text = sample("swiss_two_channels.nc");
+    let third = "( ROUGH TURN, 40 TO 60 MM ALONG )\nT0101\nG50 S3000\nG96 S200 M3\nG0 Z39.5 M8\n";
+    assert_eq!(text.matches(third).count(), 1);
+    let bad = text.replace(third, &format!("{third}G0 Z70.\nG0 X6.\nG0 X14.\nG0 Z39.5\n"));
+    let scan = cam::collide::scan(&t.made.job, &cam::Posted { text: bad, notes: vec![], summary: vec![], gain: None });
+    let hits: Vec<_> = scan.hits.iter().map(|h| (h.kind, h.toolpath.as_str(), h.op)).collect();
+    assert_eq!(hits, vec![(cam::collide::HitKind::RapidInStock, "Rough turn", Some(6))], "{:?}", scan.hits.iter().map(|h| h.says()).collect::<Vec<_>>());
 }
 
 /// A program worded for a Citizen comes back as a job for that lathe, and is posted in its words again.
 #[test]
 fn a_citizen_program_comes_back_as_a_job_for_that_lathe() {
-    let t = trip("citizen_m32_pin.nc");
+    let t = handed_over("citizen_m32_pin.nc");
     // (BiCAM reads the program it wrote: the spindle named with its speed, the channels, the Citizen's own codes)
     assert_eq!((t.opened.count(Severity::Error), t.opened.count(Severity::Warning)), (0, 0), "{:?}", t.opened.diagnostics.iter().map(|d| (d.line + 1, &d.message)).collect::<Vec<_>>());
     let turn = t.made.job.turn.as_ref().expect("a lathe job");

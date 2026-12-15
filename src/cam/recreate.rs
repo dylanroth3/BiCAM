@@ -999,8 +999,9 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     use super::turn::{TurnJob, TurnKind, TurnOp};
     use crate::gcode::interp::MODE_TURN;
     let mut notes = Vec::new();
-    // (a sliding headstock's program says so in a remark; the simulator has already put its cuts where they are on the part)
-    let sliding = a.lines.iter().any(|l| l.swiss);
+    // (a sliding headstock's program says so in a remark, or shows it by which way its cuts go; the simulator has
+    // already put its cuts where they are on the part)
+    let sliding = a.stats.sliding;
     // (the view lays a lathe's Z along its X and the radius along its Z)
     let zr = |p: [f64; 3]| (p[0], p[2].abs());
     let turning: Vec<&crate::gcode::interp::Segment> = a.segments.iter().filter(|s| s.mode == MODE_TURN).collect();
@@ -1035,9 +1036,16 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     let mut outer = vec![bar; n];
     let mut inner = vec![0.0f64; n];
     let hints = crate::stock::guess_tools(&a.lines, text);
+    // (what the program calls each tool, in its list of them or where it is first called)
+    let described = crate::stock::tool_descriptions(&a.lines, text, true);
     // ---- each toolpath: what kind of work it is, told from how it moves, and its cut taken off the bar ----
     let mut ops: Vec<TurnOp> = Vec::new();
     let mut summary = Vec::new();
+    // (for each toolpath made: whether the program runs it with the part at the sub-spindle, on its back)
+    let mut at_sub: Vec<bool> = Vec::new();
+    let mut back_until = 0usize;
+    // (where the back face is along the part, where the program works on it at a sub-spindle)
+    let back_face = a.stats.back_face.filter(|_| turning.iter().any(|s| s.back && s.kind != MoveKind::Rapid));
     let mut parted: Option<f64> = None;
     let mut unsized_drill = false;
     // (work with driven tools, milling and drilling off the centre line, is not made again: said below)
@@ -1085,6 +1093,7 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
                     }
                     unsized_live |= size.is_none();
                     ops.push(op);
+                    at_sub.push(false);
                     summary.push(Some((p.cut, p.to_line + 1 - p.from_line)));
                 }
                 None => driven.push(title(&p.name)),
@@ -1096,6 +1105,9 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
         if feeds.is_empty() {
             continue;
         }
+        // (work on the back of the part, at the sub-spindle: it is measured from the back face, and what it
+        // cuts is behind it, not in front)
+        let behind = back_face.filter(|_| feeds.iter().all(|s| s.back));
         let radii: Vec<f64> = feeds.iter().flat_map(|s| [zr(s.from).1, zr(s.to).1]).collect();
         let (r_min, r_max) = (radii.iter().copied().fold(f64::MAX, f64::min), radii.iter().copied().fold(0.0, f64::max));
         let (z_min, z_max) = (feeds.iter().flat_map(|s| [s.from[0], s.to[0]]).fold(f64::MAX, f64::min), feeds.iter().flat_map(|s| [s.from[0], s.to[0]]).fold(f64::MIN, f64::max));
@@ -1105,7 +1117,8 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
         let near: Vec<f64> = mine.iter().filter(|s| s.kind == MoveKind::Rapid && s.to[0] <= front + 6.0).map(|s| zr(s.to).1).collect();
         let median = |v: &[f64]| { let mut v = v.to_vec(); v.sort_by(|a, b| a.total_cmp(b)); v.get(v.len() / 2).copied() };
         let inside = !axial && median(&near).zip(median(&radii)).is_some_and(|(r, c)| r < c - 0.05) && r_max < bar - 0.2;
-        if sliding {
+        // (at the sub-spindle the part is out of the guide bushing: nothing of it is drawn back)
+        if sliding && behind.is_none() {
             for s in &mine {
                 let out = [(front - s.from[0]).max(0.0), (front - s.to[0]).max(0.0)];
                 drawn = drawn.max(turned - out[1]);
@@ -1129,9 +1142,9 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
             if inside { TurnKind::ThreadIn } else { TurnKind::Thread }
         } else if inside {
             if named.contains("GROOV") { TurnKind::GrooveIn } else if named.contains("FIN") || passes.len() < 2 { TurnKind::BoreFinish } else { TurnKind::BoreRough }
-        } else if named.contains("PART") || named.contains("CUT OFF") || named.contains("CUTOFF") || (across && r_min < 0.6 && z_max < front - 1.0) {
+        } else if named.contains("PART") || named.contains("CUT OFF") || named.contains("CUTOFF") || (behind.is_none() && across && r_min < 0.6 && z_max < front - 1.0) {
             TurnKind::PartOff
-        } else if named.contains("FAC") || (across && z_min > front - 1.0) {
+        } else if named.contains("FAC") || (across && z_min > front - 1.0) || behind.is_some_and(|zb| across && z_max < zb + 1.0) {
             TurnKind::Face
         } else if named.contains("GROOV") || across {
             TurnKind::Groove
@@ -1162,6 +1175,28 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
                     continue;
                 }
                 let c = cell(z);
+                if let Some(zb) = behind {
+                    // ---- on the back of the part: a hole runs from the back face in as far as the drill's point,
+                    // a facing cut takes off only what is behind it, and a blade cuts its width back from its edge ----
+                    if z < zb - 1e-9 {
+                        continue;
+                    }
+                    if axial {
+                        if let Some(r) = drill_r {
+                            for k in cell(zb + DZ * 0.5)..=c {
+                                inner[k] = inner[k].max(r);
+                            }
+                        }
+                    } else if inside {
+                        inner[c] = inner[c].max(x);
+                    } else if kind != TurnKind::Face {
+                        let from = if blade > 0.0 { cell((z - blade + 1e-6).max(zb)) } else { c };
+                        for k in from..=c {
+                            outer[k] = outer[k].min(x);
+                        }
+                    }
+                    continue;
+                }
                 if axial {
                     if let Some(r) = drill_r {
                         for k in c..n {
@@ -1184,7 +1219,7 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
                 }
             }
         }
-        if kind == TurnKind::PartOff {
+        if kind == TurnKind::PartOff && behind.is_none() {
             // (the part ends at the front of the parting blade)
             parted = Some(parted.map_or(z_min + blade, |q: f64| q.max(z_min + blade)));
         }
@@ -1202,6 +1237,9 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
         op.tool = if p.tool >= 100 { p.tool / 100 } else { p.tool };
         if !p.tool_name.is_empty() {
             op.tool_name = p.tool_name.to_uppercase();
+        } else if let Some(name) = described.get(&op.tool).filter(|n| !n.trim().is_empty()) {
+            // (the toolpath does not name its tool: the program's own name for it, not the one such a toolpath starts with)
+            op.tool_name = name.to_uppercase();
         }
         // (at a surface speed where G96 is in force when it starts to cut, wherever in the program that was said)
         let surface = feeds.first().and_then(|s| css_at.get(s.line)).copied().unwrap_or(false);
@@ -1224,35 +1262,54 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
             if let Some(r) = drill_r {
                 op.width = r * 2.0;
             }
-            op.depth = (front - z_min).max(0.1);
+            // (how deep: from the front face, or at the sub-spindle from the back face in)
+            op.depth = behind.map_or(front - z_min, |zb| z_max - zb).max(0.1);
         }
         if blade > 0.0 {
             op.width = blade;
         }
         if matches!(kind, TurnKind::Thread | TurnKind::ThreadIn) {
             // where the thread runs from and to, and its pitch: a thread is fed at its lead
-            op.thread_from = z_max.min(front);
-            op.thread_to = z_min;
+            // (at the sub-spindle the part is seen from its other end: the back face is its Z0 there)
+            (op.thread_from, op.thread_to) = match behind {
+                Some(zb) => ((zb - z_min).min(0.0), zb - z_max),
+                None => (z_max.min(front), z_min),
+            };
             if let Some(lead) = p.feed.filter(|f| *f >= 0.2 && *f <= 12.0) {
                 op.pitch = lead;
             }
         }
-        if matches!(kind, TurnKind::Rough | TurnKind::Finish | TurnKind::BoreRough | TurnKind::BoreFinish) && z_min > back + 0.5 {
+        if let Some(zb) = behind {
+            if matches!(kind, TurnKind::Rough | TurnKind::Finish | TurnKind::BoreRough | TurnKind::BoreFinish) && z_max < front - 0.5 {
+                // (it stops this far along the part from its back face)
+                op.length = (z_max - zb).max(0.0);
+            }
+        } else if matches!(kind, TurnKind::Rough | TurnKind::Finish | TurnKind::BoreRough | TurnKind::BoreFinish) && z_min > back + 0.5 {
             // (it stops this far along the part)
             op.length = (front - z_min).max(0.0);
         }
-        if sliding && matches!(kind, TurnKind::Rough | TurnKind::Finish) && z_max < front - 1.0 {
+        if sliding && behind.is_none() && matches!(kind, TurnKind::Rough | TurnKind::Finish) && z_max < front - 1.0 {
             // (a sliding headstock's toolpath that begins part of the way along, behind what is already finished)
             op.start = (front - z_max).max(0.0);
         }
         ops.push(op);
+        at_sub.push(behind.is_some());
+        if behind.is_some() {
+            back_until = back_until.max(p.to_line);
+        }
         summary.push(Some((p.cut, p.to_line + 1 - p.from_line)));
     }
     if ops.is_empty() {
         return None;
     }
-    // ---- the part: from its front face back to where it is parted off, or as far back as anything is cut ----
-    let end = parted.map_or(0, cell);
+    // (the part is handed over to a sub-spindle, which works on its back)
+    let handed = back_face.filter(|_| at_sub.iter().any(|b| *b));
+    // ---- the part: from its front face back to where it is parted off, or as far back as anything is cut. One
+    // that is handed over ends at its back face: what parting off leaves behind that is faced away there ----
+    let end = match handed {
+        Some(zb) => cell(zb + DZ * 0.5),
+        None => parted.map_or(0, cell),
+    };
     for k in 0..n {
         outer[k] = outer[k].max(inner[k]);
     }
@@ -1334,6 +1391,10 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     }
     let mut t = TurnJob::default();
     t.bar = bar * 2.0;
+    if let (Some(zb), Some(cut)) = (handed, parted) {
+        // (what parting off leaves on the back of the part, for the sub-spindle to face away)
+        t.back_stock = (zb - cut).clamp(0.0, 10.0);
+    }
     // (a program in the words of another make of lathe says which in a remark: the job is set up for that lathe)
     let make = text.lines().take(16).find_map(|l| l.trim().strip_prefix("( POST: ")).map(|n| n.trim_end_matches(')').trim().to_ascii_uppercase());
     if make.is_some_and(|n| n.starts_with("CITIZEN")) {
@@ -1352,7 +1413,16 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
             notes.push(format!("The program takes a new hold of the bar {}, further back along it: the job re-grips the bar too, wherever its own toolpaths need it", if holds == 1 { "once".to_string() } else { format!("{holds} times") }));
         }
         if a.lines.iter().any(|l| l.channel.is_some_and(|c| c > 1)) {
-            notes.push("The program is in two channels, and its second has the part at the sub-spindle. Handing the part over is not made again: the work at the back of the part comes back as toolpaths from the front, which the job would cut differently and the collision check may fault. To have it as the program has it, put Sub-spindle pick up, Sub-spindle take over and Back to main spindle into the list where the program has them, and tick Two channels under the lathe's sliding headstock settings".into());
+            if handed.is_some() {
+                // (the work at the sub-spindle is in a channel of its own: the job is written that way again, its
+                // waits numbered from where the program's are)
+                t.swiss.channels = true;
+                if let Some(first) = text.lines().find_map(|l| l.trim().strip_prefix('!').and_then(|r| r.split_once('L')).and_then(|(_, n)| n.trim().parse::<u32>().ok())) {
+                    t.swiss.wait_from = first;
+                }
+            } else {
+                notes.push("The program is in two channels, and its second has the part at the sub-spindle. Handing the part over is not made again: the work at the back of the part comes back as toolpaths from the front, which the job would cut differently and the collision check may fault. To have it as the program has it, put Sub-spindle pick up, Sub-spindle take over and Back to main spindle into the list where the program has them, and tick Two channels under the lathe's sliding headstock settings".into());
+            }
         }
         notes.push("The program is a sliding headstock's, with Z+ feeding the bar out: the job is set up as one. Roughing and finishing come back a stretch at a time, as the program has them".into());
     }
@@ -1364,7 +1434,7 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     if t.length() <= 0.0 {
         return None;
     }
-    notes.push(format!("The bar is taken to be {} mm in diameter, {}, and the part {:.1} mm long: {}", super::num(bar * 2.0).trim_end_matches('.'), if said_bar.is_some() { "as the program says in a remark" } else { "the biggest the program cuts at" }, t.length(), if parted.is_some() { "to where it is parted off" } else { "as far back as anything is cut" }));
+    notes.push(format!("The bar is taken to be {} mm in diameter, {}, and the part {:.1} mm long: {}", super::num(bar * 2.0).trim_end_matches('.'), if said_bar.is_some() { "as the program says in a remark" } else { "the biggest the program cuts at" }, t.length(), if handed.is_some() { "to its back face, which is worked on at the sub-spindle" } else if parted.is_some() { "to where it is parted off" } else { "as far back as anything is cut" }));
     if sliding {
         // (what the program itself draws back is allowed: it is the program's own way of working)
         if drawn > t.swiss.back_max + 1e-6 {
@@ -1534,6 +1604,7 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
     for k in not_made.into_iter().rev() {
         driven.push(ops[k].name.clone());
         ops.remove(k);
+        at_sub.remove(k);
         summary.remove(k);
     }
     if ops.is_empty() {
@@ -1568,8 +1639,40 @@ fn lathe(text: &str, a: &Analysis, name: &str, found: &detect::Detected) -> Opti
         // (a sliding headstock that goes round again, or brings its bar up before it cuts, feeds the bar against
         // its cut-off blade: the entry for that is put first)
         ops.insert(0, TurnOp::new(TurnKind::BarFeed));
+        at_sub.insert(0, false);
         summary.insert(0, None);
         notes.push("A Bar feed is put first: the bar is fed on against the cut-off blade before each part".into());
+    }
+    // ---- the hand-over: where the program has the part taken by the sub-spindle, the list has it too, so that
+    // the toolpaths after it are the back's, measured from the back face and written for that spindle ----
+    if handed.is_some() {
+        let (was, was_summary) = (std::mem::take(&mut ops), std::mem::take(&mut summary));
+        let mut away = false;
+        for ((op, cut), back) in was.into_iter().zip(was_summary).zip(at_sub.iter().copied()) {
+            if back && !away {
+                // (the cut-off just before is where the part changes hands: the sub-spindle has hold of it before
+                // the cut, and takes it away after)
+                let at = ops.len() - usize::from(ops.last().is_some_and(|o: &TurnOp| o.kind == TurnKind::PartOff));
+                ops.insert(at, TurnOp::new(TurnKind::SubPickup));
+                summary.insert(at, None);
+                ops.push(TurnOp::new(TurnKind::SubReturn));
+                summary.push(None);
+                away = true;
+            } else if !back && away {
+                ops.push(TurnOp::new(TurnKind::MainSpindle));
+                summary.push(None);
+                away = false;
+            }
+            ops.push(op);
+            summary.push(cut);
+        }
+        // (and back to the main spindle after the last of it, where the program says so or goes there)
+        let goes_back = text.lines().skip(back_until).any(|l| l.contains("BACK TO MAIN SPINDLE")) || a.lines.iter().skip(back_until).any(|l| l.has_code('G', 15.0));
+        if away && goes_back {
+            ops.push(TurnOp::new(TurnKind::MainSpindle));
+            summary.push(None);
+        }
+        notes.push(format!("The program hands the part over to the sub-spindle, which works on its back: Sub-spindle pick up and Sub-spindle take over{} are put into the list where the program has them{}. The toolpaths after the take-over are measured from the back face; {} mm is left on it at the cut-off to be faced away", if ops.iter().any(|o| o.kind == TurnKind::MainSpindle) { ", and Back to main spindle," } else { "" }, if t.swiss.on && t.swiss.channels { ", and the job is in two channels as the program is" } else { "" }, super::num(t.back_stock).trim_end_matches('.')));
     }
     t.ops = ops;
     job.turn = Some(t);

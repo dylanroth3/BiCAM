@@ -88,16 +88,32 @@ fn lathe(t: &super::turn::TurnJob) -> Vec<String> {
     let cut: Vec<(usize, &super::turn::TurnOp)> = t.ops.iter().enumerate().filter(|(_, o)| o.enabled && !o.kind.is_support()).collect();
     let said = |k: usize, o: &super::turn::TurnOp| format!("{} ({})", o.name, k + 1);
     let first = |kinds: &[TurnKind]| cut.iter().find(|(_, o)| kinds.contains(&o.kind)).copied();
-    let last = |kinds: &[TurnKind]| cut.iter().rev().find(|(_, o)| kinds.contains(&o.kind)).copied();
-    // one thing run before another it should follow
+    // (the front of the part and its back, worked on at the sub-spindle, are each in an order of their own: what is
+    // roughed on the back after the front is finished is not out of order)
+    let back: Vec<bool> = (0..t.ops.len()).map(|k| t.on_back(k)).collect();
+    // ---- roughing before finishing. A part worked a stretch at a time, as a sliding headstock's is, has each
+    // stretch roughed and finished before the next is begun: roughing that begins where the finishing before it
+    // stopped (or a little back from there, to blend) is of metal that has not been finished ----
+    for side in [false, true] {
+        let fault = cut.iter().filter(|(k, o)| back[*k] == side && o.kind == Finish).find_map(|(k, fin)| {
+            cut.iter().rev().find(|(j, o)| j > k && back[*j] == side && o.kind == Rough && !(fin.length > 0.0 && o.start >= fin.length - 1.0)).map(|(j, rough)| ((*k, *fin), (*j, *rough)))
+        });
+        if let Some(((k, a), (j, b))) = fault {
+            out.push(format!("{} runs before {}: rough the profile first, or the finishing tool takes the full depth of stock", said(k, a), said(j, b)));
+        }
+    }
+    // one thing run before another it should follow, on the same end of the part
     let mut before = |early: &[TurnKind], late: &[TurnKind], why: &str| {
-        if let (Some((k, a)), Some((j, b))) = (first(early), last(late)) {
-            if k < j {
-                out.push(format!("{} runs before {}: {}", said(k, a), said(j, b), why));
+        for side in [false, true] {
+            let first = cut.iter().find(|(k, o)| back[*k] == side && early.contains(&o.kind)).copied();
+            let last = cut.iter().rev().find(|(k, o)| back[*k] == side && late.contains(&o.kind)).copied();
+            if let (Some((k, a)), Some((j, b))) = (first, last) {
+                if k < j {
+                    out.push(format!("{} runs before {}: {}", said(k, a), said(j, b), why));
+                }
             }
         }
     };
-    before(&[Finish], &[Rough], "rough the profile first, or the finishing tool takes the full depth of stock");
     before(&[BoreFinish], &[BoreRough], "rough the bore first, or the finishing bar takes the full depth of stock");
     before(&[BoreRough, BoreFinish, ThreadIn, Tap, Ream, GrooveIn], &[Drill], "drill the hole first: there is nothing yet for the tool to go into");
     before(&[Drill], &[Centre], "centre the end before it is drilled, not after");
@@ -186,6 +202,23 @@ mod tests {
         assert!(check(&job(&[Face, Rough, Finish, Groove, Thread, Centre, Drill, BoreRough, BoreFinish, ThreadIn, PartOff])).is_empty(), "{:?}", check(&job(&[Face, Rough, Finish, Groove, Thread, Centre, Drill, BoreRough, BoreFinish, ThreadIn, PartOff])));
         let has = |kinds: &[TurnKind], what: &str| check(&job(kinds)).iter().any(|s| s.contains(what));
         assert!(has(&[Face, Finish, Rough], "rough the profile first"));
+        // ---- a stretch at a time, as a sliding headstock works: each stretch is roughed and finished before the
+        // next is begun, and that is in order. Roughing what has been finished is still told of ----
+        let stretches = |lengths: [(f64, f64); 4]| {
+            let mut j = job(&[Face, Rough, Finish, Rough, Finish, PartOff]);
+            let t = j.turn.as_mut().unwrap();
+            for (k, (start, length)) in lengths.into_iter().enumerate() {
+                (t.ops[k + 1].start, t.ops[k + 1].length) = (start, length);
+            }
+            check(&j)
+        };
+        assert!(stretches([(0.0, 20.0), (0.0, 19.8), (19.5, 40.0), (19.8, 0.0)]).is_empty(), "{:?}", stretches([(0.0, 20.0), (0.0, 19.8), (19.5, 40.0), (19.8, 0.0)]));
+        assert!(stretches([(0.0, 20.0), (0.0, 19.8), (10.0, 40.0), (19.8, 0.0)]).iter().any(|s| s.contains("Finish turn (3) runs before Rough turn (4)")));
+        assert!(stretches([(0.0, 20.0), (0.0, 0.0), (19.5, 40.0), (19.8, 0.0)]).iter().any(|s| s.contains("rough the profile first")));
+        // ---- the back of the part, at the sub-spindle, is in an order of its own: roughed there after the front
+        // is finished, it is not out of order; finished there before it is roughed, it is ----
+        assert!(check(&job(&[Face, Rough, Finish, SubPickup, PartOff, SubReturn, Face, Rough, Finish, MainSpindle])).is_empty(), "{:?}", check(&job(&[Face, Rough, Finish, SubPickup, PartOff, SubReturn, Face, Rough, Finish, MainSpindle])));
+        assert!(has(&[Face, Rough, Finish, SubPickup, PartOff, SubReturn, Finish, Rough, MainSpindle], "Finish turn (7) runs before Rough turn (8)"));
         assert!(has(&[Rough, Face], "face the end first"));
         assert!(has(&[Face, BoreRough, Drill], "drill the hole first"));
         assert!(has(&[Face, Drill, Centre], "centre the end before it is drilled"));

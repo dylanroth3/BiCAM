@@ -804,8 +804,8 @@ mod tests {
         assert!(!has(&seen, "Checked against the machine's manual"));
     }
 
-    /// The Machinist layout's viewer has its everyday buttons in two groups, the rest under More, and a cube in
-    /// its corner that turns the view to the face clicked.
+    /// The Machinist layout's viewer has its everyday buttons in two groups, the tool and the list of the program's
+    /// tools among them, the rest under More, and a cube in its corner that turns the view to the face clicked.
     #[test]
     fn the_viewer_has_its_buttons_in_groups_and_a_cube_that_turns_the_view() {
         use accesskit::Role;
@@ -817,32 +817,45 @@ mod tests {
         let seen = stage.settle().unwrap();
         let has = |seen: &Seen, name: &str| seen.controls.iter().any(|c| c.name == name);
         let ticked = |seen: &Seen, name: &str| seen.controls.iter().find(|c| c.name == name && c.role == Role::CheckBox).map(|c| c.toggled == Some(true));
-        for name in ["3D", "Top", "Front", "Side", "Fit to View", "Path", "Rapids", "Grid", "Solid", "More"] {
+        for name in ["3D", "Top", "Front", "Side", "Fit to View", "Path", "Rapids", "Grid", "Tool", "Solid", "Tools (2)", "More"] {
             assert!(has(&seen, name), "no “{}” over the viewer: {:?}", name, names(&seen));
         }
-        // what was in the row and is wanted only now and then is not there until More is opened
-        assert!(!has(&seen, "Fit") && ticked(&seen, "Tool").is_none() && !has(&seen, "Tool colours"), "{:?}", names(&seen));
+        // (the readout beside the viewer has a "Tool" of its own: the one in the row is the one that is on or off)
+        let tool_on = |seen: &Seen| seen.controls.iter().find(|c| c.name == "Tool" && c.toggled.is_some()).map(|c| c.toggled == Some(true));
+        let tool_at = |seen: &Seen| seen.controls.iter().find(|c| c.name == "Tool" && c.toggled.is_some()).map(|c| c.rect.center()).unwrap();
+        // ---- the tool, and the list of the program's tools, are in the row whether or not Solid is on ----
+        assert_eq!(tool_on(&seen), Some(true), "the tool is drawn to begin with: {:?}", names(&seen));
+        let seen = press(&mut stage, tool_at(&seen));
+        assert_eq!(tool_on(&seen), Some(false), "a click on Tool in the row stops it being drawn");
+        let seen = press(&mut stage, tool_at(&seen));
+        assert_eq!(tool_on(&seen), Some(true));
+        assert!(!has(&seen, "Fit") && !has(&seen, "Stock") && !has(&seen, "Tool colours"), "{:?}", names(&seen));
+        assert!(!stage.app.walk_tools_open());
+        let seen = click(&mut stage, &seen, "Tools (2)");
+        assert!(stage.app.walk_tools_open() && has(&seen, "Tool library..."), "Tools opens the list of the program's tools with Solid off: {:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "Tools (2)");
+        assert!(!stage.app.walk_tools_open() && !has(&seen, "Tool library..."), "and a second click closes it: {:?}", names(&seen));
+        // ---- More has what is wanted only now and then, and no longer the tool or its list ----
         let seen = click(&mut stage, &seen, "More");
-        assert_eq!(ticked(&seen, "Tool"), Some(true), "More has the tool, drawn as before: {:?}", names(&seen));
+        assert!(ticked(&seen, "Tool").is_none() && !has(&seen, "Tools (2)..."), "the tool and its list are in the row, not in More: {:?}", names(&seen));
         assert!(!has(&seen, "Tool colours"), "the solid model's settings are for when Solid is on: {:?}", names(&seen));
-        // (the readout beside the viewer has a "Tool" of its own: it is the tick box in the menu that is pressed)
-        let tool = seen.controls.iter().find(|c| c.name == "Tool" && c.role == Role::CheckBox).map(|c| c.rect.center()).unwrap();
-        let seen = press(&mut stage, tool);
-        assert_eq!(ticked(&seen, "Tool"), Some(false), "a tick in More is taken, and the menu stays open for another");
         let seen = click(&mut stage, &seen, "More");
-        assert!(ticked(&seen, "Tool").is_none(), "a second click on More closes it: {:?}", names(&seen));
-        // ---- with Solid on, More has the solid model's settings, and a panel opened from it is closed beside it ----
+        // ---- with Solid on, the row has the stock beside the tools, and More has the solid model's settings ----
         let seen = click(&mut stage, &seen, "Solid");
+        assert!(has(&seen, "Stock") && has(&seen, "Tools (2)"), "{:?}", names(&seen));
         let seen = click(&mut stage, &seen, "More");
-        for name in ["Tool colours", "Stock...", "Tools (2)..."] {
-            assert!(has(&seen, name), "no “{}” in More with Solid on: {:?}", name, names(&seen));
-        }
-        let seen = click(&mut stage, &seen, "Tools (2)...");
-        assert!(!has(&seen, "Tool colours"), "choosing a panel closes the menu: {:?}", names(&seen));
-        let close = seen.controls.iter().find(|c| c.name.starts_with("Tools ") && !c.name.ends_with("...")).map(|c| c.name.clone()).unwrap_or_else(|| panic!("nothing to close the Tools panel by: {:?}", names(&seen)));
-        let seen = click(&mut stage, &seen, &close);
-        assert!(!has(&seen, &close), "the panel is closed: {:?}", names(&seen));
-        click(&mut stage, &seen, "Solid");
+        assert!(has(&seen, "Tool colours") && !has(&seen, "Stock..."), "{:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "More");
+        // the list of tools stays open when Solid goes off; the stock's settings close with the solid model
+        let seen = click(&mut stage, &seen, "Tools (2)");
+        let seen = click(&mut stage, &seen, "Solid");
+        assert!(stage.app.walk_tools_open(), "the list of tools does not need the solid model: {:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "Tools (2)");
+        // ---- the status bar counts the tools, and a click on the count opens the list ----
+        assert!(!stage.app.walk_tools_open());
+        let seen = click(&mut stage, &seen, "2 tools");
+        assert!(stage.app.walk_tools_open(), "a click on the status bar's count of tools opens their list: {:?}", names(&seen));
+        click(&mut stage, &seen, "Tools (2)");
         // ---- the cube: a click on a face looks straight at it ----
         let (faces, yaw, tilt) = stage.app.walk_looking();
         assert!((yaw + 0.6).abs() < 1e-9 && (tilt - 0.9).abs() < 1e-9, "the view starts three-quarter on: {} {}", yaw, tilt);
@@ -991,6 +1004,29 @@ mod tests {
         let (mut stage, seen) = started(Layout::Cam, &samples.join("mill.nc"));
         click(&mut stage, &seen, "Draw");
         settles(&mut stage, "Draw", 330.0);
+    }
+
+    /// A program that hands its part to the sub-spindle opens in the CAM layout with nothing found against it:
+    /// the hand-over is in the list, and the work on the back of the part is not taken for work at the front.
+    /// Before 2026-12-15 the Citizen sample opened with six collisions and two toolpaths said to be out of order.
+    #[test]
+    fn a_program_that_hands_the_part_over_opens_with_nothing_found() {
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        for name in ["citizen_m32_pin.nc", "swiss_two_channels.nc"] {
+            let mut stage = Stage::new(Layout::Cam, &samples.join(name));
+            for _ in 0..8 {
+                stage.frame(Vec::new()).unwrap();
+            }
+            let seen = stage.settle().unwrap();
+            let has = |what: &str| seen.controls.iter().any(|c| c.name == what);
+            assert!(has("0 errors, 0 warnings"), "{name}: {:?}", names(&seen));
+            assert!(!seen.controls.iter().any(|c| c.name.contains("COLLISION")), "{name}: {:?}", names(&seen));
+            let job = stage.app.walk_job().unwrap_or_else(|| panic!("{name}: no job"));
+            let turn = job.turn.as_ref().unwrap_or_else(|| panic!("{name}: not a lathe job"));
+            use bicam::cam::turn::TurnKind::{MainSpindle, PartOff, SubPickup, SubReturn};
+            let at = |kind| turn.ops.iter().position(|o| o.kind == kind).unwrap_or_else(|| panic!("{name}: no {:?} in the list", kind));
+            assert!(at(SubPickup) + 1 == at(PartOff) && at(PartOff) + 1 == at(SubReturn) && at(MainSpindle) + 1 == turn.ops.len(), "{name}: {:?}", turn.ops.iter().map(|o| o.kind).collect::<Vec<_>>());
+        }
     }
 
     /// The simulation bar under the Machinist viewer plays and holds the program by one button, its Follow Tool

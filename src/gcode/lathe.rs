@@ -182,6 +182,7 @@ impl<'a> Lathe<'a> {
             // back face is Z0 there, so the work is drawn where it happens on the part
             a[0] = back - a[0];
             b[0] = back - b[0];
+            st.back_face = Some(back);
         }
         let grow = |bb: &mut Option<([f64; 3], [f64; 3])>, p: [f64; 3]| match bb {
             None => *bb = Some((p, p)),
@@ -226,6 +227,7 @@ impl<'a> Lathe<'a> {
             } else {
                 MODE_LIVE_RADIAL
             },
+            back: self.sub.is_some(),
         });
     }
 
@@ -953,6 +955,79 @@ pub fn looks_like_lathe(lines: &[Line]) -> Option<bool> {
     }
 }
 
+/// Is this a program for a sliding-headstock (Swiss type) lathe, whose Z feeds the bar out past the tools, so
+/// that the part lies along Z+ from its front face?
+///
+/// It is where the program says so in a remark (`SWISS: Z+`, as BiCAM's own programs do). A program written at
+/// the machine, or by another CAM system, says nothing, so it is also read from its moves. On a sliding
+/// headstock the cuts are made at Z0 and on the plus side of it, and the turning feeds go towards Z+. On a fixed
+/// headstock the cuts are on the minus side of the front face (or, with Z0 at the chuck, on the plus side but
+/// fed towards Z-). Only the first channel is read: the sub-spindle's has a Z of its own.
+pub fn feeds_the_bar_out(lines: &[Line]) -> bool {
+    if lines.iter().any(|l| l.swiss) {
+        return true;
+    }
+    let mut channel = 1u8;
+    let mut channels = false;
+    // 0 a rapid, 1 a feed, 2 anything else that moves
+    let mut motion = 0;
+    let mut z: Option<f64> = None;
+    let (mut plus, mut minus) = (0.0f64, 0.0f64);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for l in lines {
+        if let Some(c) = l.channel {
+            channel = c.max(1);
+            channels = true;
+            continue;
+        }
+        if channel != 1 {
+            continue;
+        }
+        let mut once = false;
+        for w in l.words.iter().filter(|w| w.letter == 'G') {
+            match w.value {
+                v if v == 0.0 => motion = 0,
+                v if v == 1.0 || v == 2.0 || v == 3.0 || v == 32.0 || v == 33.0 => motion = 1,
+                // a dwell, a return home, a move in the machine's own coordinates, a new zero: not a move of the part's
+                v if v == 4.0 || v == 28.0 || v == 30.0 || v == 53.0 || v == 50.0 || v == 92.0 => once = true,
+                v if (70.0..=79.0).contains(&v) || (80.0..=89.0).contains(&v) || (90.0..=94.0).contains(&v) => motion = 2,
+                _ => {}
+            }
+        }
+        if once {
+            // (where the tool is after it cannot be told from the line)
+            if l.has('Z') || l.has('W') {
+                z = None;
+            }
+            continue;
+        }
+        let to = match (l.get('Z'), l.get('W'), z) {
+            (Some(at), _, _) => Some(at),
+            (None, Some(by), Some(from)) => Some(from + by),
+            _ => None,
+        };
+        let cuts = motion == 1 && (to.is_some() || l.has('X') || l.has('U'));
+        if let (true, Some(from)) = (cuts, z) {
+            let at = to.unwrap_or(from);
+            plus += (at - from).max(0.0);
+            minus += (from - at).max(0.0);
+            lo = lo.min(from).min(at);
+            hi = hi.max(from).max(at);
+        }
+        if to.is_some() {
+            z = to;
+        }
+    }
+    // the cuts are at the front face and on the plus side of it, with next to nothing on the minus side
+    let on_the_plus_side = hi > 0.0 && hi > 3.0 * (-lo).max(0.0);
+    if plus + minus > 1e-6 {
+        on_the_plus_side && plus >= 3.0 * minus
+    } else {
+        // (nothing is turned along the bar: a program in two channels with its cuts on the plus side is taken as one)
+        channels && on_the_plus_side
+    }
+}
+
 pub fn run(lines: &[Line], opt: &Options) -> Output {
     let mut m = Lathe {
         opt,
@@ -990,7 +1065,7 @@ pub fn run(lines: &[Line], opt: &Options) -> Output {
         axial: true,
         polar: 0,
         sub: None,
-        swiss: lines.iter().any(|l| l.swiss),
+        swiss: feeds_the_bar_out(lines),
         parted: None,
         regrip: 0.0,
         channel: 1,
@@ -1003,6 +1078,7 @@ pub fn run(lines: &[Line], opt: &Options) -> Output {
         drill_q: 0.0,
     };
     m.out.stats.lathe = true;
+    m.out.stats.sliding = m.swiss;
     m.out.snapshots.reserve(lines.len());
     for (i, l) in lines.iter().enumerate() {
         m.line = i;
@@ -1022,6 +1098,51 @@ mod tests {
 
     fn run_src(src: &str) -> Output {
         run(&parse_program(src), &Options { dialect: Dialect::Lathe, rapid_rate: 6000.0 })
+    }
+
+    /// A program for a sliding headstock is told by which way its cuts go, where it does not say so itself: one
+    /// written at the machine has no remark of BiCAM's in it. Read without the remark, each of BiCAM's own
+    /// sliding-headstock programs comes out as it does with it, and no fixed-headstock program is taken for one.
+    #[test]
+    fn a_sliding_headstock_program_is_told_by_which_way_it_cuts() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testing").join("programs").join("lathe");
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        let mut sliding = Vec::new();
+        for name in &names {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap();
+            let says = text.contains("( SWISS: Z+");
+            let bare: String = text.lines().filter(|l| !l.contains("( SWISS: Z+")).map(|l| format!("{l}\n")).collect();
+            let found = feeds_the_bar_out(&parse_program(&bare));
+            assert_eq!(found, says, "{name}: read from its moves alone");
+            if says {
+                sliding.push(name.clone());
+                // the cuts land where they do with the remark: the same stretch of the part, the same length cut
+                let (with, without) = (run_src(&text), run_src(&bare));
+                assert!(with.stats.sliding && without.stats.sliding, "{name}");
+                assert_eq!(with.stats.cut_bounds, without.stats.cut_bounds, "{name}");
+                assert!((with.stats.feed_len - without.stats.feed_len).abs() < 1e-6, "{name}");
+            } else {
+                assert!(!run_src(&text).stats.sliding, "{name}");
+            }
+        }
+        assert_eq!(sliding, ["citizen_m32_pin.nc", "swiss_long_shaft.nc", "swiss_pin.nc", "swiss_two_channels.nc"]);
+        let told = |src: &str| feeds_the_bar_out(&parse_program(src));
+        // as typed at a sliding-headstock lathe: face at Z0, turn towards Z+, part off at the far end
+        let citizen = "$1\nG50 S6000\nM3 S1=3000\nT0100\nG0 X13. Z-0.5\nG1 X-1. F0.03\nG0 X8. Z0\nG1 Z15. F0.05\nX10.\nZ25.\nG0 X13.\nT0300\nG0 Z27.\nG1 X-1. F0.02\nM5\n$2\nG0 Z-5.\nG1 Z-20. F0.05\nM2\n";
+        assert!(told(citizen));
+        // the same cuts on a fixed headstock: on the minus side of the face, fed towards Z-
+        assert!(!told("T0101\nG0 X52. Z2.\nG1 Z-40. F0.2\nG0 X54. Z2.\nG0 X50.\nG1 Z-40.\nG0 X100. Z100.\nM30\n"));
+        // a fixed headstock with Z0 at the chuck: the cuts are on the plus side, but they are fed towards Z-
+        assert!(!told("T0101\nG0 X52. Z62.\nG1 Z20. F0.2\nG0 X54. Z62.\nG0 X50.\nG1 Z20.\nG0 X100. Z150.\nM30\n"));
+        // incremental moves count as the absolute ones do
+        assert!(told("T0101\nG0 X8. Z0\nG1 W15. F0.05\nG0 U4.\nG0 Z0\nG0 X6.\nG1 W15.\nM30\n"));
+        // nothing turned along the bar, only a face, a groove and the cut-off: a program in two channels is one
+        let grooved = "G0 X13. Z0\nG1 X-1. F0.03\nG0 X13.\nG0 Z10.\nG1 X6. F0.02\nG0 X13.\nG0 Z25.\nG1 X-1.\nM30\n";
+        assert!(!told(grooved));
+        assert!(told(&format!("$1\n{grooved}$2\nM30\n")));
+        // a return home, a dwell and a new zero are not moves of the part's
+        assert!(!told("T0101\nG0 X52. Z2.\nG1 Z-40. F0.2\nG28 U0 W0\nG4 U1.5\nG50 Z300.\nM30\n"));
     }
 
     fn close(a: f64, b: f64) -> bool {

@@ -20,6 +20,9 @@ pub enum RotaryView {
     Machine,
 }
 
+/// What the Tools button says it opens.
+const TOOLS_TIP: &str = "The program's tools: the size and type of each, as drawn in the simulation and used by the solid model. Pick a tool from your library for any of them";
+
 /// The settings panel open under the toolbar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
@@ -1665,6 +1668,16 @@ impl Preview {
     }
 
     /// Bring a place to the middle of the view, as near or far as it now is.
+    /// Opens the list of the program's tools under the viewer's row of buttons.
+    pub fn open_tools(&mut self) {
+        self.panel = Panel::Tools;
+    }
+
+    /// Whether the list of the program's tools is open.
+    pub fn tools_open(&self) -> bool {
+        self.panel == Panel::Tools
+    }
+
     pub fn look_at(&mut self, p: V3) {
         self.target = p;
         self.auto_fit = false;
@@ -1697,22 +1710,32 @@ impl Preview {
                 ui.toggle_value(&mut self.show_path, "Path").on_hover_text("Show the toolpath lines");
                 ui.toggle_value(&mut self.show_rapids, "Rapids").on_hover_text("Include rapid moves in the toolpath");
                 ui.toggle_value(&mut self.show_grid, "Grid").on_hover_text("Show the grid");
+                ui.toggle_value(&mut self.show_tool, "Tool").on_hover_text("Draw the tool, shank and holder to scale during the simulation");
                 if ui.toggle_value(&mut self.solid, "Solid").on_hover_text("Show the stock with the material the tool removes").changed() {
                     // the wireframe path shows through the solid, so start with it off
                     self.show_path = !self.solid;
                 }
             });
+            // ---- the program's list of tools, always in the row; the solid model's stock beside it ----
+            let n = a.stats.tools.len().max(1);
+            let mut panel_button = |ui: &mut Ui, panel: Panel, label: String, tip: &str| {
+                let open = self.panel == panel;
+                if ui.selectable_label(open, label).on_hover_text(tip).clicked() {
+                    self.panel = if open { Panel::None } else { panel };
+                }
+            };
+            panel_button(ui, Panel::Tools, format!("Tools ({})", n), TOOLS_TIP);
+            if self.solid {
+                panel_button(ui, Panel::Stock, "Stock".into(), "Size and quality of the solid model");
+            }
             // ---- what is wanted only now and then ----
             let panel_name = match self.panel {
-                Panel::None => None,
-                Panel::Stock => Some("Stock"),
-                Panel::Tools => Some("Tools"),
                 Panel::Rotary => Some("Rotary"),
+                _ => None,
             };
             ui.menu_button("More", |ui| {
                 ui.set_min_width(210.0);
                 let accent = crate::theme::Theme::new(ui.visuals().dark_mode).accent;
-                ui.add(TickBox::new(&mut self.show_tool, "Tool", accent)).on_hover_text("Draw the tool, shank and holder to scale during the simulation");
                 if rotary {
                     ui.add(TickBox::new(&mut self.show_axis, "Axis", accent)).on_hover_text("Draw the tool's direction along the path");
                 }
@@ -1752,14 +1775,6 @@ impl Preview {
                             smooth_slider(ui, &mut self.smooth);
                         });
                     }
-                    let n = a.stats.tools.len().max(1);
-                    for (panel, label, tip) in [(Panel::Stock, "Stock...".to_string(), "Size and quality of the solid model"), (Panel::Tools, format!("Tools ({})...", n), "Size and type of each tool, as used by the solid model")] {
-                        let open = self.panel == panel;
-                        if ui.selectable_label(open, label).on_hover_text(tip).clicked() {
-                            self.panel = if open { Panel::None } else { panel };
-                            ui.close_menu();
-                        }
-                    }
                 }
                 if rotary {
                     ui.separator();
@@ -1771,7 +1786,7 @@ impl Preview {
                 }
             })
             .response
-            .on_hover_text("The tool, the machine, the solid model's settings, and whatever else is wanted only now and then");
+            .on_hover_text("The machine, the stock's outline, the solid model's settings, and whatever else is wanted only now and then");
             // (a panel opened from More is closed from here, without going back into the menu)
             if let Some(name) = panel_name {
                 if ui.selectable_label(true, format!("{} \u{00D7}", name)).on_hover_text("Close this panel").clicked() {
@@ -1784,7 +1799,7 @@ impl Preview {
                 let kind = if a.stats.lathe && a.stats.live_tooling {
                     if a.stats.y_axis { "Mill-turn, C and Y".to_string() } else { "Mill-turn, C axis".to_string() }
                 } else if a.stats.lathe {
-                    "Lathe".to_string()
+                    if a.stats.sliding { "Lathe, sliding headstock (Z+ feeds the bar out)".to_string() } else { "Lathe".to_string() }
                 } else if rotary {
                     format!("{}-axis ({}){}", 3 + axes.len(), axes.join(" "), if a.stats.tcp { ", TCP" } else { "" })
                 } else {
@@ -2383,7 +2398,8 @@ impl Preview {
         // ---- toolbar ---------------------------------------------------------
         // One row of everyday controls. Settings that are only needed now and
         // then live in panels that open underneath, one at a time.
-        if !self.solid && matches!(self.panel, Panel::Stock | Panel::Tools) {
+        // (the list of tools stays open without the solid model: the tool drawn in the simulation is taken from it too)
+        if !self.solid && self.panel == Panel::Stock {
             self.panel = Panel::None;
         }
         if !rotary && self.panel == Panel::Rotary {
@@ -2466,9 +2482,10 @@ impl Preview {
             }
             if self.solid {
                 panel_button(ui, Panel::Stock, "Stock".into(), "Size and quality of the solid model");
-                let n = a.stats.tools.len().max(1);
-                panel_button(ui, Panel::Tools, format!("Tools ({})", n), "Size and type of each tool, as used by the solid model");
             }
+            // the program's list of tools is always in the row, with or without the solid model
+            let n = a.stats.tools.len().max(1);
+            panel_button(ui, Panel::Tools, format!("Tools ({})", n), TOOLS_TIP);
             if rotary {
                 panel_button(ui, Panel::Rotary, "Rotary".into(), "How moves with rotary axes are drawn");
             }
@@ -2478,7 +2495,7 @@ impl Preview {
                 let kind = if a.stats.lathe && a.stats.live_tooling {
                     if a.stats.y_axis { "Mill-turn, C and Y".to_string() } else { "Mill-turn, C axis".to_string() }
                 } else if a.stats.lathe {
-                    "Lathe".to_string()
+                    if a.stats.sliding { "Lathe, sliding headstock (Z+ feeds the bar out)".to_string() } else { "Lathe".to_string() }
                 } else if rotary {
                     format!("{}-axis ({}){}", 3 + axes.len(), axes.join(" "), if a.stats.tcp { ", TCP" } else { "" })
                 } else {

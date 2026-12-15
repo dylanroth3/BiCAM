@@ -62,8 +62,10 @@ See [packaging/README.md](packaging/README.md) for how they are built.
   Click a move to jump to its line; the cursor's line is highlighted in the view.
   In the Machinist layout a view cube in the corner turns with the view, and a
   click on one of its faces looks straight at the part from that side; what is
-  wanted less often (the tool, the machine, the solid model's settings) is
-  under More.
+  wanted less often (the machine, the solid model's settings) is under More.
+  Tool, and Tools with the list of the program's tools, are in the viewer's row
+  in both layouts, with or without the solid model; the status bar counts the
+  tools and a click on the count opens the list.
 - **Tool colours**: the solid model is tinted by the tool that cut each
   surface, matching the tool bands on the timeline (mill, lathe and 4/5-axis).
 - **Work offset tabs**: when a program uses more than one work offset (G54-G59,
@@ -92,6 +94,13 @@ See [packaging/README.md](packaging/README.md) for how they are built.
   drawn as what the program calls it: a turning or threading tool standing away
   from the bar, a grooving blade, a drill, reamer or tap on the centre line, a
   boring bar (or an ID grooving or threading tool) lying along the spindle.
+  A program for a sliding-headstock (Swiss type) lathe, whose Z+ feeds the bar
+  out, is told by its remark or by which way its cuts go, and is modelled the
+  right way round. A program that hands its part over to the sub-spindle
+  comes back as a job that does, with the work on the back of the part as
+  the back's: the part is modelled to its back face, and the sub-spindle's
+  work is set aside by the collision check, not faulted. A lathe job made from a 3D model turns about the axis the
+  model is round about.
 - **Mill-turn**: lathes with driven tools. The C axis (`C`, incremental `H`) and
   Y axis (`Y`, incremental `V`) are tracked; live-tool spindle codes (M133 / M134 /
   M135 and the common M33-35, M103-105 forms), C-axis engage (M154 / M155), polar

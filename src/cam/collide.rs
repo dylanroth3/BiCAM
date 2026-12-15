@@ -309,6 +309,8 @@ pub struct Hit {
     pub lathe: bool,
     /// What it is that moves, where that is not a numbered tool: "the wire", "the laser head".
     pub mover: String,
+    /// Which toolpath of the job's list it happens in, where that is known: two toolpaths may have one name.
+    pub op: Option<usize>,
 }
 
 impl Hit {
@@ -438,7 +440,7 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
     let shaped: Vec<Option<super::fixture::Placed>> = job.clamps.iter().map(|c| c.placed(job.top)).collect();
     for (k, c) in job.clamps.iter().enumerate() {
         if job.clamp_in_stock(c) {
-            scan.hits.push(Hit { kind: HitKind::HoldingInStock, toolpath: String::new(), tool: 0, with: format!("{} stands inside the stock", boxes[k].0), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new() });
+            scan.hits.push(Hit { kind: HitKind::HoldingInStock, toolpath: String::new(), tool: 0, with: format!("{} stands inside the stock", boxes[k].0), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new(), op: None });
         }
     }
     // (and at every other station the same part is held at: what stands there, where that station's stock is)
@@ -447,7 +449,7 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
         for (k, c) in job.clamps.iter().enumerate() {
             let there = super::Clamp { at: [c.at[0] - at[0], c.at[1] - at[1]], ..c.clone() };
             if job.clamp_in_stock(&there) {
-                scan.hits.push(Hit { kind: HitKind::HoldingInStock, toolpath: String::new(), tool: 0, with: format!("{} stands inside the stock at station {}", boxes[k].0, n + 1), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new() });
+                scan.hits.push(Hit { kind: HitKind::HoldingInStock, toolpath: String::new(), tool: 0, with: format!("{} stands inside the stock at station {}", boxes[k].0, n + 1), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new(), op: None });
             }
         }
     }
@@ -470,7 +472,7 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
                 _ => false,
             };
             if !apart && (0..3).all(|k| boxes[a].1[k] < boxes[b].2[k] - 0.01 && boxes[a].2[k] > boxes[b].1[k] + 0.01) {
-                scan.hits.push(Hit { kind: HitKind::HoldingOverlap, toolpath: String::new(), tool: 0, with: format!("{} and {} are in the same place", boxes[a].0, boxes[b].0), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new() });
+                scan.hits.push(Hit { kind: HitKind::HoldingOverlap, toolpath: String::new(), tool: 0, with: format!("{} and {} are in the same place", boxes[a].0, boxes[b].0), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new(), op: None });
             }
         }
     }
@@ -478,13 +480,13 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
     // ---- what the post found as it wrote the program: the part cut into, the machine ----
     for note in &posted.notes {
         if let Some(rest) = note.strip_prefix("Machine: ") {
-            scan.hits.push(Hit { kind: HitKind::Machine, toolpath: String::new(), tool: 0, with: rest.to_string(), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new() });
+            scan.hits.push(Hit { kind: HitKind::Machine, toolpath: String::new(), tool: 0, with: rest.to_string(), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new(), op: None });
         } else if let Some((name, rest)) = note.split_once(": ").filter(|(_, r)| r.contains("into the model")) {
-            scan.hits.push(Hit { kind: HitKind::Gouge, toolpath: name.to_string(), tool: 0, with: rest.to_string(), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new() });
+            scan.hits.push(Hit { kind: HitKind::Gouge, toolpath: name.to_string(), tool: 0, with: rest.to_string(), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new(), op: None });
         } else if let Some((name, rest)) = note.split_once(": ").filter(|(_, r)| r.starts_with("left out of the program, because the tool would")) {
             // (a toolpath the post left out, because its cutter would have met what holds the stock)
             let what = rest.trim_start_matches("left out of the program, because the tool would ").split(". Move").next().unwrap_or("");
-            scan.hits.push(Hit { kind: HitKind::Gouge, toolpath: name.to_string(), tool: 0, with: format!("left out of the program: the tool would {}", what), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new() });
+            scan.hits.push(Hit { kind: HitKind::Gouge, toolpath: name.to_string(), tool: 0, with: format!("left out of the program: the tool would {}", what), at: None, line: None, moves: 0, deep: 0.0, lathe: false, mover: String::new(), op: None });
             if let Some(h) = scan.hits.last_mut() {
                 h.kind = HitKind::ToolInHolding;
             }
@@ -540,7 +542,7 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
                 h.moves += 1;
                 h.deep = h.deep.max(deep);
             }
-            None => hits.push(Hit { kind, toolpath: toolpath.to_string(), tool, with: with.to_string(), at: Some(at), line: Some(line), moves: 1, deep, lathe: false, mover: String::new() }),
+            None => hits.push(Hit { kind, toolpath: toolpath.to_string(), tool, with: with.to_string(), at: Some(at), line: Some(line), moves: 1, deep, lathe: false, mover: String::new(), op: None }),
         }
     };
     for s in &out.segments {
@@ -759,7 +761,7 @@ fn through(job: &Job, posted: &Posted, boxes: &[(String, [f64; 3], [f64; 3], boo
                 h.moves += 1;
                 h.deep = h.deep.max(deep);
             }
-            None => hits.push(Hit { kind, toolpath: toolpath.to_string(), tool: 0, with: with.to_string(), at: Some(at), line: Some(line), moves: 1, deep, lathe: false, mover: mover.clone() }),
+            None => hits.push(Hit { kind, toolpath: toolpath.to_string(), tool: 0, with: with.to_string(), at: Some(at), line: Some(line), moves: 1, deep, lathe: false, mover: mover.clone(), op: None }),
         }
     };
     let mut first = true;
@@ -826,7 +828,7 @@ fn lathe(job: &Job, posted: &Posted, scan: &mut Scan, station: Option<(u8, u8)>)
     // what the post said as it wrote: the machine's own checks, holders and blocks among them
     for note in &posted.notes {
         if let Some(rest) = note.strip_prefix("Swiss: ").filter(|r| r.contains("further than")) {
-            scan.hits.push(Hit { kind: HitKind::Machine, toolpath: String::new(), tool: 0, with: rest.to_string(), at: None, line: None, moves: 0, deep: 0.0, lathe: true, mover: String::new() });
+            scan.hits.push(Hit { kind: HitKind::Machine, toolpath: String::new(), tool: 0, with: rest.to_string(), at: None, line: None, moves: 0, deep: 0.0, lathe: true, mover: String::new(), op: None });
         }
     }
     for h in scan.hits.iter_mut() {
@@ -860,21 +862,41 @@ fn lathe(job: &Job, posted: &Posted, scan: &mut Scan, station: Option<(u8, u8)>)
     let names: Vec<String> = t.ops.iter().map(|o| format!("( {} )", super::plain(&o.name))).collect();
     let mut owner: Vec<usize> = Vec::with_capacity(posted.text.lines().count() + 1);
     let mut now = usize::MAX;
+    let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let called: Vec<String> = t.ops.iter().map(|o| bare(&o.name)).collect();
     for l in posted.text.lines() {
-        if let Some(k) = names.iter().position(|name| l.trim() == name || l.trim().ends_with(name.as_str())).or_else(|| headed(l, t.ops.iter().map(|o| o.name.as_str()))) {
+        let line = l.trim();
+        // (the line that heads a toolpath, `( TOOLPATH 3: ROUGH TURN | ... )`: the name it gives)
+        let heads = line.strip_prefix("( TOOLPATH ").and_then(|r| r.split_once(": ")).map(|(_, r)| bare(r.split(" | ").next().unwrap_or(r).trim_end_matches(')')));
+        let found = match &heads {
+            // Two toolpaths may have one name: the face at the front and the face at the back, a stretch roughed and
+            // the next. A heading is the next toolpath of that name down the list, or the first where there is none
+            // further down (a toolpath written a stretch at a time comes round again).
+            Some(said) => (0..called.len()).filter(|k| now != usize::MAX && *k > now).find(|k| called[*k] == *said).or_else(|| called.iter().position(|c| c == said)),
+            // (the toolpath's name on a line of its own, under its heading or where there are no headings: the one
+            // in hand if it is called that, or else found the same way)
+            None => {
+                let is = |k: usize| line == names[k] || line.ends_with(names[k].as_str());
+                let remark = line.strip_prefix('(').and_then(|r| r.strip_suffix(')')).or_else(|| line.strip_prefix(';')).map(bare).filter(|r| !r.is_empty());
+                let is = |k: usize| is(k) || remark.as_deref() == Some(called[k].as_str());
+                if now != usize::MAX && is(now) { Some(now) } else { (0..called.len()).filter(|k| now != usize::MAX && *k > now).find(|k| is(*k)).or_else(|| (0..called.len()).find(|k| is(*k))) }
+            }
+        };
+        if let Some(k) = found {
             now = k;
         }
         owner.push(now);
     }
-    // from which toolpath on the tailstock is in, and the part handed to the other spindle
+    // from which toolpath on the tailstock is in, and the part in the other spindle's hold: from when it picks
+    // the part up, through the work on its back, until the main spindle is gone back to
     let (mut tail, mut handed) = (false, false);
     let state: Vec<(bool, bool)> = t.ops.iter().map(|o| {
         if o.enabled {
             match o.kind {
                 TurnKind::TailIn => tail = true,
                 TurnKind::TailOut => tail = false,
-                TurnKind::SubPickup => handed = true,
-                TurnKind::SubReturn | TurnKind::MainSpindle => handed = false,
+                TurnKind::SubPickup | TurnKind::SubReturn => handed = true,
+                TurnKind::MainSpindle => handed = false,
                 _ => {}
             }
         }
@@ -894,15 +916,23 @@ fn lathe(job: &Job, posted: &Posted, scan: &mut Scan, station: Option<(u8, u8)>)
     };
     let (mut aloft, mut live, mut other) = (false, 0usize, false);
     let add = |hits: &mut Vec<Hit>, kind: HitKind, toolpath: &str, tool: u32, with: &str, at: [f64; 3], line: usize, deep: f64| {
-        match hits.iter_mut().find(|h| h.kind == kind && h.toolpath == toolpath && h.tool == tool && h.with == with && h.at.is_some()) {
+        // (which toolpath of the list the line is in: the face at the back is not the face at the front)
+        let op = owner.get(line).copied().filter(|k| *k < t.ops.len());
+        match hits.iter_mut().find(|h| h.kind == kind && h.toolpath == toolpath && h.op == op && h.tool == tool && h.with == with && h.at.is_some()) {
             Some(h) => {
                 h.moves += 1;
                 h.deep = h.deep.max(deep);
             }
-            None => hits.push(Hit { kind, toolpath: toolpath.to_string(), tool, with: with.to_string(), at: Some(at), line: Some(line), moves: 1, deep, lathe: true, mover: String::new() }),
+            None => hits.push(Hit { kind, toolpath: toolpath.to_string(), tool, with: with.to_string(), at: Some(at), line: Some(line), moves: 1, deep, lathe: true, mover: String::new(), op }),
         }
     };
     for s in out.segments.iter().filter(|s| station.is_none_or(|k| (s.pallet, s.wcs) == k)) {
+        if s.back {
+            // (the program itself has the part at the sub-spindle, whatever the job's list says: the tool is at the
+            // back of a part that has left the bar and the main spindle's jaws, which are all that is followed here)
+            other = true;
+            continue;
+        }
         if s.mode != crate::gcode::interp::MODE_TURN {
             // a driven tool: its cut is not followed, but its tip is kept out of the chuck's jaws like any other
             live += 1;

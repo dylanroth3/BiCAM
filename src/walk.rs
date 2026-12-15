@@ -159,6 +159,8 @@ struct Stage {
     /// How many times it has asked the window system for what is on the clipboard.
     #[allow(dead_code)]
     pastes: usize,
+    /// How wide the window is: as wide as `SIZE` unless a test narrows it.
+    width: f32,
 }
 
 /// What a frame showed, and what the program said was done in it.
@@ -183,12 +185,12 @@ impl Stage {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let app = App::headless(&ctx, layout, vec![file.to_path_buf()]);
-        Self { ctx, app, time: 0.0, copied: String::new(), pastes: 0 }
+        Self { ctx, app, time: 0.0, copied: String::new(), pastes: 0, width: SIZE.x }
     }
 
     /// One frame, with what the pointer and the keys do in it. `Err` with the panic's words if it panicked.
     fn frame(&mut self, events: Vec<egui::Event>) -> Result<Seen, String> {
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)), time: Some(self.time), predicted_dt: 1.0 / 60.0, focused: true, events, ..Default::default() };
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(self.width, SIZE.y))), time: Some(self.time), predicted_dt: 1.0 / 60.0, focused: true, events, ..Default::default() };
         self.time += 1.0 / 60.0;
         let (ctx, app) = (&self.ctx, &mut self.app);
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.run(input, |ctx| app.frame(ctx)))).map_err(|e| {
@@ -800,6 +802,231 @@ mod tests {
         let seen = press(&mut stage, at);
         assert_eq!(make(&stage), (0, false, "M11".to_string(), "$2".to_string()));
         assert!(!has(&seen, "Checked against the machine's manual"));
+    }
+
+    /// The Machinist layout's viewer has its everyday buttons in two groups, the rest under More, and a cube in
+    /// its corner that turns the view to the face clicked.
+    #[test]
+    fn the_viewer_has_its_buttons_in_groups_and_a_cube_that_turns_the_view() {
+        use accesskit::Role;
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("mill.nc");
+        let mut stage = Stage::new(Layout::Machinist, &file);
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        let has = |seen: &Seen, name: &str| seen.controls.iter().any(|c| c.name == name);
+        let ticked = |seen: &Seen, name: &str| seen.controls.iter().find(|c| c.name == name && c.role == Role::CheckBox).map(|c| c.toggled == Some(true));
+        for name in ["3D", "Top", "Front", "Side", "Fit to View", "Path", "Rapids", "Grid", "Solid", "More"] {
+            assert!(has(&seen, name), "no “{}” over the viewer: {:?}", name, names(&seen));
+        }
+        // what was in the row and is wanted only now and then is not there until More is opened
+        assert!(!has(&seen, "Fit") && ticked(&seen, "Tool").is_none() && !has(&seen, "Tool colours"), "{:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "More");
+        assert_eq!(ticked(&seen, "Tool"), Some(true), "More has the tool, drawn as before: {:?}", names(&seen));
+        assert!(!has(&seen, "Tool colours"), "the solid model's settings are for when Solid is on: {:?}", names(&seen));
+        // (the readout beside the viewer has a "Tool" of its own: it is the tick box in the menu that is pressed)
+        let tool = seen.controls.iter().find(|c| c.name == "Tool" && c.role == Role::CheckBox).map(|c| c.rect.center()).unwrap();
+        let seen = press(&mut stage, tool);
+        assert_eq!(ticked(&seen, "Tool"), Some(false), "a tick in More is taken, and the menu stays open for another");
+        let seen = click(&mut stage, &seen, "More");
+        assert!(ticked(&seen, "Tool").is_none(), "a second click on More closes it: {:?}", names(&seen));
+        // ---- with Solid on, More has the solid model's settings, and a panel opened from it is closed beside it ----
+        let seen = click(&mut stage, &seen, "Solid");
+        let seen = click(&mut stage, &seen, "More");
+        for name in ["Tool colours", "Stock...", "Tools (2)..."] {
+            assert!(has(&seen, name), "no “{}” in More with Solid on: {:?}", name, names(&seen));
+        }
+        let seen = click(&mut stage, &seen, "Tools (2)...");
+        assert!(!has(&seen, "Tool colours"), "choosing a panel closes the menu: {:?}", names(&seen));
+        let close = seen.controls.iter().find(|c| c.name.starts_with("Tools ") && !c.name.ends_with("...")).map(|c| c.name.clone()).unwrap_or_else(|| panic!("nothing to close the Tools panel by: {:?}", names(&seen)));
+        let seen = click(&mut stage, &seen, &close);
+        assert!(!has(&seen, &close), "the panel is closed: {:?}", names(&seen));
+        click(&mut stage, &seen, "Solid");
+        // ---- the cube: a click on a face looks straight at it ----
+        let (faces, yaw, tilt) = stage.app.walk_looking();
+        assert!((yaw + 0.6).abs() < 1e-9 && (tilt - 0.9).abs() < 1e-9, "the view starts three-quarter on: {} {}", yaw, tilt);
+        let face = |faces: &[(&'static str, egui::Pos2)], name: &str| faces.iter().find(|f| f.0 == name).map(|f| f.1).unwrap_or_else(|| panic!("no {} on the cube: {:?}", name, faces));
+        assert_eq!(faces.len(), 3, "three faces of a cube are seen from a corner: {:?}", faces);
+        press(&mut stage, face(&faces, "FRONT"));
+        let (faces, yaw, tilt) = stage.app.walk_looking();
+        assert!(yaw.abs() < 1e-9 && tilt.abs() < 1e-9, "a click on FRONT looks at the part from the front: {} {}", yaw, tilt);
+        assert_eq!(faces.len(), 1, "straight on, one face is seen: {:?}", faces);
+    }
+
+    /// With Follow Tool ticked and the view zoomed in, the view goes with the tool: the tool keeps its place on
+    /// screen and the work moves under it. With the whole program in view, or the tick off, the view stays, and
+    /// Reset puts the view back where it was.
+    #[test]
+    fn follow_tool_keeps_the_tool_still_in_a_view_that_is_zoomed_in() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("mill.nc");
+        let mut stage = Stage::new(Layout::Machinist, &file);
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        let none = egui::Modifiers::default();
+        // (the part's own zero, and a place 10 mm along X from it: where they are on screen says where the view is)
+        let zero = |stage: &Stage| stage.app.walk_on_screen([0.0; 3]).unwrap();
+        let scale = |stage: &Stage| (stage.app.walk_on_screen([10.0, 0.0, 0.0]).unwrap() - stage.app.walk_on_screen([0.0; 3]).unwrap()).length();
+        let tool = |stage: &Stage| stage.app.walk_tool_on_screen();
+        let run = |stage: &mut Stage, frames: usize| {
+            for _ in 0..frames {
+                stage.frame(Vec::new()).unwrap();
+            }
+        };
+        assert!(tool(&stage).is_none(), "nothing is being run to begin with");
+        // ---- the whole program in view: the tool moves, and the view does not ----
+        let (zero_fitted, scale_fitted) = (zero(&stage), scale(&stage));
+        let seen = click(&mut stage, &seen, "Play");
+        run(&mut stage, 20);
+        let a = tool(&stage).expect("playing, there is a tool");
+        run(&mut stage, 40);
+        let b = tool(&stage).unwrap();
+        assert!((a - b).length() > 3.0, "the tool moves across the view: {:?} {:?}", a, b);
+        assert!((zero(&stage) - zero_fitted).length() < 0.01, "with the whole program in view the view stays: {:?} {:?}", zero(&stage), zero_fitted);
+        let seen = click(&mut stage, &seen, "Pause");
+        // ---- zoomed in, and the run held: the view stays where it is put ----
+        let viewer = egui::pos2(500.0, 300.0);
+        stage.frame(vec![egui::Event::PointerMoved(viewer)]).unwrap();
+        stage.frame(vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 300.0), modifiers: none }]).unwrap();
+        run(&mut stage, 40);
+        assert!(scale(&stage) > scale_fitted * 1.5, "the wheel zooms in: {} {}", scale(&stage), scale_fitted);
+        let zero_zoomed = zero(&stage);
+        run(&mut stage, 10);
+        assert!((zero(&stage) - zero_zoomed).length() < 0.01, "held, the tool is not moving and neither is the view");
+        // ---- played: the tool keeps its place, and the work moves under it ----
+        let seen = click(&mut stage, &seen, "Play");
+        run(&mut stage, 5);
+        let (a, za) = (tool(&stage).unwrap(), zero(&stage));
+        run(&mut stage, 40);
+        let (b, zb) = (tool(&stage).unwrap(), zero(&stage));
+        assert!((a - b).length() < 0.6, "the tool keeps its place on screen: {:?} {:?}", a, b);
+        assert!((za - zb).length() > 3.0, "and the work moves under it: {:?} {:?}", za, zb);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE);
+        assert!(rect.contains(b), "the tool is in sight: {:?}", b);
+        // ---- Reset: the run is over, and the view is back where it was zoomed to ----
+        let seen = click(&mut stage, &seen, "Reset");
+        assert!(tool(&stage).is_none(), "Reset ends the run");
+        assert!((zero(&stage) - zero_zoomed).length() < 0.6, "Reset puts the view back where it was: {:?} {:?}", zero(&stage), zero_zoomed);
+        // ---- played again, and the tick taken off: the view stays where it then is, and the tool goes on ----
+        let seen = click(&mut stage, &seen, "Play");
+        run(&mut stage, 30);
+        let seen = click(&mut stage, &seen, "Follow Tool");
+        run(&mut stage, 3);
+        let (a, za) = (tool(&stage).unwrap(), zero(&stage));
+        run(&mut stage, 40);
+        let (b, zb) = (tool(&stage).unwrap(), zero(&stage));
+        assert!((za - zb).length() < 0.01, "with the tick off the view stays: {:?} {:?}", za, zb);
+        assert!((a - b).length() > 3.0, "and the tool moves across it: {:?} {:?}", a, b);
+        // ---- ticked again and played on, then Reset: the view goes back to where it was when the tick was put on,
+        // since that is where the view was left ----
+        let seen = click(&mut stage, &seen, "Follow Tool");
+        run(&mut stage, 30);
+        assert!((zero(&stage) - zb).length() > 3.0, "ticked again, the view goes with the tool again");
+        click(&mut stage, &seen, "Reset");
+        assert!((zero(&stage) - zb).length() < 0.6, "Reset takes off only what the view was carried since: {:?} {:?}", zero(&stage), zb);
+        // (none of this changes how far in the view is)
+        assert!(scale(&stage) > scale_fitted * 1.5);
+    }
+
+    /// The simulation bar under the Machinist viewer plays and holds the program by one button, its Follow Tool
+    /// is a tick box, and the status bar says what the checker found in words and opens the list on a click.
+    #[test]
+    fn the_simulation_bar_plays_and_the_status_bar_says_what_was_found() {
+        use accesskit::Role;
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let has = |seen: &Seen, name: &str| seen.controls.iter().any(|c| c.name == name);
+        let ticked = |seen: &Seen, name: &str| seen.controls.iter().find(|c| c.name == name && c.role == Role::CheckBox).map(|c| c.toggled == Some(true));
+        // ---- a program with nothing wrong in it ----
+        let mut stage = Stage::new(Layout::Machinist, &samples.join("mill.nc"));
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        for name in ["Play", "Reset", "Speed:", "0 errors, 0 warnings"] {
+            assert!(has(&seen, name), "no “{}”: {:?}", name, names(&seen));
+        }
+        assert!(!has(&seen, "Pause") && !has(&seen, "Follow"), "{:?}", names(&seen));
+        assert_eq!(ticked(&seen, "Follow Tool"), Some(true), "Follow Tool is a tick box, and on to begin with: {:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "Follow Tool");
+        assert_eq!(ticked(&seen, "Follow Tool"), Some(false), "a click takes the tick off");
+        let seen = click(&mut stage, &seen, "Follow Tool");
+        assert_eq!(ticked(&seen, "Follow Tool"), Some(true), "and another puts it back");
+        // the one button plays, and then holds
+        let seen = click(&mut stage, &seen, "Play");
+        assert!(has(&seen, "Pause") && !has(&seen, "Play"), "playing, the button holds: {:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "Pause");
+        assert!(has(&seen, "Play") && !has(&seen, "Pause"), "held, the button plays: {:?}", names(&seen));
+        click(&mut stage, &seen, "Reset");
+        // ---- a program with faults in it: the count is in words, and a click on it opens the list ----
+        let mut stage = Stage::new(Layout::Machinist, &samples.join("checks_example.nc"));
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        let found = seen.controls.iter().find(|c| c.name.contains(" errors, ") && c.name.contains(" warnings")).map(|c| c.name.clone()).unwrap_or_else(|| panic!("the status bar does not say what was found: {:?}", names(&seen)));
+        assert!(found.starts_with("6 errors, "), "{}", found);
+        assert!(!has(&seen, "10 warnings"), "the list of problems is shut to begin with: {:?}", names(&seen));
+        // (what is found here by the count's words is the dot that follows it: the count itself is just to its left)
+        let count = seen.controls.iter().find(|c| c.name == found).map(|c| c.rect.left_center() - egui::vec2(24.0, 0.0)).unwrap();
+        let seen = press(&mut stage, count);
+        assert!(has(&seen, "10 warnings") && has(&seen, "5 notes"), "a click on the count opens the list of problems: {:?}", names(&seen));
+    }
+
+    /// The Machinist layout's toolbar names its buttons as fully as the window has room for, the wording going
+    /// in a set order as the window narrows, and what stands at its right-hand end stays on the buttons' row.
+    #[test]
+    fn the_toolbar_says_as_much_as_the_window_has_room_for() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("checks_example.nc");
+        let mut stage = Stage::new(Layout::Machinist, &file);
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        let has = |seen: &Seen, name: &str| seen.controls.iter().any(|c| c.name == name);
+        let row = |seen: &Seen, name: &str| seen.controls.iter().find(|c| c.name == name).map(|c| c.rect.center().y).unwrap_or_else(|| panic!("no “{}” on the toolbar: {:?}", name, names(seen)));
+        // ---- in a wide window everything is named in full ----
+        for name in ["New", "Open", "Save", "Find & Replace", "Go to Line", "Syntax Check", "Comment", "Renumber", "Transform", "Send to Machine", "Receive", "OFFLINE", "Controller:", "Auto"] {
+            assert!(has(&seen, name), "no “{}” on the toolbar: {:?}", name, names(&seen));
+        }
+        // the two buttons it had for finding and replacing are one
+        assert!(!has(&seen, "Replace") && !has(&seen, "Find"), "{:?}", names(&seen));
+        // the checker's verdict is on a badge of its own
+        let verdict = seen.controls.iter().find(|c| c.name.ends_with(" errors")).map(|c| c.name.clone()).unwrap_or_else(|| panic!("no verdict on the toolbar: {:?}", names(&seen)));
+        // ---- as the window narrows the wording goes in its order ----
+        let mut before = 0;
+        for width in (560..=1500).rev().step_by(20) {
+            stage.width = width as f32;
+            let seen = stage.settle().unwrap();
+            let level = if has(&seen, "Controller:") {
+                0
+            } else if has(&seen, "Send to Machine") {
+                1
+            } else if has(&seen, "Find & Replace") {
+                2
+            } else {
+                3
+            };
+            assert!(level >= before, "at {} wide the toolbar says more than it did in a wider window", width);
+            // (what goes first is back last: a longer name is never there without the ones that outlast it)
+            assert!(level > 1 || has(&seen, "Find & Replace"), "at {} wide: {:?}", width, names(&seen));
+            assert!(level < 2 || has(&seen, "Send"), "at {} wide: {:?}", width, names(&seen));
+            assert!(level < 3 || has(&seen, "Find"), "at {} wide: {:?}", width, names(&seen));
+            // while the names are the long ones there is room for the right-hand end beside the buttons
+            if level < 3 {
+                assert!((row(&seen, "Auto") - row(&seen, "New")).abs() < 8.0, "at {} wide what stands at the right has left the buttons' row", width);
+            }
+            before = level;
+        }
+        assert_eq!(before, 3, "a narrow window has the short names");
+        // ---- the badge steps through what the checker found ----
+        stage.width = SIZE.x;
+        let seen = stage.settle().unwrap();
+        let place = |seen: &Seen| seen.controls.iter().find(|c| c.name.starts_with("Ln ")).map(|c| c.name.clone()).unwrap_or_else(|| panic!("no line and column on the status bar: {:?}", names(seen)));
+        let first = place(&seen);
+        let seen = click(&mut stage, &seen, &verdict);
+        assert_ne!(place(&seen), first, "a click on the verdict goes to the next problem");
     }
 
     /// The editor, in the Machinist layout, says which units the program is in and converts it; and a right

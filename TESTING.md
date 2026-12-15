@@ -441,7 +441,7 @@ Check these by hand:
 - [ ] **The other branches' windows** (new 2026-11-22): open each branch of the tree on a mill job and a lathe job. Each should open large, with the branches listed on the left, its settings in the middle and a diagram on the right. Stock should show coloured leader lines to the block diagram. Picking another branch on the left should swap windows. Note anything cut off, or any window that opens partly off the screen.
 - [ ] **Wire, plasma, laser, waterjet windows** (new 2026-11-22): on each of these machines open a toolpath by clicking it and open the machine's own branch. The diagram should be the machine's own (kerf, lead-in, overcut, joint; or wire, spark gap, skim, lead-in) with leader lines to the rows. Note anything that still shows a milling cutter.
 - [x] **3D mouse** (new 2026-11-23): tried on 2026-11-23 with a 3Dconnexion SpaceNavigator on USB, read through spacenavd: it pans, zooms and turns, and the directions feel right as they come. Still to try: reading it without spacenavd (needs `packaging/70-bicam-3dmouse.rules` installed), other models, and the speed over a long session.
-- [ ] **Toolbar at any window size** (fixed 2026-11-22): on each machine and in the editor layout, make the window narrow, wide, and maximised. Every toolbar button and the run time, tool count and problem count should be visible, on more rows when it is narrow. Note any size where something is cut off.
+- [ ] **Toolbar at any window size** (fixed 2026-11-22): on each machine and in the editor layout, make the window narrow, wide, and maximised. Every toolbar button and the run time, tool count and problem count should be visible, on more rows when it is narrow. Note any size where something is cut off. (Since 2026-12-13 the Machinist layout's toolbar stays on one row and shortens its names instead, and its run time is on the status bar: see 0f.)
 - [ ] **Job warnings in the Problems report** (new 2026-11-22): open `samples/order_example.bicam` and open Problems on the rail. It should list an Order warning and the job's notes, and the counts on the rail and at the foot of the window should include them. Drag Face to the top: the warning should leave the report. Set up a collision (a clamp in a toolpath's way with avoidance off): it should appear as an error beginning Collision.
 - [ ] **Order and collision checks follow the order** (new 2026-11-22): on a mill job drag Face below another toolpath, and a drill below its tap; on a lathe job drag Finish above Rough, and something below Part off. An orange line beginning Order should appear under the list each time, and go when the order is put right. Collisions should be looked for again after each move. Try it on a job recreated from an .nc file too. Note any Order line that is a false alarm for the way you work.
 - [ ] **Switching machines keeps the toolpaths** (fixed 2026-11-22): open a lathe job, press Mill, then Lathe: the lathe toolpaths should be back as they were. Do the same from Wire and from Laser, with a setting changed first: the setting should be kept.
@@ -694,6 +694,61 @@ through before running one: the changes of station above all.
 - [ ] At the machine, the first time: run it in the air, single block, over
       every change of station.
 
+## 0f. The new look (new 2026-12-13)
+
+The colours, the toolbar icons, the simulation bar and the status bar are in
+both layouts; everything else here is the Machinist layout. Checked by window
+tests and in pictures of the window; not used by hand. Open
+`samples/mill.nc` in the Machinist layout.
+
+- [ ] **Colours**: the window is dark blue-grey with a cyan accent, in both
+      layouts. Switch to the light theme and back (**Theme** on the left
+      strip) and note anything hard to read in either. The light theme has
+      not been looked at since the change.
+- [ ] **Toolbar**: New, Open, Save, **Find & Replace**, **Go to Line**,
+      **Syntax Check**, Comment, Renumber, Transform, **Send to Machine** and
+      Receive each have an outline icon. Narrow the window: Controller: goes
+      first, then Send to Machine becomes Send, Find & Replace becomes Find,
+      and last the icons stand alone, all on one row.
+- [ ] **The badge beside Syntax Check** is green and says No problems. Open
+      `samples/checks_example.nc`: it is red and counts the errors. Click it:
+      the cursor goes to the next problem, as F8 does. Syntax Check itself
+      opens the list.
+- [ ] **The badge beside Controller** says OFFLINE. Connect to the Simulator
+      port in the send window: it should turn green and say CONNECTED. This
+      state has not been seen, even in a picture.
+- [ ] **Viewer buttons**: 3D, Top, Front, Side and **Fit to View** in one
+      frame; Path, Rapids, Grid and Solid in the next. **More** has Tool and,
+      with Solid on, Tool colours, Smooth, Stock and Tools. A panel opened
+      from More has a button beside More to close it.
+- [ ] **View cube**: it turns as the view is turned. Click TOP, FRONT and a
+      side face: the view looks straight at the part from there.
+- [ ] **Legend**: the grid's spacing and the mouse hints are on a card at the
+      bottom left of the view.
+- [ ] **Readout**: cards for Position, Feed Rate, Spindle, Tool, Coolant,
+      Elapsed and Work Offset. Tool names the next tool the program calls;
+      Elapsed is the time so far out of the whole. On `samples/five_axis.nc`
+      there is a Rotary card too, and the column scrolls to reach the last
+      card.
+- [ ] **Simulation bar**: the play button becomes pause while it plays. The
+      Speed slider goes from very slow to very fast, and the number beside it
+      still takes a typed value. **Follow Tool** keeps the line being run in
+      view in the editor. Hover over a band of the tool strip, and click it.
+- [ ] **Follow Tool in the picture** (new 2026-12-15): with the whole program
+      in view, press Play: the view stays still. Zoom in with the wheel and
+      press Play: the tool stays where it is on screen and the work moves
+      under it. Pan and turn the view while it plays. Press Reset: the view
+      is back where you had it. Take the tick off while it plays: the view
+      stops where it is. Note whether zooming in while it plays, which sends
+      the view to the tool, gets in your way.
+- [ ] **Status bar**: a green tick and 0 errors, 0 warnings on a clean
+      program; a warning sign and the counts in colour otherwise. Click the
+      count: the Problems list opens, also when the left strip's panel was
+      shut (fixed 2026-12-13). Hover over Run time for the program at a
+      glance, and click it for Statistics.
+- [ ] **CAM layout**: the same colours, icons on its toolbar, and the same
+      simulation bar and status bar. Nothing else there should have moved.
+
 ## 1. Check against your handbooks before anything runs
 
 These were written from memory. Each is a line or a number in a program that
@@ -868,8 +923,9 @@ Open `samples/plate.dxf` and add a Contour.
 - [ ] With Spindle head on, set **Tool change** room to 80 and give a tool
       a long Sticks out and Holder length: a warning that it cannot be
       changed over the work.
-- [ ] Tick **Follow** under the view and press Play: the work moves under
-      a still tool.
+- [ ] Tick **Follow Tool** under the view, zoom in and press Play: the work
+      moves under a still tool (new 2026-12-15; before then the box did
+      nothing in the CAM layout).
 
 ### 4 and 5 axis (set Rotary axes under Machine)
 - [ ] With Spindle head on and a tilted toolpath (Tilt on a Surface), the

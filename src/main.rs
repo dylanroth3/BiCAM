@@ -7,7 +7,9 @@
 mod app;
 mod editor;
 mod guide;
+mod icons;
 mod preview;
+mod theme;
 #[cfg(feature = "walk")]
 mod walk;
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
@@ -39,6 +41,10 @@ OPTIONS:
     --force                                          send despite errors / overwrite on receive
     --guide                                          print the quick start guide
     --install                                        put BiCAM and its icon in the desktop menu (Linux)
+    --shot <file.png>                                open the window, save a picture of it and close; nothing is remembered
+    --cam, --machinist                               with --shot: the layout to picture (default: the one last used)
+    --sim <seconds>                                  with --shot: the simulation moved on this far
+    --size <WxH>                                     with --shot: the size of the window (default 1360x860)
     -h, --help                                       show this help
 ";
 
@@ -311,6 +317,11 @@ fn main() -> ExitCode {
     let mut baud: Option<u32> = None;
     let mut protocol: Option<Protocol> = None;
     let mut opt = Options::default();
+    // (a picture of the window, see `app::Shot`)
+    let mut shot_to: Option<PathBuf> = None;
+    let mut shot_layout: Option<app::Layout> = None;
+    let mut shot_sim: Option<f64> = None;
+    let mut size = [1360.0_f32, 860.0];
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -357,6 +368,33 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--force" => force = true,
+            "--shot" => match args.next() {
+                Some(p) => shot_to = Some(PathBuf::from(p)),
+                None => {
+                    eprintln!("--shot needs a file to save the picture in, e.g. window.png");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--cam" => shot_layout = Some(app::Layout::Cam),
+            "--machinist" => shot_layout = Some(app::Layout::Machinist),
+            "--sim" => match args.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0) {
+                Some(v) => shot_sim = Some(v),
+                None => {
+                    eprintln!("--sim needs a number of seconds");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--size" => {
+                let given = args.next().unwrap_or_default();
+                let mut parts = given.split(['x', 'X']).map(|v| v.parse::<f32>().ok().filter(|v| *v >= 200.0 && *v <= 8000.0));
+                match (parts.next().flatten(), parts.next().flatten()) {
+                    (Some(w), Some(h)) => size = [w, h],
+                    _ => {
+                        eprintln!("--size needs a width and a height, e.g. 1360x860");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             "--send" => match args.next() {
                 Some(p) => send_port = Some(p),
                 None => {
@@ -454,17 +492,33 @@ fn main() -> ExitCode {
             // the name a desktop matches the window to its launcher by, to show its icon in the taskbar
             .with_app_id("bicam")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default())
-            .with_inner_size([1360.0, 860.0])
+            .with_inner_size(size)
             .with_min_inner_size([720.0, 480.0])
             .with_drag_and_drop(true),
+        // (a window opened for its picture is not the one whose place on the screen is remembered)
+        persist_window: shot_to.is_none(),
         ..Default::default()
     };
+    let shot = shot_to.map(|to| app::Shot::new(to, shot_layout, shot_sim));
+    if shot.is_some() {
+        // a window that is never drawn (a locked screen, say) would wait for ever
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(40));
+            eprintln!("--shot: the window was not drawn in 40 seconds, so no picture was taken");
+            std::process::exit(3);
+        });
+    }
     match eframe::run_native(
         // the name the settings are stored under; kept from before the project was
         // named BiCAM so the tool library and custom codes carry over
         "bicam",
         native,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, files)))),
+        Box::new(move |cc| {
+            Ok(Box::new(match shot {
+                Some(shot) => app::App::for_a_picture(cc, files, shot),
+                None => app::App::new(cc, files),
+            }))
+        }),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

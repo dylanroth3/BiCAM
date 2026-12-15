@@ -17,6 +17,14 @@ Check files without the GUI (exit status is non-zero when errors are found):
 cargo run --release -- --check --dialect grbl part.nc
 ```
 
+Save a picture of the window (it opens, is pictured, and closes; no setting
+is changed). `--cam` or `--machinist` picks the layout and `--sim` moves the
+simulation on by so many seconds:
+
+```bash
+cargo run --release -- --shot window.png --machinist --sim 30 samples/mill.nc
+```
+
 ## Packages
 
 Ready-to-run builds are made into `dist/`:
@@ -52,6 +60,10 @@ See [packaging/README.md](packaging/README.md) for how they are built.
   holes drilled without pecking. Both sets switch off in the Edit menu.
 - **Toolpath preview**: 3D / top / front / side views, pan, zoom, rotate, grid.
   Click a move to jump to its line; the cursor's line is highlighted in the view.
+  In the Machinist layout a view cube in the corner turns with the view, and a
+  click on one of its faces looks straight at the part from that side; what is
+  wanted less often (the tool, the machine, the solid model's settings) is
+  under More.
 - **Tool colours**: the solid model is tinted by the tool that cut each
   surface, matching the tool bands on the timeline (mill, lathe and 4/5-axis).
 - **Work offset tabs**: when a program uses more than one work offset (G54-G59,
@@ -95,6 +107,9 @@ See [packaging/README.md](packaging/README.md) for how they are built.
 - **Simulation**: play the program back at adjustable speed, with the executing
   line followed in the editor. A strip above the time slider shows which tool is
   working when, one coloured band per tool; click a band to jump to that tool.
+  With **Follow Tool** ticked and the view zoomed in, the view goes with the
+  tool, so the tool stays still and the work moves under it; Reset puts the
+  view back. With the whole program in view, nothing moves.
 - **Solid view** (the Solid box above the preview): shows the stock with the
   material the tool removes, for 3-axis milling. It follows the simulation, or
   shows the finished part when nothing is playing. Tool diameters are detected
@@ -144,9 +159,16 @@ See [packaging/README.md](packaging/README.md) for how they are built.
   SEND function) and opens it in a new tab; headless:
   `bicam --receive /dev/ttyUSB0 saved.nc`.
   No machine? Choose the **Simulator** port (or `--send sim`) to try it out.
-- **Layouts** (View menu): *Machinist* puts the preview and an X/Y/Z readout on top,
-  the code below, and the panels behind an icon rail; *CAM* is a toolbar with
-  toolpath buttons, the toolpaths panel and the viewer, without the editor.
+- **Layouts** (View menu): *Machinist* puts the preview on top with a column of
+  readout cards beside it (position, feed, spindle, tool and the next tool,
+  coolant, time so far out of the whole, work offset), the code below, and the
+  panels behind an icon rail; *CAM* is a toolbar with toolpath buttons, the
+  toolpaths panel and the viewer, without the editor.
+- **Look**: a dark blue-grey theme with a cyan accent (and a light one), with
+  outline icons on the toolbars. The Machinist toolbar has a badge for what the
+  checker found (green, amber or red; a click goes to the next problem) and one
+  for whether a machine is connected. In a narrow window its names shorten and
+  then give way to the icons.
 - **Cut, copy and paste with the mouse**: a right click in the editor brings up
   Cut, Copy, Paste and Select all. A right click on the selection leaves it
   selected; anywhere else it puts the cursor there.

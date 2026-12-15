@@ -5,6 +5,7 @@ use crate::gcode::interp::Options;
 use crate::gcode::reference::{Dialect, CODES};
 use crate::gcode::transform::{self, Geometry};
 use crate::gcode::{analyze_with, Analysis, Checks, Severity};
+use crate::icons::{Icon, IconButton, Pill};
 use crate::preview::{format_duration, Preview};
 use bicam::sender::{self, Flow, LogKind, Parity, PortConfig, Protocol, Sender, State};
 use eframe::egui;
@@ -1082,9 +1083,89 @@ pub struct App {
     kept_checked: f64,
     /// The Compare window: whether it is up, and what it is showing.
     compare: CompareUi,
+    /// The picture of the window this run was started to take (`--shot`), if it was.
+    shot: Option<Shot>,
+}
+
+/// A picture of the window, asked for with `--shot`: the program opens, draws itself, saves the picture and
+/// closes. It is how the look of the window is checked where no one is at the screen to look.
+pub struct Shot {
+    /// Where the picture goes: a PNG.
+    to: PathBuf,
+    /// The layout to picture, where one is asked for: the one last used otherwise.
+    layout: Option<Layout>,
+    /// How far on the simulation is moved, in seconds, where that is asked for.
+    sim: Option<f64>,
+    /// When the first frame was drawn, and whether the picture has been asked for.
+    since: Option<f64>,
+    asked: bool,
+}
+
+impl Shot {
+    /// How long the window is given to draw itself before its picture is taken, in seconds: the program is
+    /// checked and the cut stock worked out over its first frames.
+    const WAIT: f64 = 1.5;
+
+    pub fn new(to: PathBuf, layout: Option<Layout>, sim: Option<f64>) -> Self {
+        Self { to, layout, sim, since: None, asked: false }
+    }
 }
 
 impl App {
+    /// The program as it opens to have its picture taken (`--shot`). The settings are the user's own, so it
+    /// looks as theirs does, but nothing of this run is kept: no settings, and no copies of unsaved work.
+    pub fn for_a_picture(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>, shot: Shot) -> Self {
+        let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        if let Some(layout) = shot.layout {
+            settings.layout = layout;
+        }
+        // (the guide does not open by itself: it would be in front of everything)
+        settings.guide_seen = true;
+        let mut app = Self::build(&cc.egui_ctx, settings, files, false);
+        app.shot = Some(shot);
+        app
+    }
+
+    /// One frame of having the window's picture taken: wait until the window has drawn itself, ask for the
+    /// picture, and when it comes write it and close.
+    fn take_shot(&mut self, ctx: &egui::Context) {
+        let Some(shot) = self.shot.as_mut() else { return };
+        ctx.request_repaint();
+        let now = ctx.input(|i| i.time);
+        let since = *shot.since.get_or_insert(now);
+        let came = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(picture) = came {
+            let [w, h] = picture.size;
+            // (what is on the screen is what the colours are: nothing shows through a window)
+            let bytes: Vec<u8> = picture.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b(), 255]).collect();
+            match image::save_buffer(&shot.to, &bytes, w as u32, h as u32, image::ColorType::Rgba8) {
+                Ok(()) => println!("Saved a picture of the window, {} x {}, in {}", w, h, shot.to.display()),
+                Err(e) => {
+                    eprintln!("Could not save the picture in {}: {}", shot.to.display(), e);
+                    std::process::exit(1);
+                }
+            }
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if shot.asked {
+            return;
+        }
+        if let (Some(t), Some(doc)) = (shot.sim, self.docs.get_mut(self.active)) {
+            doc.preview.sim_t = t;
+        }
+        if now - since > Shot::WAIT {
+            shot.asked = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         let settings: Settings = cc
             .storage
@@ -1627,6 +1708,7 @@ impl App {
             recovered_open: false,
             kept_checked: 0.0,
             compare: CompareUi::default(),
+            shot: None,
         };
         bicam::gcode::reference::set_custom(&app.settings.custom_codes);
         // a library of holding devices from before the standard set grew is brought up to it, once
@@ -2799,92 +2881,126 @@ impl App {
             return;
         }
         let pal = Palette::new(self.settings.dark);
+        let theme = crate::theme::Theme::new(self.settings.dark);
         let doc = &self.docs[self.active];
         let can_undo_tool = !doc.tool_undo.is_empty();
         let dirty = doc.dirty;
         let errors = doc.analysis.count(Severity::Error);
         let warnings = doc.analysis.count(Severity::Warning);
-        // each button is an icon with a word beside it; the words go when the
-        // window is too narrow to hold them, leaving the icons and their tooltips
-        let roomy = ui.available_width() > 1150.0;
-        let btn = |ui: &mut egui::Ui, icon: &str, label: &str, tip: &str, color: Option<egui::Color32>| -> bool {
-            let text = if roomy { format!("{}  {}", icon, label) } else { icon.to_string() };
-            let mut text = RichText::new(text).size(14.0);
-            if let Some(c) = color {
-                text = text.color(c);
-            }
-            ui.add(egui::Button::new(text).frame(false).min_size(egui::vec2(28.0, 28.0)))
-                .on_hover_text(tip)
-                .clicked()
+        // the checker's verdict, as its badge says it
+        let (verdict, verdict_colour) = if errors > 0 {
+            (format!("{} error{}", errors, if errors == 1 { "" } else { "s" }), pal.error)
+        } else if warnings > 0 {
+            (format!("{} warning{}", warnings, if warnings == 1 { "" } else { "s" }), pal.warning)
+        } else {
+            ("No problems".to_string(), theme.ok)
+        };
+        // whether a machine is on the other end of the link
+        let connected = self.send.link.is_some();
+        let link = if connected { "CONNECTED" } else { "OFFLINE" };
+        // ---- how much of the wording there is room for -------------------------------------------------------
+        // Every button is a picture with its name beside it, and the names are as full as the window has room
+        // for. As it narrows the word "Controller" goes first, then "Send to Machine" is "Send", then "Find &
+        // Replace" is "Find", and at the last the pictures stand alone, with their tooltips to say what they are.
+        const WORDS: f32 = 12.5;
+        const GAP: f32 = 6.0;
+        let find_name = |level: usize| if level < 3 { "Find & Replace" } else { "Find" };
+        let send_name = |level: usize| if level < 2 { "Send to Machine" } else { "Send" };
+        let dialect_name = self.settings.dialect.name();
+        let (level, right_needs) = {
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            let wide = |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_string(), body.clone(), egui::Color32::WHITE).size().x);
+            let right = |level: usize| -> f32 {
+                let mut w = Pill::width(ui, link, level < 4) + GAP;
+                if level < 1 {
+                    w += wide("Controller:") + GAP;
+                }
+                // (the Auto switch, and the list of controllers with its arrow)
+                w + wide("Auto") + 8.0 + GAP + wide(dialect_name) + 30.0
+            };
+            let left = |level: usize| -> f32 {
+                let named = level < 4;
+                let mut w = 0.0;
+                for name in ["New", "Open", "Save", find_name(level), "Go to Line", "Syntax Check", "Comment", "Renumber", "Transform", send_name(level), "Receive"] {
+                    w += IconButton::width(ui, name, WORDS, named) + GAP;
+                }
+                if can_undo_tool {
+                    w += IconButton::width(ui, "Undo tool", WORDS, named) + GAP;
+                }
+                // (the verdict's badge, and the three lines between the groups)
+                w + Pill::width(ui, &verdict, named) + GAP + 3.0 * (1.0 + GAP)
+            };
+            let room = ui.available_width() - 6.0;
+            let level = (0..4).find(|l| left(*l) + right(*l) <= room).unwrap_or(4);
+            (level, right(level))
+        };
+        let named = level < 4;
+        let btn = |ui: &mut egui::Ui, icon: Icon, label: &str, tip: &str, color: Option<egui::Color32>| -> bool {
+            ui.add(IconButton::new(icon, label).named(named).size(WORDS).colour(color)).on_hover_text(tip).clicked()
         };
         // (the buttons flow onto another row when the window is too narrow for one: nothing is cut off)
         ui.horizontal_wrapped(|ui| {
             // (a button that does not fit goes to the next row whole: its name is never folded to fit)
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.spacing_mut().item_spacing.x = if roomy { 8.0 } else { 2.0 };
+            ui.spacing_mut().item_spacing.x = if named { GAP } else { 2.0 };
             // ---- file ---------------------------------------------------------
-            if btn(ui, "\u{1F4C4}", "New", "New file (Ctrl+N)", None) {
+            if btn(ui, Icon::New, "New", "New file (Ctrl+N)", None) {
                 actions.push(Action::New);
             }
-            if btn(ui, "\u{1F4C2}", "Open", "Open a file (Ctrl+O)", None) {
+            if btn(ui, Icon::Open, "Open", "Open a file (Ctrl+O)", None) {
                 actions.push(Action::Open);
             }
             // bright while there is something to save
             let save_color = if dirty { Some(ui.visuals().strong_text_color()) } else { Some(ui.visuals().weak_text_color()) };
-            if btn(ui, "\u{1F4BE}", "Save", if dirty { "Save (Ctrl+S)" } else { "Save (Ctrl+S). Nothing has changed since the last save" }, save_color) {
+            if btn(ui, Icon::Save, "Save", if dirty { "Save (Ctrl+S)" } else { "Save (Ctrl+S). Nothing has changed since the last save" }, save_color) {
                 actions.push(Action::Save);
             }
-            ui.separator();
+            ui.add(egui::Separator::default().spacing(1.0));
             // ---- find your way around --------------------------------------------
-            if btn(ui, "\u{1F50D}", "Find", "Find (Ctrl+F)", None) {
-                actions.push(Action::Find(false));
-            }
-            if btn(ui, "\u{1F501}", "Replace", "Find and replace (Ctrl+H)", None) {
+            if btn(ui, Icon::Find, find_name(level), "Find, and replace (Ctrl+H). Ctrl+F opens it to find only", None) {
                 actions.push(Action::Find(true));
             }
-            if btn(ui, "#", "Go to line", "Go to a line number (Ctrl+G)", None) {
+            if btn(ui, Icon::GoTo, "Go to Line", "Go to a line number (Ctrl+G)", None) {
                 actions.push(Action::Goto);
             }
-            // the checker's verdict, and a way to step through what it found
-            let (icon, label, color) = if errors > 0 {
-                ("\u{26A0}", format!("{} error{}", errors, if errors == 1 { "" } else { "s" }), Some(pal.error))
-            } else if warnings > 0 {
-                ("\u{26A0}", format!("{} warning{}", warnings, if warnings == 1 { "" } else { "s" }), Some(pal.warning))
-            } else {
-                ("\u{2714}", "No problems".to_string(), Some(pal.comment))
-            };
-            if btn(ui, icon, &label, "Jump to the next problem (F8)", color) {
+            // the checker: what it found, and a badge with its verdict that steps through the problems
+            if btn(ui, Icon::Check, "Syntax Check", "The program is checked as you type. Click for the list of what the checker found", None) {
+                self.bottom_tab = BottomTab::Problems;
+                self.settings.rail_open = true;
+                self.settings.show_bottom = true;
+            }
+            if ui.add(Pill::new(&verdict, verdict_colour).named(named)).on_hover_text("Jump to the next problem (F8)").clicked() {
                 actions.push(Action::NextProblem);
             }
-            ui.separator();
+            ui.add(egui::Separator::default().spacing(1.0));
             // ---- change the program ------------------------------------------------
-            if btn(ui, "\u{1F4AC}", "Comment", "Comment or uncomment the selected lines (Ctrl+/)", None) {
+            if btn(ui, Icon::Comment, "Comment", "Comment or uncomment the selected lines (Ctrl+/)", None) {
                 actions.push(Action::ToggleComment);
             }
-            if btn(ui, "\u{1F522}", "Renumber", "Renumber the N words...", None) {
+            if btn(ui, Icon::Renumber, "Renumber", "Renumber the N words...", None) {
                 self.tools.renumber_open = true;
             }
-            if btn(ui, "\u{1F4D0}", "Transform", "Move, rotate, scale or mirror the program, or scale its feeds...", None) {
+            if btn(ui, Icon::Transform, "Transform", "Move, rotate, scale or mirror the program, or scale its feeds...", None) {
                 self.tools.transform_open = true;
             }
             // only there when there is something to take back
-            if can_undo_tool && btn(ui, "\u{21A9}", "Undo tool", "Undo the last Tools operation", None) {
+            if can_undo_tool && btn(ui, Icon::Undo, "Undo tool", "Undo the last Tools operation", None) {
                 actions.push(Action::UndoTool);
             }
-            ui.separator();
+            ui.add(egui::Separator::default().spacing(1.0));
             // ---- the machine -------------------------------------------------------
-            if btn(ui, "\u{1F4E4}", "Send", "Send this program to the machine...", None) {
+            if btn(ui, Icon::Send, send_name(level), "Send this program to the machine...", None) {
                 actions.push(Action::SendWindow);
             }
-            if btn(ui, "\u{1F4E5}", "Receive", "Receive a program from the machine...", None) {
+            if btn(ui, Icon::Receive, "Receive", "Receive a program from the machine...", None) {
                 actions.push(Action::SendWindow);
             }
             // (what stands at the right has a row of its own when there is not room left for it on this one)
-            if ui.available_size_before_wrap().x < 430.0 {
+            if ui.available_size_before_wrap().x < right_needs {
                 ui.end_row();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = GAP;
                 egui::ComboBox::from_id_salt("toolbar_dialect")
                     .selected_text(self.settings.dialect.name())
                     .show_ui(ui, |ui| {
@@ -2896,91 +3012,95 @@ impl App {
                     .on_hover_text("The machine this program is checked and previewed for");
                 ui.toggle_value(&mut self.settings.auto_detect, "Auto")
                     .on_hover_text("Choose mill, lathe or 3D printer from the program itself, each time it changes or you switch tabs");
-                if roomy {
-                    ui.label("Controller");
+                if level < 1 {
+                    ui.label("Controller:");
                 }
-                // ---- the program at a glance ------------------------------------------
-                let st = &self.docs[self.active].analysis.stats;
-                let lines = self.docs[self.active].analysis.lines.len();
-                let (k, unit) = if st.metric { (1.0, "mm") } else { (1.0 / 25.4, "in") };
-                let kind = if st.lathe && st.live_tooling {
-                    "Mill-turn"
-                } else if st.lathe {
-                    "Lathe"
-                } else if self.settings.dialect.is_printer() {
-                    "3D print"
+                // ---- the link to the machine ------------------------------------------
+                let (colour, tip) = if connected {
+                    (theme.ok, format!("Connected to {}. Click for the link to the machine", if self.settings.port.path == sender::SIM_PORT { "the simulated machine" } else { self.settings.port.path.as_str() }))
                 } else {
-                    match st.rotary_used.iter().filter(|u| **u).count() {
-                        0 => "3-axis mill",
-                        1 => "4-axis mill",
-                        _ => "5-axis mill",
-                    }
+                    (ui.visuals().weak_text_color(), "Not connected to a machine. Click to set up the link and connect".to_string())
                 };
-                // lathe moves are stored as [z, 0, radius]
-                let size = st.cut_bounds.or(st.bounds).map(|(lo, hi)| {
-                    if st.lathe {
-                        format!("{:.1} dia x {:.1} {}", hi[2].abs().max(lo[2].abs()) * 2.0 * k, (hi[0] - lo[0]) * k, unit)
-                    } else {
-                        format!("{:.1} x {:.1} x {:.1} {}", (hi[0] - lo[0]) * k, (hi[1] - lo[1]) * k, (hi[2] - lo[2]) * k, unit)
-                    }
-                });
-                let tools = st.tools.len();
-                let tools_text = format!("{} tool{}", tools, if tools == 1 { "" } else { "s" });
-                // as much as fits: the run time always, then tools, then size
-                let width = ui.available_width();
-                let mut parts = vec![format!("\u{23F1} {}", format_duration(st.time))];
-                if width > 230.0 && tools > 0 {
-                    parts.push(tools_text.clone());
-                }
-                if let (true, Some(sz)) = (width > 470.0, &size) {
-                    parts.push(sz.clone());
-                }
-                ui.separator();
-                let overview = ui
-                    .add(egui::Label::new(RichText::new(parts.join("   ")).size(13.0)).sense(egui::Sense::click()))
-                    .on_hover_ui(|ui| {
-                        ui.label(RichText::new("Program overview").strong());
-                        egui::Grid::new("overview_tip").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
-                            let weak = ui.visuals().weak_text_color();
-                            let mut row = |a: &str, b: String| {
-                                ui.label(RichText::new(a).color(weak));
-                                ui.label(RichText::new(b).monospace());
-                                ui.end_row();
-                            };
-                            row("Kind", kind.to_string());
-                            row("Run time", format!("about {}", format_duration(st.time)));
-                            row("Lines", lines.to_string());
-                            row("Tools", if tools == 0 { "none".to_string() } else { format!("{} ({} changes)", st.tools.iter().map(|t| format!("T{}", t)).collect::<Vec<_>>().join(" "), st.tool_changes) });
-                            row("Cutting", format!("{:.1} {}", st.feed_len * k, unit));
-                            row("Rapid", format!("{:.1} {}", st.rapid_len * k, unit));
-                            if let Some(sz) = &size {
-                                row("Cut size", sz.clone());
-                            }
-                            if st.wcs_used.len() > 1 {
-                                row("Work offsets", st.wcs_used.iter().map(|w| bicam::gcode::interp::wcs_name(*w)).collect::<Vec<_>>().join(" "));
-                            }
-                            if st.pallet_changes > 0 {
-                                row("Pallets", format!("{} ({} changes)", st.pallets_used.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "), st.pallet_changes));
-                            }
-                            row("Problems", if errors + warnings == 0 { "none".to_string() } else { format!("{} errors, {} warnings", errors, warnings) });
-                        });
-                        ui.label(RichText::new("Click for the full statistics").size(11.0).color(ui.visuals().weak_text_color()));
-                    });
-                if overview.clicked() {
-                    self.bottom_tab = BottomTab::Stats;
-                    self.settings.rail_open = true;
-                    self.settings.show_bottom = true;
+                if ui.add(Pill::new(link, colour).named(named)).on_hover_text(tip).clicked() {
+                    actions.push(Action::SendWindow);
                 }
             });
         });
     }
 
+    /// The program at a glance, as a tip shows it: what kind it is, how long it runs, its tools and its size.
+    fn overview_tip(ui: &mut egui::Ui, a: &Analysis, dialect: Dialect) {
+        let st = &a.stats;
+        let (errors, warnings) = (a.count(Severity::Error), a.count(Severity::Warning));
+        let (k, unit) = if st.metric { (1.0, "mm") } else { (1.0 / 25.4, "in") };
+        let kind = if st.lathe && st.live_tooling {
+            "Mill-turn"
+        } else if st.lathe {
+            "Lathe"
+        } else if dialect.is_printer() {
+            "3D print"
+        } else {
+            match st.rotary_used.iter().filter(|u| **u).count() {
+                0 => "3-axis mill",
+                1 => "4-axis mill",
+                _ => "5-axis mill",
+            }
+        };
+        // lathe moves are stored as [z, 0, radius]
+        let size = st.cut_bounds.or(st.bounds).map(|(lo, hi)| {
+            if st.lathe {
+                format!("{:.1} dia x {:.1} {}", hi[2].abs().max(lo[2].abs()) * 2.0 * k, (hi[0] - lo[0]) * k, unit)
+            } else {
+                format!("{:.1} x {:.1} x {:.1} {}", (hi[0] - lo[0]) * k, (hi[1] - lo[1]) * k, (hi[2] - lo[2]) * k, unit)
+            }
+        });
+        let tools = st.tools.len();
+        ui.label(RichText::new("Program overview").strong());
+        egui::Grid::new("overview_tip").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
+            let weak = ui.visuals().weak_text_color();
+            let mut row = |a: &str, b: String| {
+                ui.label(RichText::new(a).color(weak));
+                ui.label(RichText::new(b).monospace());
+                ui.end_row();
+            };
+            row("Kind", kind.to_string());
+            row("Run time", format!("about {}", format_duration(st.time)));
+            row("Lines", a.lines.len().to_string());
+            row("Tools", if tools == 0 { "none".to_string() } else { format!("{} ({} changes)", st.tools.iter().map(|t| format!("T{}", t)).collect::<Vec<_>>().join(" "), st.tool_changes) });
+            row("Cutting", format!("{:.1} {}", st.feed_len * k, unit));
+            row("Rapid", format!("{:.1} {}", st.rapid_len * k, unit));
+            if let Some(sz) = &size {
+                row("Cut size", sz.clone());
+            }
+            if st.wcs_used.len() > 1 {
+                row("Work offsets", st.wcs_used.iter().map(|w| bicam::gcode::interp::wcs_name(*w)).collect::<Vec<_>>().join(" "));
+            }
+            if st.pallet_changes > 0 {
+                row("Pallets", format!("{} ({} changes)", st.pallets_used.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "), st.pallet_changes));
+            }
+            row("Problems", if errors + warnings == 0 { "none".to_string() } else { format!("{} errors, {} warnings", errors, warnings) });
+        });
+        ui.label(RichText::new("Click for the full statistics").size(11.0).color(ui.visuals().weak_text_color()));
+    }
+
     fn tab_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let accent = crate::theme::Theme::new(self.settings.dark).accent;
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, d) in self.docs.iter().enumerate() {
                     let label = format!("{}{}", d.name(), if d.dirty { " *" } else { "" });
-                    let r = ui.selectable_label(i == self.active, label);
+                    let r = ui
+                        .scope(|ui| {
+                            // (the tab in front is a shade lighter than the strip, not a block of colour)
+                            ui.visuals_mut().selection.bg_fill = ui.visuals().window_fill;
+                            ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+                            ui.selectable_label(i == self.active, label)
+                        })
+                        .inner;
+                    if i == self.active {
+                        let under = r.rect.bottom() + 1.0;
+                        ui.painter().hline(r.rect.x_range(), under, egui::Stroke::new(2.0_f32, accent));
+                    }
                     let r = match &d.path {
                         Some(p) => r.on_hover_text(p.display().to_string()),
                         None => r,
@@ -2991,7 +3111,7 @@ impl App {
                     if r.middle_clicked() {
                         actions.push(Action::Close(i));
                     }
-                    if ui.small_button("x").on_hover_text("Close").clicked() {
+                    if ui.add(egui::Button::new("\u{00D7}").small().frame(false)).on_hover_text("Close").clicked() {
                         actions.push(Action::Close(i));
                     }
                     ui.separator();
@@ -3014,39 +3134,68 @@ impl App {
             doc.analysis.count(Severity::Warning),
             doc.analysis.count(Severity::Info),
         );
+        let theme = crate::theme::Theme::new(self.settings.dark);
         ui.horizontal(|ui| {
+            // the bar is small and quiet: it is there to be glanced at
+            ui.spacing_mut().item_spacing.x = 7.0;
+            for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                ui.style_mut().text_styles.insert(style, egui::FontId::proportional(12.5));
+            }
+            let quiet = ui.visuals().text_color().gamma_multiply(0.82);
+            ui.visuals_mut().override_text_color = Some(quiet);
+            let weak = ui.visuals().weak_text_color();
+            // (a dot between one thing and the next)
+            let dot = |ui: &mut egui::Ui| {
+                ui.label(RichText::new("\u{2022}").size(9.5).color(weak));
+            };
             ui.label(format!("Ln {}, Col {}", doc.editor.cursor_line + 1, doc.editor.cursor_col + 1));
-            ui.separator();
+            dot(ui);
             ui.label(format!("{} lines", doc.analysis.lines.len()));
-            ui.separator();
+            dot(ui);
+            // what the checker found: a green tick where there is nothing, and the worst of it in its colour
+            let count = |n: usize, what: &str| format!("{} {}{}", n, what, if n == 1 { "" } else { "s" });
+            let mut found = format!("{}, {}", count(e, "error"), count(w, "warning"));
+            if n > 0 {
+                found += &format!(", {}", count(n, "note"));
+            }
+            let (sign, colour) = if e > 0 { (Icon::Alert, Some(pal.error)) } else if w > 0 { (Icon::Alert, Some(pal.warning)) } else { (Icon::Check, None) };
             let problems = ui
-                .add(
-                    egui::Label::new(
-                        RichText::new(format!("{} errors  {} warnings  {} notes", e, w, n)).color(if e > 0 {
-                            pal.error
-                        } else if w > 0 {
-                            pal.warning
-                        } else {
-                            ui.visuals().text_color()
-                        }),
-                    )
-                    .sense(egui::Sense::click()),
-                )
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    crate::icons::mark(ui, sign, colour.unwrap_or(theme.ok));
+                    let found = RichText::new(found);
+                    ui.add(egui::Label::new(match colour { Some(c) => found.color(c), None => found }).sense(egui::Sense::click()))
+                })
+                .inner
                 .on_hover_text("Show problems");
             if problems.clicked() {
+                // (the list is on the rail's panel, which may be shut)
+                self.settings.rail_open = true;
                 self.settings.show_bottom = true;
                 self.bottom_tab = BottomTab::Problems;
             }
-            ui.separator();
-            ui.label(format!("Run time ~{}", format_duration(doc.analysis.stats.time)));
-            ui.separator();
+            dot(ui);
+            let run_time = format!("Run time ~{}", format_duration(doc.analysis.stats.time));
+            if self.settings.layout == Layout::Machinist {
+                // (the program at a glance on hover, and the full statistics on a click)
+                let dialect = self.settings.dialect;
+                let run = ui.add(egui::Label::new(run_time).sense(egui::Sense::click())).on_hover_ui(|ui| Self::overview_tip(ui, &doc.analysis, dialect));
+                if run.clicked() {
+                    self.bottom_tab = BottomTab::Stats;
+                    self.settings.rail_open = true;
+                    self.settings.show_bottom = true;
+                }
+            } else {
+                ui.label(run_time);
+            }
+            dot(ui);
             ui.label(self.settings.dialect.name());
             if let Some(units) = &units {
-                ui.separator();
+                dot(ui);
                 // amber when the program does not say, or says one thing and looks like the other
                 let doubt = units.stated.is_none() || units.doubtful();
                 let said = ui
-                    .add(egui::Button::new(RichText::new(units_label(units)).color(if doubt { pal.warning } else { ui.visuals().text_color() })).frame(false))
+                    .add(egui::Button::new(RichText::new(units_label(units)).color(if doubt { pal.warning } else { quiet })).frame(false))
                     .on_hover_text(format!("{}.\nClick to convert the program, or to write its units at the top", units.says()));
                 let id = ui.make_persistent_id("units_menu");
                 if said.clicked() {
@@ -3060,7 +3209,7 @@ impl App {
                 });
             }
             if let Some((msg, _)) = &self.status {
-                ui.separator();
+                dot(ui);
                 ui.weak(msg);
             }
         });
@@ -4126,7 +4275,6 @@ impl App {
     /// readout across the top. The editor fills what is left.
     fn machinist_panels(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>, sim_line: &mut Option<usize>) {
         self.rail(ctx, actions);
-        let pal = Palette::new(self.settings.dark);
         let dark = self.settings.dark;
         if !self.settings.show_preview {
             return;
@@ -4142,8 +4290,8 @@ impl App {
                 let open_library = &mut open_lib;
                 egui::SidePanel::right("readout")
                     .resizable(false)
-                    .exact_width(186.0)
-                    .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10.0, 8.0)))
+                    .exact_width(200.0)
+                    .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8.0, 8.0)))
                     .show_inside(ui, |ui| {
                         // follow the simulation while it runs, otherwise the cursor
                         let line = doc.preview.sim_src_line.unwrap_or(doc.editor.cursor_line);
@@ -4161,77 +4309,103 @@ impl App {
                             (false, Some(p)) => (p, "mm"),
                             (_, None) => (snap.pos, unit),
                         };
-                        let heading = |ui: &mut egui::Ui, title: &str, note: &str| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(title).size(11.5).color(ui.visuals().weak_text_color()));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(note).size(11.5).color(ui.visuals().weak_text_color()));
-                                });
-                            });
-                        };
-                        let big = |ui: &mut egui::Ui, name: &str, value: f64, color: egui::Color32| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(name).size(16.0).color(color));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(format!("{:.3}", value)).monospace().size(19.0).strong());
-                                });
-                            });
-                        };
-                        // ---- where the tool is ------------------------------------------
-                        heading(ui, "Position", pos_unit);
-                        for (i, name) in ["X", "Y", "Z"].iter().enumerate() {
-                            if lathe && i == 1 && !doc.analysis.stats.y_axis {
-                                continue;
-                            }
-                            big(ui, if lathe && i == 0 { "X dia" } else { name }, pos[i], pal.axis);
-                        }
-                        // rotary axes, when the program has any; a lathe's is its spindle, called C
-                        let rot = doc.preview.sim_rot.unwrap_or(snap.rot);
-                        let rot_names: [&str; 3] = if lathe { ["C", "", ""] } else { ["A", "B", "C"] };
-                        if doc.analysis.stats.rotary_used.iter().any(|u| *u) {
-                            ui.add_space(4.0);
-                            heading(ui, "Rotary", "deg");
-                            for (i, name) in rot_names.iter().enumerate() {
-                                if doc.analysis.stats.rotary_used[i] {
-                                    big(ui, name, rot[i], pal.arc);
-                                }
-                            }
-                        }
-                        ui.add_space(4.0);
-                        ui.separator();
-                        // ---- what the machine is doing ------------------------------------
-                        heading(ui, "Status", "");
-                        egui::Grid::new("readout_grid").num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
-                            let row = |ui: &mut egui::Ui, label: &str, value: String| {
-                                ui.label(RichText::new(label).color(ui.visuals().weak_text_color()));
-                                ui.label(RichText::new(value).monospace());
-                                ui.end_row();
-                            };
-                            row(ui, "Feed", format!("{:.0} {}/min", snap.feed, unit));
-                            row(
-                                ui,
-                                "Spindle",
-                                match snap.spindle_dir {
-                                    0 => "off".to_string(),
-                                    1 => format!("{:.0} CW", snap.spindle),
-                                    _ => format!("{:.0} CCW", snap.spindle),
-                                },
-                            );
-                            row(ui, "Tool", format!("T{}", snap.tool));
-                            if doc.analysis.stats.wcs_used.len() > 1 {
-                                row(ui, "Offset", bicam::gcode::interp::wcs_name(snap.wcs));
-                            }
-                            if doc.analysis.stats.pallets_used.len() > 1 {
-                                row(ui, "Pallet", snap.pallet.to_string());
-                            }
-                            row(ui, "Coolant", if snap.coolant { "on" } else { "off" }.to_string());
-                            row(ui, "Elapsed", format_duration(snap.time));
-                        });
-                        // ---- which line this is about ---------------------------------------
-                        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                            ui.add_space(2.0);
+                        // ---- which line this is about: at the foot, whatever else there is room for ----
+                        egui::TopBottomPanel::bottom("readout_about").frame(egui::Frame::none()).show_separator_line(false).show_inside(ui, |ui| {
                             let about = if simulating { format!("Simulating line {}", line + 1) } else { format!("After line {}", line + 1) };
                             ui.label(RichText::new(about).size(11.5).color(ui.visuals().weak_text_color()));
+                        });
+                        // (a short window scrolls the cards: none is cut off)
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            /// A card: a rounded box a shade lighter than the panel it stands on, and as wide.
+                            fn card(ui: &mut egui::Ui, inside: impl FnOnce(&mut egui::Ui)) {
+                                let (fill, rim) = (ui.visuals().window_fill, ui.visuals().window_stroke);
+                                egui::Frame::none().fill(fill).stroke(rim).rounding(7.0).inner_margin(egui::Margin::symmetric(10.0, 5.0)).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    inside(ui);
+                                });
+                            }
+                            let (weak, bright) = (ui.visuals().weak_text_color(), ui.visuals().strong_text_color());
+                            // what a card is about, small, with its unit at the far end
+                            let title = |ui: &mut egui::Ui, name: &str, note: &str| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(name).size(11.0).color(weak));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(RichText::new(note).size(11.0).color(weak));
+                                    });
+                                });
+                            };
+                            // an axis and where it stands, large
+                            let big = |ui: &mut egui::Ui, name: &str, value: f64| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(name).size(14.0));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(RichText::new(format!("{:.3}", value)).monospace().size(18.0).color(bright));
+                                    });
+                                });
+                            };
+                            // a card of axes, with a thin line between one and the next
+                            let axes = |ui: &mut egui::Ui, name: &str, unit: &str, rows: &[(&str, f64)]| {
+                                card(ui, |ui| {
+                                    title(ui, name, unit);
+                                    for (k, (axis, value)) in rows.iter().enumerate() {
+                                        if k > 0 {
+                                            ui.add(egui::Separator::default().spacing(1.0));
+                                        }
+                                        big(ui, axis, *value);
+                                    }
+                                });
+                            };
+                            // a card that says one thing, with a smaller line under it where there is more to say
+                            let fact = |ui: &mut egui::Ui, name: &str, value: String, more: Option<String>| {
+                                card(ui, |ui| {
+                                    title(ui, name, "");
+                                    ui.label(RichText::new(value).size(13.0).color(bright));
+                                    if let Some(more) = more {
+                                        ui.label(RichText::new(more).size(11.0).color(weak));
+                                    }
+                                });
+                            };
+                            // ---- where the tool is ------------------------------------------
+                            let mut rows: Vec<(&str, f64)> = Vec::new();
+                            for (i, name) in ["X", "Y", "Z"].iter().enumerate() {
+                                if lathe && i == 1 && !doc.analysis.stats.y_axis {
+                                    continue;
+                                }
+                                rows.push((if lathe && i == 0 { "X dia" } else { name }, pos[i]));
+                            }
+                            axes(ui, "Position", pos_unit, &rows);
+                            // rotary axes, when the program has any; a lathe's is its spindle, called C
+                            let rot = doc.preview.sim_rot.unwrap_or(snap.rot);
+                            let rot_names: [&str; 3] = if lathe { ["C", "", ""] } else { ["A", "B", "C"] };
+                            if doc.analysis.stats.rotary_used.iter().any(|u| *u) {
+                                let rows: Vec<(&str, f64)> = (0..3).filter(|i| doc.analysis.stats.rotary_used[*i]).map(|i| (rot_names[i], rot[i])).collect();
+                                axes(ui, "Rotary", "deg", &rows);
+                            }
+                            // ---- what the machine is doing ------------------------------------
+                            fact(ui, "Feed Rate", format!("{:.0} {}/min", snap.feed, unit), None);
+                            let spindle = match snap.spindle_dir {
+                                0 => "Off".to_string(),
+                                1 => format!("{:.0} CW", snap.spindle),
+                                _ => format!("{:.0} CCW", snap.spindle),
+                            };
+                            fact(ui, "Spindle", spindle, None);
+                            // the tool in the spindle, by what the program says of it, and the one it calls next
+                            let named = |t: u32| match doc.preview.tool_notes.get(&t).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                                Some(note) => format!("T{} ({})", t, note),
+                                None => format!("T{}", t),
+                            };
+                            let next = doc.analysis.snapshots.get(line + 1..).and_then(|rest| rest.iter().find(|s| s.tool != snap.tool)).map(|s| s.tool);
+                            fact(ui, "Tool", if snap.tool == 0 { "None".to_string() } else { named(snap.tool) }, next.map(|t| format!("Next: {}", named(t))));
+                            fact(ui, "Coolant", if snap.coolant { "On" } else { "Off" }.to_string(), None);
+                            // how far through the program this is, of how long it runs
+                            let elapsed = if simulating { doc.preview.sim_t } else { snap.time };
+                            fact(ui, "Elapsed", format!("{} / {}", format_duration(elapsed), format_duration(doc.analysis.stats.time)), None);
+                            fact(ui, "Work Offset", bicam::gcode::interp::wcs_name(snap.wcs), None);
+                            if doc.analysis.stats.pallets_used.len() > 1 {
+                                fact(ui, "Pallet", snap.pallet.to_string(), None);
+                            }
                         });
                     });
                 let r = doc.preview.ui(ui, &doc.analysis, doc.analysis_rev, doc.editor.cursor_line, dark, library, transform::has_restated_pallets(&doc.text));
@@ -5654,11 +5828,20 @@ fn tool_kind_refits(what: &str) -> bool {
 
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // (a run that only takes the window's picture leaves the settings as they were)
+        if self.shot.is_some() {
+            return;
+        }
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        self.shot.is_none()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame(ctx);
+        self.take_shot(ctx);
     }
 
     /// The window is closing as it should: what was asked about unsaved work has been answered, so nothing
@@ -5757,6 +5940,16 @@ impl App {
         self.add_fixture_file(path);
     }
 
+    /// The faces of the viewer's cube and where each is on the screen, and how the view is turned and tilted.
+    pub(crate) fn walk_looking(&self) -> (Vec<(&'static str, egui::Pos2)>, f64, f64) {
+        self.docs[self.active].preview.looking()
+    }
+
+    /// Where the simulated tool is on screen, as the viewer last drew it: nowhere when no run is under way.
+    pub(crate) fn walk_tool_on_screen(&self) -> Option<egui::Pos2> {
+        self.docs[self.active].preview.tool_on_screen()
+    }
+
     /// Where a point of the job in front is on screen, as the viewer last drew it.
     pub(crate) fn walk_on_screen(&self, p: [f64; 3]) -> Option<egui::Pos2> {
         self.docs.get(self.active).and_then(|d| d.preview.on_screen(p))
@@ -5843,7 +6036,7 @@ impl App {
     /// The window calls this each time it draws; the walk-through calls it with no window at all.
     pub fn frame(&mut self, ctx: &egui::Context) {
         if self.applied_dark != Some(self.settings.dark) {
-            ctx.set_visuals(if self.settings.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            crate::theme::apply(ctx, self.settings.dark);
             self.applied_dark = Some(self.settings.dark);
         }
         let mut actions: Vec<Action> = Vec::new();
@@ -5945,7 +6138,9 @@ impl App {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             self.toolbar(ui, &mut actions);
         });
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+        // (the strip the tabs stand on is a shade lighter than the bars above it)
+        let strip = egui::Frame::side_top_panel(&ctx.style()).fill(ctx.style().visuals.faint_bg_color);
+        egui::TopBottomPanel::top("tabs").frame(strip).show(ctx, |ui| {
             self.tab_bar(ui, &mut actions);
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
@@ -11447,30 +11642,25 @@ impl App {
         let has_program = !doc.text.trim().is_empty();
         let dirty = doc.dirty;
         let roomy = ui.available_width() > 1050.0;
-        let btn = |ui: &mut egui::Ui, on: bool, icon: &str, label: &str, tip: &str, color: Option<egui::Color32>| -> bool {
-            let text = if roomy { format!("{}  {}", icon, label) } else { icon.to_string() };
-            let mut text = RichText::new(text).size(14.0);
-            if let Some(c) = color {
-                text = text.color(c);
-            }
-            ui.add_enabled(on, egui::Button::new(text).frame(false).min_size(egui::vec2(28.0, 28.0))).on_hover_text(tip).on_disabled_hover_text(tip).clicked()
+        let btn = |ui: &mut egui::Ui, on: bool, icon: Icon, label: &str, tip: &str, color: Option<egui::Color32>| -> bool {
+            ui.add_enabled(on, IconButton::new(icon, label).named(roomy).colour(color)).on_hover_text(tip).on_disabled_hover_text(tip).clicked()
         };
         // (the buttons flow onto another row when the window is too narrow for one: nothing is cut off)
         ui.horizontal_wrapped(|ui| {
             // (a button that does not fit goes to the next row whole: its name is never folded to fit)
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.spacing_mut().item_spacing.x = if roomy { 8.0 } else { 2.0 };
+            ui.spacing_mut().item_spacing.x = if roomy { 6.0 } else { 2.0 };
             // ---- the job ----------------------------------------------------------
-            if btn(ui, true, "\u{270F}", "Draw", "Draw a part, or add to the drawing: rectangles, circles, slots, polygons, lines, points and bolt circles by their size and place, and move, turn, mirror, scale, offset or delete the outlines already there. With no job open it starts a new one", None) {
+            if btn(ui, true, Icon::Pencil, "Draw", "Draw a part, or add to the drawing: rectangles, circles, slots, polygons, lines, points and bolt circles by their size and place, and move, turn, mirror, scale, offset or delete the outlines already there. With no job open it starts a new one", None) {
                 actions.push(Action::CamDraw);
             }
-            if btn(ui, true, "\u{1F4D0}", "Import", "Start a job from a drawing (DXF, SVG, IGES wireframe, HPGL plot, CSV of holes) or a 3D model (STL, OBJ)", None) {
+            if btn(ui, true, Icon::Import, "Import", "Start a job from a drawing (DXF, SVG, IGES wireframe, HPGL plot, CSV of holes) or a 3D model (STL, OBJ)", None) {
                 actions.push(Action::ImportDrawing);
             }
-            if btn(ui, true, "\u{1F4C2}", "Open job", "Open a job saved from here (.bicam)", None) {
+            if btn(ui, true, Icon::Open, "Open job", "Open a job saved from here (.bicam)", None) {
                 actions.push(Action::OpenJob);
             }
-            if btn(ui, has_job, "\u{1F4BE}", "Save job", "Save the drawing and its toolpaths, to carry on later", None) {
+            if btn(ui, has_job, Icon::Save, "Save job", "Save the drawing and its toolpaths, to carry on later", None) {
                 actions.push(Action::SaveJob);
             }
             ui.separator();
@@ -11644,10 +11834,10 @@ impl App {
             ui.separator();
             // ---- the program ----------------------------------------------------------
             let save_color = if dirty && has_program { Some(ui.visuals().strong_text_color()) } else { None };
-            if btn(ui, has_program, "\u{1F4C4}", "Save NC", "Save the posted program as an NC file (Ctrl+S)", save_color) {
+            if btn(ui, has_program, Icon::Program, "Save NC", "Save the posted program as an NC file (Ctrl+S)", save_color) {
                 actions.push(Action::Save);
             }
-            if btn(ui, has_program, "\u{1F4E4}", "Send", "Send the posted program to the machine...", None) {
+            if btn(ui, has_program, Icon::Send, "Send", "Send the posted program to the machine...", None) {
                 actions.push(Action::SendWindow);
             }
             if !turning && has_job {
@@ -11670,7 +11860,7 @@ impl App {
                 .response
                 .on_hover_text("Toolpath templates: a set of toolpaths and settings kept in a file and used again");
             }
-            if !torching && btn(ui, has_job, "\u{1F4CB}", "Setup sheet", if wiring { "Save a page for the machinist: the stock and the wire, the offsets to put in the control, a picture with every start hole and tab, and the cuts in order. It opens and prints from a web browser" } else if turning { "Save a page for the machinist: the bar and how far it stands out, a picture of the part in the chuck, the turret stations to load and the toolpaths in order. It opens and prints from a web browser" } else { "Save a page for the machinist: each setup's stock, zero, clamps, tools to load and toolpaths. It opens and prints from a web browser" }, None) {
+            if !torching && btn(ui, has_job, Icon::Sheet, "Setup sheet", if wiring { "Save a page for the machinist: the stock and the wire, the offsets to put in the control, a picture with every start hole and tab, and the cuts in order. It opens and prints from a web browser" } else if turning { "Save a page for the machinist: the bar and how far it stands out, a picture of the part in the chuck, the turret stations to load and the toolpaths in order. It opens and prints from a web browser" } else { "Save a page for the machinist: each setup's stock, zero, clamps, tools to load and toolpaths. It opens and prints from a web browser" }, None) {
                 actions.push(Action::SetupSheet);
             }
             // (what stands at the right has a row of its own when there is not room left for it on this one)
@@ -11685,14 +11875,18 @@ impl App {
                 if has_program && room > 120.0 {
                     // the checker's verdict, with what it found on hover
                     let (errors, warnings) = (a.count(Severity::Error), a.count(Severity::Warning));
-                    let (text, color) = if errors > 0 {
-                        (format!("\u{26A0}  {} error{}", errors, if errors == 1 { "" } else { "s" }), pal.error)
+                    let (sign, text, color) = if errors > 0 {
+                        (Icon::Alert, format!("{} error{}", errors, if errors == 1 { "" } else { "s" }), pal.error)
                     } else if warnings > 0 {
-                        (format!("\u{26A0}  {} warning{}", warnings, if warnings == 1 { "" } else { "s" }), pal.warning)
+                        (Icon::Alert, format!("{} warning{}", warnings, if warnings == 1 { "" } else { "s" }), pal.warning)
                     } else {
-                        ("\u{2714}  No problems".to_string(), pal.comment)
+                        (Icon::Check, "No problems".to_string(), pal.comment)
                     };
+                    // (this row is filled from the right: the sign comes after its words to stand before them)
                     let shown = ui.label(RichText::new(text).color(color));
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    crate::icons::mark(ui, sign, color);
+                    ui.spacing_mut().item_spacing.x = 14.0;
                     if !a.diagnostics.is_empty() {
                         let list: Vec<String> = a.diagnostics.iter().take(8).map(|d| format!("Line {}: {}", d.line + 1, d.message)).collect();
                         shown.on_hover_text(list.join("\n"));
@@ -11701,7 +11895,10 @@ impl App {
                     let n = st.tools.len();
                     if room > 300.0 {
                         ui.label(format!("{} tool{}", n, if n == 1 { "" } else { "s" }));
-                        ui.label(format!("\u{23F1} {}", format_duration(st.time))).on_hover_text("Estimated run time of the posted program");
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(format_duration(st.time)).on_hover_text("Estimated run time of the posted program");
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        crate::icons::mark(ui, Icon::Clock, ui.visuals().text_color());
                     }
                 }
             });

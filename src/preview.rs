@@ -5,6 +5,7 @@ use crate::gcode::interp::{rot_apply, wcs_name, MoveKind, Segment, MODE_LIVE_AXI
 use crate::gcode::Analysis;
 use bicam::stock::{paint_of, LatheCut, LatheStock, LibraryTool, Stock, ToolBody, ToolKind, ToolShape, VoxelStock, CUT, EMPTY, SOLID};
 use std::collections::HashMap;
+use crate::icons::{Icon, IconButton, TickBox};
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 
@@ -160,6 +161,12 @@ pub struct Preview {
     /// Keep re-fitting to the canvas until the user moves the view.
     auto_fit: bool,
     fit_size: Vec2,
+    /// The zoom the view was last fitted at: closer than this is zoomed in, as Follow Tool sees it.
+    fit_zoom: f64,
+    /// Where the simulated tool last was, while a run is under way.
+    follow_last: Option<V3>,
+    /// How far Follow Tool has carried the view along with the tool: taken off again when the run is over.
+    follow_shift: V3,
     /// Show only the moves made in this work offset; `None` shows them all.
     pub wcs_filter: Option<u8>,
     /// Show only the moves made on this pallet; `None` shows them all.
@@ -322,6 +329,9 @@ pub struct Preview {
     /// How the picture was last drawn: what it looks at, the directions across and up the screen, how many
     /// pixels a millimetre is, and the middle of the picture on screen.
     seen_from: Option<(V3, V3, V3, f64, Pos2)>,
+    /// The faces of the view cube that are towards the viewer, by name, and where each is on the screen: as
+    /// last drawn, and empty where there is no cube.
+    cube_faces: Vec<(&'static str, Pos2)>,
     hover_fixture_face: Option<(u64, Vec<usize>, Vec<Vec<[f32; 3]>>, (V3, V3))>,
     /// A CAD-style ground grid: it fills the whole view on a slate background,
     /// fine lines with a brighter one every fifth (the CAM layout).
@@ -360,6 +370,9 @@ impl Default for Preview {
             sim_src_line: None,
             auto_fit: true,
             fit_size: Vec2::ZERO,
+            fit_zoom: f64::INFINITY,
+            follow_last: None,
+            follow_shift: [0.0; 3],
             wcs_filter: None,
             pallet_filter: None,
             pallet_marks: Vec::new(),
@@ -438,6 +451,7 @@ impl Default for Preview {
             pick_fixtures: false,
             hover_fixture: None,
             seen_from: None,
+            cube_faces: Vec::new(),
             hover_fixture_face: None,
             model: None,
             show_model: true,
@@ -496,6 +510,21 @@ fn tool_color(tool: u32) -> Color32 {
 /// "Smooth" slider: how strongly the stair-stepped edges of the solid model
 /// are rounded off when it is drawn. It changes the picture only; the model
 /// underneath keeps its exact shape.
+/// How many times closer than the fitted view counts as zoomed in, for Follow Tool to carry the view with the tool.
+const FOLLOW_ZOOM: f64 = 1.15;
+
+/// A row of buttons that belong together, in one rounded frame.
+fn segmented(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
+    let (fill, rim) = (ui.visuals().faint_bg_color, ui.visuals().widgets.noninteractive.bg_stroke);
+    egui::Frame::none().fill(fill).stroke(rim).rounding(6.0).inner_margin(egui::Margin::same(2.0)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+            inside(ui);
+        });
+    });
+}
+
 fn smooth_slider(ui: &mut Ui, value: &mut f32) {
     ui.spacing_mut().slider_width = 110.0;
     ui.add(egui::Slider::new(value, 0.0..=1.0).show_value(false)).on_hover_text(
@@ -1410,12 +1439,12 @@ impl Colors {
     fn new(dark: bool) -> Self {
         if dark {
             Self {
-                bg: Color32::from_rgb(22, 24, 28),
-                grid: Color32::from_rgb(40, 43, 50),
-                grid_major: Color32::from_rgb(62, 66, 76),
-                rapid: Color32::from_rgb(150, 110, 60),
-                feed: Color32::from_rgb(80, 160, 255),
-                arc: Color32::from_rgb(60, 210, 180),
+                bg: Color32::from_rgb(15, 21, 26),
+                grid: Color32::from_rgb(31, 40, 49),
+                grid_major: Color32::from_rgb(50, 62, 75),
+                rapid: Color32::from_rgb(198, 146, 72),
+                feed: Color32::from_rgb(56, 204, 236),
+                arc: Color32::from_rgb(64, 224, 200),
                 extrude: Color32::from_rgb(255, 150, 60),
                 pending: Color32::from_rgb(70, 74, 84),
                 selected: Color32::from_rgb(255, 235, 90),
@@ -1514,6 +1543,142 @@ impl Preview {
     }
 
     /// Screen-right and screen-up unit vectors in world space.
+    /// The viewer's row of buttons as the Machinist layout has it: the views in one group, what is drawn in
+    /// another, and whatever is wanted only now and then under More.
+    fn viewer_bar(&mut self, ui: &mut Ui, a: &Analysis, rotary: bool) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            segmented(ui, |ui| {
+                for (m, label, tip) in [
+                    (ViewMode::Iso, "3D", "Rotatable 3D view"),
+                    (ViewMode::Top, "Top", "Looking down the Z axis"),
+                    (ViewMode::Front, "Front", "Looking along the Y axis"),
+                    (ViewMode::Side, "Side", "Looking along the X axis"),
+                ] {
+                    if ui.selectable_label(self.mode == m, label).on_hover_text(tip).clicked() && self.mode != m {
+                        self.mode = m;
+                        self.fit_pending = true;
+                    }
+                }
+                if ui.selectable_label(false, "Fit to View").on_hover_text("Zoom to show everything (or double-click the view)").clicked() {
+                    self.fit_pending = true;
+                }
+            });
+            segmented(ui, |ui| {
+                ui.toggle_value(&mut self.show_path, "Path").on_hover_text("Show the toolpath lines");
+                ui.toggle_value(&mut self.show_rapids, "Rapids").on_hover_text("Include rapid moves in the toolpath");
+                ui.toggle_value(&mut self.show_grid, "Grid").on_hover_text("Show the grid");
+                if ui.toggle_value(&mut self.solid, "Solid").on_hover_text("Show the stock with the material the tool removes").changed() {
+                    // the wireframe path shows through the solid, so start with it off
+                    self.show_path = !self.solid;
+                }
+            });
+            // ---- what is wanted only now and then ----
+            let panel_name = match self.panel {
+                Panel::None => None,
+                Panel::Stock => Some("Stock"),
+                Panel::Tools => Some("Tools"),
+                Panel::Rotary => Some("Rotary"),
+            };
+            ui.menu_button("More", |ui| {
+                ui.set_min_width(210.0);
+                let accent = crate::theme::Theme::new(ui.visuals().dark_mode).accent;
+                ui.add(TickBox::new(&mut self.show_tool, "Tool", accent)).on_hover_text("Draw the tool, shank and holder to scale during the simulation");
+                if rotary {
+                    ui.add(TickBox::new(&mut self.show_axis, "Axis", accent)).on_hover_text("Draw the tool's direction along the path");
+                }
+                if self.machine.is_some() {
+                    ui.add(TickBox::new(&mut self.show_machine, "Machine", accent)).on_hover_text("Show the machine's table and the space its travel covers, and its spindle head above the tool while the simulation runs");
+                }
+                if self.stock_box.is_some() {
+                    ui.add(TickBox::new(&mut self.show_stock, "Stock outline", accent)).on_hover_text("Show the outline of the stock the job is cut from, and whatever is holding it");
+                }
+                if self.wires.is_some() {
+                    ui.add(TickBox::new(&mut self.show_wires, "Wireframe", accent)).on_hover_text("Show the drawing's lines, arcs and circles in the view");
+                }
+                if self.model.is_some() {
+                    ui.add(TickBox::new(&mut self.show_model, "Model", accent)).on_hover_text("Show the 3D model the job was made from. With Solid on, the cut stock is shown in its place");
+                    if self.show_model {
+                        let name = ["Shaded", "Edges", "Wire"][self.model_style.min(2) as usize];
+                        if ui.button(format!("Model drawn: {}", name)).on_hover_text("How the model is drawn. Click to change: Shaded, Edges (shaded with its edges drawn), Wire (its edges only, seen through)").clicked() {
+                            self.model_style = (self.model_style + 1) % 3;
+                        }
+                    }
+                }
+                if self.solid {
+                    ui.separator();
+                    ui.weak("The solid model");
+                    ui.add(TickBox::new(&mut self.tool_colors, "Tool colours", accent))
+                        .on_hover_text("Colour each cut surface by the tool that made it, in the tool's colour on the timeline below. Off: all cut metal is the same bright grey");
+                    if self.model.is_some() {
+                        ui.add(TickBox::new(&mut self.compare, "Compare", accent)).on_hover_text("Colour the cut stock by how far it is from the model: green where it is right, blue where material is left, red where it is cut too deep");
+                        if self.compare {
+                            ui.add(egui::DragValue::new(&mut self.compare_tol).range(0.01..=2.0).speed(0.01).max_decimals(2).prefix("within ").suffix(" mm")).on_hover_text("How close to the model counts as right");
+                        }
+                    }
+                    // the turned bar is drawn as a true revolved shape and has no steps to smooth
+                    if !a.stats.lathe || a.stats.live_tooling {
+                        ui.horizontal(|ui| {
+                            ui.label("Smooth");
+                            smooth_slider(ui, &mut self.smooth);
+                        });
+                    }
+                    let n = a.stats.tools.len().max(1);
+                    for (panel, label, tip) in [(Panel::Stock, "Stock...".to_string(), "Size and quality of the solid model"), (Panel::Tools, format!("Tools ({})...", n), "Size and type of each tool, as used by the solid model")] {
+                        let open = self.panel == panel;
+                        if ui.selectable_label(open, label).on_hover_text(tip).clicked() {
+                            self.panel = if open { Panel::None } else { panel };
+                            ui.close_menu();
+                        }
+                    }
+                }
+                if rotary {
+                    ui.separator();
+                    let open = self.panel == Panel::Rotary;
+                    if ui.selectable_label(open, "Rotary...").on_hover_text("How moves with rotary axes are drawn").clicked() {
+                        self.panel = if open { Panel::None } else { Panel::Rotary };
+                        ui.close_menu();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("The tool, the machine, the solid model's settings, and whatever else is wanted only now and then");
+            // (a panel opened from More is closed from here, without going back into the menu)
+            if let Some(name) = panel_name {
+                if ui.selectable_label(true, format!("{} \u{00D7}", name)).on_hover_text("Close this panel").clicked() {
+                    self.panel = Panel::None;
+                }
+            }
+            // what kind of program this is, at the far end
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let axes: Vec<&str> = ["A", "B", "C"].into_iter().zip(a.stats.rotary_used).filter(|(_, u)| *u).map(|(n, _)| n).collect();
+                let kind = if a.stats.lathe && a.stats.live_tooling {
+                    if a.stats.y_axis { "Mill-turn, C and Y".to_string() } else { "Mill-turn, C axis".to_string() }
+                } else if a.stats.lathe {
+                    "Lathe".to_string()
+                } else if rotary {
+                    format!("{}-axis ({}){}", 3 + axes.len(), axes.join(" "), if a.stats.tcp { ", TCP" } else { "" })
+                } else {
+                    String::new()
+                };
+                ui.weak(kind);
+            });
+        });
+    }
+
+    /// The view cube's faces that are towards the viewer and where each is on the screen, and how the view is
+    /// turned and tilted, in radians: for the walk-through's tests.
+    #[allow(dead_code)]
+    pub fn looking(&self) -> (Vec<(&'static str, Pos2)>, f64, f64) {
+        (self.cube_faces.clone(), self.yaw, self.elev)
+    }
+
+    /// Where the simulated tool is on the screen, as last drawn: for the walk-through's tests.
+    #[allow(dead_code)]
+    pub fn tool_on_screen(&self) -> Option<Pos2> {
+        self.sim_pos.and_then(|p| self.on_screen(p))
+    }
+
     fn basis(&self) -> (V3, V3) {
         match self.mode {
             ViewMode::Top => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
@@ -1557,6 +1722,7 @@ impl Preview {
         if w < 1e-6 && h < 1e-6 {
             self.zoom = 4.0;
         }
+        self.fit_zoom = self.zoom;
     }
 
     fn rebuild_cum(&mut self, segs: &[Segment], rev: u64) {
@@ -2094,6 +2260,9 @@ impl Preview {
         if !rotary && self.panel == Panel::Rotary {
             self.panel = Panel::None;
         }
+        if !self.cad_grid {
+            self.viewer_bar(ui, a, rotary);
+        } else {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (m, label, tip) in [
@@ -2189,6 +2358,7 @@ impl Preview {
                 ui.weak(kind);
             });
         });
+        }
 
         // ---- the open panel ------------------------------------------------------
         let panel_frame = egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(8.0, 6.0));
@@ -2594,35 +2764,55 @@ impl Preview {
         egui::TopBottomPanel::bottom(ui.id().with("sim"))
             .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(0.0, 4.0)))
             .show_inside(ui, |ui| {
+                let theme = crate::theme::Theme::new(ui.visuals().dark_mode);
+                // (a slider is filled in up to its handle, in the accent colour: how far through, how fast)
+                ui.visuals_mut().selection.bg_fill = theme.accent.gamma_multiply(0.6);
                 ui.horizontal(|ui| {
-                    let label = if self.playing { "Pause" } else { "Play" };
-                    if ui.add_enabled(total > 0.0, egui::Button::new(label)).clicked() {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+                    let (name, icon, tip) = if self.playing { ("Pause", Icon::Pause, "Hold the simulation where it is") } else { ("Play", Icon::Play, "Run the program through from here") };
+                    if ui.add_enabled(total > 0.0, IconButton::new(icon, name).named(false).framed(true).height(24.0)).on_hover_text(tip).clicked() {
                         if !self.playing && self.sim_t >= total {
                             self.sim_t = 0.0;
                         }
                         self.playing = !self.playing;
                     }
-                    if ui.button("Reset").clicked() {
+                    if ui.add(egui::Button::new("Reset").min_size(Vec2::new(0.0, 24.0))).on_hover_text("Back to the start of the program").clicked() {
                         self.playing = false;
                         self.sim_t = 0.0;
                     }
-                    ui.label("Speed");
+                    ui.add_space(4.0);
+                    ui.label("Speed:");
                     ui.add(
                         egui::DragValue::new(&mut self.speed)
                             .range(0.1..=5000.0)
                             .speed(0.5)
                             .suffix("x"),
-                    );
-                    ui.checkbox(&mut self.follow, "Follow").on_hover_text("Highlight the executing line in the editor");
-                    ui.label(format!("{} / {}", format_duration(self.sim_t), format_duration(total)));
+                    )
+                    .on_hover_text("How many times faster than the machine the simulation runs. Drag it, or double-click to type");
+                    // (slow and fast are both within reach: each step along the slider is so many times faster)
+                    ui.spacing_mut().slider_width = 110.0;
+                    ui.add(egui::Slider::new(&mut self.speed, 0.1..=5000.0).logarithmic(true).show_value(false).trailing_fill(true)).on_hover_text("Slower to the left, faster to the right");
+                    ui.add_space(4.0);
+                    let follows = if self.cad_grid {
+                        "Zoomed in closer than the whole job, the tool stays still in the view and the work moves under it, as on a machine whose table moves"
+                    } else {
+                        "Keep the line the tool is on highlighted and in view in the editor. Zoomed in closer than the whole program, the tool also stays still in the picture and the work moves under it"
+                    };
+                    ui.add(TickBox::new(&mut self.follow, "Follow Tool", theme.accent)).on_hover_text(follows);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        ui.label(format!("{} / {}", format_duration(self.sim_t), format_duration(total)));
+                    });
                 });
+                ui.add_space(2.0);
                 // ---- which tool is cutting when: one band per tool along the timeline
                 if total > 0.0 && !self.tool_spans.is_empty() {
                     let width = (ui.available_width() - 8.0).max(50.0);
                     // with more than one pallet, a slim band on top says which is in the machine
                     let pallets_shown = self.pallet_marks.len() > 1;
                     let band_h = if pallets_shown { 9.0 } else { 0.0 };
-                    let (whole, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0 + band_h), Sense::click());
+                    let (whole, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0 + band_h), Sense::click());
                     let painter = ui.painter_at(whole);
                     let strip = Rect::from_min_max(Pos2::new(whole.left(), whole.top() + band_h), whole.right_bottom());
                     let x_of = |t: f64| strip.left() + (t / total) as f32 * strip.width();
@@ -2643,10 +2833,10 @@ impl Preview {
                         let r = Rect::from_min_max(Pos2::new(x_of(*a), strip.top()), Pos2::new(x_of(*b).max(x_of(*a) + 1.0), strip.bottom()));
                         let c = tool_color(*tool);
                         let hovered = matches!(hover_x, Some(x) if x >= r.left() && x < r.right());
-                        painter.rect_filled(r.shrink2(Vec2::new(0.5, 0.0)), 3.0, if hovered { c } else { c.gamma_multiply(0.75) });
+                        painter.rect_filled(r.shrink2(Vec2::new(0.5, 0.0)), 4.0, if hovered { c } else { c.gamma_multiply(0.75) });
                         let label = format!("T{}", tool);
                         if r.width() > 26.0 {
-                            painter.text(r.center(), Align2::CENTER_CENTER, &label, FontId::proportional(11.0), Color32::from_gray(15));
+                            painter.text(r.center(), Align2::CENTER_CENTER, &label, FontId::proportional(12.0), Color32::from_gray(15));
                         }
                         if hovered {
                             let shape = tool_lookup(&self.tools, &self.tool_hints, *tool);
@@ -2684,7 +2874,7 @@ impl Preview {
                 ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(50.0);
                 let mut t = self.sim_t;
                 if ui
-                    .add(egui::Slider::new(&mut t, 0.0..=total.max(1e-9)).show_value(false))
+                    .add(egui::Slider::new(&mut t, 0.0..=total.max(1e-9)).show_value(false).trailing_fill(true))
                     .changed()
                 {
                     self.sim_t = t;
@@ -2842,6 +3032,50 @@ impl Preview {
             self.fit_pending = true;
         }
 
+        // ---- Follow Tool: zoomed in, the view goes with the tool, so the tool is still and the work moves under it ----
+        // (with the whole job in view there is nothing to follow: the view stays as it is)
+        {
+            let (r, u) = self.basis();
+            let (zoom, middle) = (self.zoom, rect.center());
+            let following = self.follow && !self.auto_fit && self.zoom > self.fit_zoom * FOLLOW_ZOOM;
+            match self.sim_pos {
+                Some(p) => {
+                    let last = self.follow_last.replace(p);
+                    if !following {
+                        // (the tick taken off, or the view fitted or zoomed out again: the view is left where it is)
+                        self.follow_shift = [0.0; 3];
+                    } else if last != Some(p) {
+                        let target = self.target;
+                        let in_sight = |q: V3| {
+                            let d = [q[0] - target[0], q[1] - target[1], q[2] - target[2]];
+                            rect.shrink(10.0).contains(Pos2::new(middle.x + (dot(d, r) * zoom) as f32, middle.y - (dot(d, u) * zoom) as f32))
+                        };
+                        let by = match last.filter(|q| in_sight(*q)) {
+                            // the tool keeps its place in the view
+                            Some(q) => [p[0] - q[0], p[1] - q[1], p[2] - q[2]],
+                            // it was out of sight, or the run has only now begun: it is brought to the middle, unless
+                            // it is in sight where it stands
+                            None if in_sight(p) => [0.0; 3],
+                            None => [p[0] - target[0], p[1] - target[1], p[2] - target[2]],
+                        };
+                        for k in 0..3 {
+                            self.target[k] += by[k];
+                            self.follow_shift[k] += by[k];
+                        }
+                    }
+                }
+                None => {
+                    // the run is over, or back at its start: the view goes back to where it was had
+                    if self.follow_last.take().is_some() {
+                        for k in 0..3 {
+                            self.target[k] -= self.follow_shift[k];
+                        }
+                    }
+                    self.follow_shift = [0.0; 3];
+                }
+            }
+        }
+
         let (r, u) = self.basis();
         let (target, zoom, center) = (self.target, self.zoom, rect.center());
         let project = move |p: V3| -> Pos2 {
@@ -2854,6 +3088,8 @@ impl Preview {
         self.seen_from = Some((target, r, u, zoom, center));
 
         // ---- grid and axes ---------------------------------------------------
+        // (how far apart the grid's lines are, for the Machinist layout's legend)
+        let mut grid_step: Option<f64> = None;
         if self.show_grid {
             // the plane the grid lies in: (axis a, axis b)
             let (ga, gb) = match self.mode {
@@ -2898,13 +3134,17 @@ impl Preview {
                 let c = if major { col.grid_major } else { col.grid };
                 painter.line_segment([project(mk(a0, v)), project(mk(a1, v))], Stroke::new(1.0_f32, c));
             }
-            painter.text(
-                rect.left_bottom() + Vec2::new(8.0, -6.0),
-                Align2::LEFT_BOTTOM,
-                format!("grid {} mm", step),
-                FontId::proportional(11.0),
-                col.text,
-            );
+            if self.cad_grid {
+                painter.text(
+                    rect.left_bottom() + Vec2::new(8.0, -6.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("grid {} mm", step),
+                    FontId::proportional(11.0),
+                    col.text,
+                );
+            } else {
+                grid_step = Some(step);
+            }
         }
         // origin axes
         let o = project([0.0; 3]);
@@ -3865,7 +4105,7 @@ impl Preview {
         // ---- overlays --------------------------------------------------------
         if let Some((note, bad)) = &solid_note {
             let color = if *bad { col.tool } else { col.text };
-            painter.text(rect.left_top() + Vec2::new(8.0, 24.0), Align2::LEFT_TOP, note, FontId::proportional(12.0), color);
+            painter.text(rect.left_top() + Vec2::new(8.0, if self.cad_grid { 24.0 } else { 8.0 }), Align2::LEFT_TOP, note, FontId::proportional(12.0), color);
         }
         // ---- the view gizmo: which way the axes point, and a click to look along one ----
         if self.cad_grid && rect.width() > 260.0 && rect.height() > 220.0 {
@@ -3962,7 +4202,7 @@ impl Preview {
             let galleys: Vec<_> = rows.iter().map(|(_, text)| painter.layout_no_wrap(text.clone(), font.clone(), col.text)).collect();
             let (row_h, pad, swatch) = (17.0f32, 7.0f32, 11.0f32);
             let width = galleys.iter().map(|g| g.size().x).fold(60.0f32, f32::max) + swatch + 7.0 + pad * 2.0;
-            let panel = egui::Rect::from_min_size(rect.right_top() + Vec2::new(-width - 8.0, if self.cad_grid { 136.0 } else { 8.0 }), Vec2::new(width, rows.len() as f32 * row_h + pad * 2.0));
+            let panel = egui::Rect::from_min_size(rect.right_top() + Vec2::new(-width - 8.0, if self.cad_grid { 136.0 } else { 104.0 }), Vec2::new(width, rows.len() as f32 * row_h + pad * 2.0));
             painter.rect(panel, 5.0, col.bg.gamma_multiply(0.86), Stroke::new(1.0_f32, col.grid_major));
             let mut y = panel.top() + pad;
             for ((c, _), galley) in rows.iter().zip(galleys) {
@@ -4007,7 +4247,7 @@ impl Preview {
             // only when there is room beside the model's notes
             if !rows.is_empty() && rect.width() > width + 260.0 && rect.height() > height + 30.0 {
                 // under the view gizmo, where there is one
-                let panel = egui::Rect::from_min_size(rect.right_top() + Vec2::new(-width - 8.0, if self.cad_grid { 136.0 } else { 8.0 }), Vec2::new(width, height));
+                let panel = egui::Rect::from_min_size(rect.right_top() + Vec2::new(-width - 8.0, if self.cad_grid { 136.0 } else { 104.0 }), Vec2::new(width, height));
                 painter.rect(panel, 5.0, col.bg.gamma_multiply(0.86), Stroke::new(1.0_f32, col.grid_major));
                 let mut y = panel.top() + pad;
                 for ((t, _), galley) in rows.iter().zip(galleys) {
@@ -4045,12 +4285,120 @@ impl Preview {
             };
             painter.text(rect.right_bottom() + Vec2::new(-8.0, -6.0), Align2::RIGHT_BOTTOM, txt, FontId::monospace(11.0), col.text);
         }
-        let hint = if self.mode == ViewMode::Iso {
-            "drag: rotate   shift/right-drag: pan   scroll: zoom   click: select line"
+        // ---- the view cube (Machinist layout): how the part is seen, and a click on a face to look straight at it ----
+        self.cube_faces.clear();
+        if !self.cad_grid && rect.width() > 260.0 && rect.height() > 200.0 {
+            use std::f64::consts::{FRAC_PI_2, PI};
+            let (r, u) = self.basis();
+            // towards the viewer
+            let w = [r[1] * u[2] - r[2] * u[1], r[2] * u[0] - r[0] * u[2], r[0] * u[1] - r[1] * u[0]];
+            let c = rect.right_top() + Vec2::new(-52.0, 52.0);
+            let half = 22.0f32;
+            let at = |p: V3| c + Vec2::new(dot(p, r) as f32, -dot(p, u) as f32) * half;
+            // the six faces: which way each looks, its name, and how the view is turned to look straight at it
+            const FACES: [(V3, &str, (f64, f64)); 6] = [
+                ([0.0, 0.0, 1.0], "TOP", (0.0, FRAC_PI_2)),
+                ([0.0, 0.0, -1.0], "BOTTOM", (0.0, -FRAC_PI_2)),
+                ([0.0, -1.0, 0.0], "FRONT", (0.0, 0.0)),
+                ([0.0, 1.0, 0.0], "BACK", (PI, 0.0)),
+                ([1.0, 0.0, 0.0], "RIGHT", (FRAC_PI_2, 0.0)),
+                ([-1.0, 0.0, 0.0], "LEFT", (-FRAC_PI_2, 0.0)),
+            ];
+            let hit = ui.interact(Rect::from_center_size(c, Vec2::splat(half * 3.6)), ui.id().with("view_cube"), egui::Sense::click());
+            let pointer = hit.hover_pos();
+            // (a point is on a face when it is on the same side of all four of its edges)
+            let on_face = |quad: &[Pos2; 4], p: Pos2| {
+                let turns: Vec<f32> = (0..4).map(|k| {
+                    let (a, b) = (quad[k], quad[(k + 1) % 4]);
+                    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+                }).collect();
+                turns.iter().all(|t| *t >= 0.0) || turns.iter().all(|t| *t <= 0.0)
+            };
+            let mut over: Option<usize> = None;
+            let mut seen: Vec<(usize, [Pos2; 4], f32)> = Vec::new();
+            for (k, (n, _, _)) in FACES.iter().enumerate() {
+                let facing = dot(*n, w) as f32;
+                if facing <= 0.02 {
+                    continue;
+                }
+                let axis = (0..3).find(|a| n[*a] != 0.0).unwrap_or(0);
+                let (i, j) = ((axis + 1) % 3, (axis + 2) % 3);
+                let corner = |si: f64, sj: f64| {
+                    let mut p = *n;
+                    p[i] = si;
+                    p[j] = sj;
+                    at(p)
+                };
+                let quad = [corner(1.0, 1.0), corner(-1.0, 1.0), corner(-1.0, -1.0), corner(1.0, -1.0)];
+                if pointer.is_some_and(|p| on_face(&quad, p)) {
+                    over = Some(k);
+                }
+                seen.push((k, quad, facing));
+            }
+            let dark_bg = col.bg.r() < 128;
+            let (face, rim, ink, lit) = if dark_bg {
+                (Color32::from_rgb(58, 71, 86), Color32::from_rgb(104, 122, 142), Color32::from_rgb(214, 223, 232), Color32::from_rgb(40, 104, 136))
+            } else {
+                (Color32::from_rgb(226, 231, 238), Color32::from_rgb(140, 150, 164), Color32::from_rgb(50, 60, 74), Color32::from_rgb(150, 204, 232))
+            };
+            for (k, quad, facing) in &seen {
+                // (the face turned most towards the viewer is the lightest)
+                let fill = if over == Some(*k) { lit } else { face.linear_multiply(0.62 + 0.38 * facing) };
+                painter.add(Shape::convex_polygon(quad.to_vec(), fill, Stroke::new(1.0_f32, rim)));
+                if *facing > 0.42 {
+                    let mid = Pos2::new(quad.iter().map(|q| q.x).sum::<f32>() / 4.0, quad.iter().map(|q| q.y).sum::<f32>() / 4.0);
+                    painter.text(mid, Align2::CENTER_CENTER, FACES[*k].1, FontId::proportional(7.5), ink);
+                }
+            }
+            self.cube_faces = seen.iter().map(|(k, quad, _)| (FACES[*k].1, Pos2::new(quad.iter().map(|q| q.x).sum::<f32>() / 4.0, quad.iter().map(|q| q.y).sum::<f32>() / 4.0))).collect();
+            if let Some(k) = over {
+                let (_, name, (yaw, elev)) = FACES[k];
+                if hit.on_hover_text(format!("Look at the part from the {}", name.to_lowercase())).clicked() {
+                    self.mode = ViewMode::Iso;
+                    self.yaw = yaw;
+                    self.elev = elev;
+                    self.auto_fit = true;
+                    self.fit_pending = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if self.cad_grid {
+            let hint = if self.mode == ViewMode::Iso {
+                "drag: rotate   shift/right-drag: pan   scroll: zoom   click: select line"
+            } else {
+                "drag: pan   scroll: zoom   click: select line"
+            };
+            painter.text(rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, hint, FontId::proportional(11.0), col.text);
         } else {
-            "drag: pan   scroll: zoom   click: select line"
-        };
-        painter.text(rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, hint, FontId::proportional(11.0), col.text);
+            // ---- the legend (Machinist layout): the grid's spacing, and what the mouse does, on a card ----
+            let hint = if self.mode == ViewMode::Iso {
+                "drag: rotate  \u{00B7}  shift+drag: pan  \u{00B7}  scroll: zoom  \u{00B7}  click: select line"
+            } else {
+                "drag: pan  \u{00B7}  scroll: zoom  \u{00B7}  click: select line"
+            };
+            let dark_bg = col.bg.r() < 128;
+            let bright = if dark_bg { Color32::from_rgb(214, 223, 232) } else { Color32::from_rgb(40, 48, 60) };
+            let mut lines = Vec::new();
+            if let Some(step) = grid_step {
+                lines.push(painter.layout_no_wrap(format!("Grid: {} mm", step), FontId::proportional(12.0), bright));
+            }
+            lines.push(painter.layout_no_wrap(hint.to_string(), FontId::proportional(11.0), col.text));
+            let (pad, gap) = (Vec2::new(9.0, 6.0), 3.0f32);
+            let size = Vec2::new(lines.iter().map(|l| l.size().x).fold(0.0, f32::max), lines.iter().map(|l| l.size().y).sum::<f32>() + gap * (lines.len() as f32 - 1.0));
+            // (only where the view is wide enough to have it whole)
+            if rect.width() > size.x + pad.x * 2.0 + 16.0 {
+                let card = Rect::from_min_size(rect.left_bottom() + Vec2::new(8.0, -8.0 - size.y - pad.y * 2.0), size + pad * 2.0);
+                let (fill, rim) = if dark_bg { (Color32::from_rgb(24, 32, 40), Color32::from_rgb(41, 49, 58)) } else { (Color32::from_rgb(244, 246, 249), Color32::from_rgb(205, 210, 218)) };
+                painter.rect(card, 6.0, fill, Stroke::new(1.0_f32, rim));
+                let mut y = card.top() + pad.y;
+                for line in lines {
+                    let h = line.size().y;
+                    painter.galley(Pos2::new(card.left() + pad.x, y), line, col.text);
+                    y += h + gap;
+                }
+            }
+        }
 
         self.disp = disp;
         resp

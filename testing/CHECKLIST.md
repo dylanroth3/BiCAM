@@ -718,6 +718,16 @@ through before running one: the changes of station above all.
 - [ ] **The same on `samples/swiss_two_channels.nc`**, whose sub-spindle work is in `$2`.
 - [ ] **A real collision is still found:** make a copy of `swiss_two_channels.nc`, add the lines `G0 Z70.` and `G0 X6.` after the `G0 Z39.5 M8` line of its third ROUGH TURN, and open the copy in the CAM layout. One collision should show, on the third Rough turn (toolpath 7), not the first.
 
+## 0k. Updates (new 2026-12-15)
+
+- [ ] **The window:** Help > Check for updates. It should say which version this is, ask GitHub, and say "This is the newest version" (or name a newer one). Under it are three choices for what is done when BiCAM starts, with "Look for a newer version and install it" picked.
+- [ ] **Off the internet:** pull the network cable or turn Wi-Fi off, and press Look again. It should say it could not look, and why, within about ten seconds. BiCAM itself should start as fast as ever.
+- [ ] **By itself, on Linux:** when a newer release exists, start the AppImage. Within a minute the status bar should say "BiCAM x.y.z is ready: it starts next time". Close it and start it again: it should be the new version, and say "BiCAM was updated" once. Beside the AppImage there should be a file with `.previous` after its name, which is the old version.
+- [ ] **By itself, on Windows:** the same with `bicam.exe` in a folder you can write in (not Program Files). This has only been tried under wine.
+- [ ] **Only tell me:** pick "Look, and only tell me". With a newer release out, the status bar should say "BiCAM x.y.z is out" and nothing should be fetched until you press Install it now.
+- [ ] **Do not look:** pick "Do not look" and start BiCAM again: nothing should be said of updates, and Look again should still work when pressed.
+- [ ] **A copy built from source** (`cargo run`) should say a newer version is out, offer the download page, and say it cannot replace itself.
+
 ## 0j. The recreated job's box, made shorter (new 2026-12-15)
 
 - [ ] **Short to begin with:** open `samples/citizen_m32_pin.nc` in the CAM layout. The green RECREATED FROM THE PROGRAM box should hold one line ("14 toolpaths and the part's profile were made from this program. The program itself is unchanged."), a **Notes (7)** button in its corner, and Post from the job and Forget this job. No list of notes.

@@ -34,6 +34,21 @@ DLLTOOL=$(command -v x86_64-w64-mingw32-dlltool || command -v llvm-dlltool || ls
 # crt2.o is the C runtime's start-up code, which a compiler driver would add by itself
 export CARGO_ENCODED_RUSTFLAGS="-Clinker-flavor=ld.lld${SEP}-Cdlltool=${DLLTOOL}${SEP}-Lnative=${MINGW_LIB}${SEP}-Lnative=${GCC_LIB}${SEP}-Clink-arg=${MINGW_LIB}/crt2.o"
 
+# The update check's TLS library (ring) has some C in it, so a C compiler for Windows is needed as well: MinGW's
+# own gcc where it is installed, or else clang with MinGW's headers. The flags are split at spaces, so the headers
+# are reached through a link whose path has none in it.
+INC_DIR=""
+if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
+    CLANG=$(command -v clang || ls /usr/bin/clang-[0-9]* 2>/dev/null | sort -V | tail -1 || true)
+    LLVM_AR=$(command -v llvm-ar || ls /usr/bin/llvm-ar-* 2>/dev/null | sort -V | tail -1 || true)
+    [ -n "$CLANG" ] && [ -n "$LLVM_AR" ] || { echo "no C compiler for Windows found (install mingw-w64, or clang and llvm)" >&2; exit 1; }
+    [ -f "$PREFIX/x86_64-w64-mingw32/include/stdio.h" ] || { echo "MinGW-w64 headers not found (package mingw-w64-common)" >&2; exit 1; }
+    INC_DIR=$(mktemp -d)
+    ln -s "$PREFIX/x86_64-w64-mingw32/include" "$INC_DIR/include"
+    export CC_x86_64_pc_windows_gnu="$CLANG" AR_x86_64_pc_windows_gnu="$LLVM_AR"
+    export CFLAGS_x86_64_pc_windows_gnu="--target=x86_64-w64-mingw32 -isystem $INC_DIR/include"
+fi
+
 # ---- the program's icon, as Windows shows it on the file: made into an object the linker takes ----
 # (LLVM's resource tools do this; without them the program is built all the same, with no icon on its file.
 #  The window and the taskbar have the icon either way: that one is inside the program.)
@@ -56,7 +71,7 @@ cargo build --release --target "$TARGET"
 
 # ---- a folder to zip: the program, the guide, the samples ----------------------
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK" ${INC_DIR:+"$INC_DIR"}' EXIT
 NAME="BiCAM-${VERSION}-windows-x86_64"
 mkdir -p "$WORK/$NAME/samples" dist
 cp "target/$TARGET/release/bicam.exe" "$WORK/$NAME/bicam.exe"

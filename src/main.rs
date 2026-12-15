@@ -41,11 +41,15 @@ OPTIONS:
     --force                                          send despite errors / overwrite on receive
     --guide                                          print the quick start guide
     --install                                        put BiCAM and its icon in the desktop menu (Linux)
+    --check-update                                   ask GitHub whether there is a newer version, and say
+    --update                                         the same, and put a newer version in place of this copy
+    --as-version <x.y.z>                             with those two: look as if this copy were that version
     --shot <file.png>                                open the window, save a picture of it and close; nothing is remembered
     --cam, --machinist                               with --shot: the layout to picture (default: the one last used)
     --sim <seconds>                                  with --shot: the simulation moved on this far
     --solid                                          with --shot: the cut stock shown as a solid
     --library                                        with --shot: the Tool library window open
+    --updates                                        with --shot: the Check for updates window open, on a made-up version
     --size <WxH>                                     with --shot: the size of the window (default 1360x860)
     -h, --help                                       show this help
 ";
@@ -301,6 +305,48 @@ fn attach_console() {
     }
 }
 
+/// `--check-update` and `--update`: ask GitHub for the newest version, say how it stands to this copy (or to
+/// the version given), and with `--update` fetch a newer one and put it in place.
+fn update_now(install: bool, have: &str) -> ExitCode {
+    use bicam::update::{self, Found};
+    let source = update::Source::github();
+    match update::check(&source, have) {
+        Err(why) => {
+            eprintln!("Could not look for a newer version: {why}.");
+            ExitCode::FAILURE
+        }
+        Ok(Found::Nothing) => {
+            println!("No version of BiCAM has been published yet.");
+            ExitCode::SUCCESS
+        }
+        Ok(Found::Latest(release)) => {
+            println!("BiCAM {have} is the newest version (the newest release is {}).", release.number());
+            ExitCode::SUCCESS
+        }
+        Ok(Found::Newer(release)) => {
+            println!("BiCAM {} is out: this is {have}. {}", release.number(), release.page);
+            if !install {
+                return ExitCode::SUCCESS;
+            }
+            let running = update::running();
+            if let Some(why) = running.why_not() {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+            match update::install(&source, &release, &running, &|_, _| {}) {
+                Ok(done) => {
+                    println!("BiCAM {} is now at {}. The version before is kept as {}.", done.version, done.file.display(), done.previous.display());
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    eprintln!("It could not be put in place: {why}.");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(windows)]
     attach_console();
@@ -312,6 +358,9 @@ fn main() -> ExitCode {
     }
     let mut files = Vec::new();
     let mut check_mode = false;
+    // (`--check-update`, and `--update`, which also puts the newer version in place)
+    let mut update_mode: Option<bool> = None;
+    let mut as_version: Option<String> = None;
     let mut dialect_given = false;
     let mut force = false;
     let mut send_port: Option<String> = None;
@@ -325,6 +374,7 @@ fn main() -> ExitCode {
     let mut shot_sim: Option<f64> = None;
     let mut shot_solid = false;
     let mut shot_library = false;
+    let mut shot_updates = false;
     let mut size = [1360.0_f32, 860.0];
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -367,6 +417,15 @@ fn main() -> ExitCode {
                 return if walk::run(&files, steps, list) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
             }
             "--install" => return install(),
+            "--check-update" => update_mode = Some(false),
+            "--update" => update_mode = Some(true),
+            "--as-version" => match args.next() {
+                Some(v) if bicam::update::version(&v).is_some() => as_version = Some(v),
+                _ => {
+                    eprintln!("--as-version needs a version number, such as 0.1.0");
+                    return ExitCode::from(2);
+                }
+            },
             "--guide" => {
                 print!("{}", guide::as_markdown());
                 return ExitCode::SUCCESS;
@@ -383,6 +442,7 @@ fn main() -> ExitCode {
             "--machinist" => shot_layout = Some(app::Layout::Machinist),
             "--solid" => shot_solid = true,
             "--library" => shot_library = true,
+            "--updates" => shot_updates = true,
             "--sim" => match args.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0) {
                 Some(v) => shot_sim = Some(v),
                 None => {
@@ -482,6 +542,9 @@ fn main() -> ExitCode {
         return send(&files[0], &cfg, &opt, force);
     }
 
+    if let Some(install) = update_mode {
+        return update_now(install, as_version.as_deref().unwrap_or(bicam::update::VERSION));
+    }
     if check_mode {
         if files.is_empty() {
             eprintln!("--check needs at least one file");
@@ -505,7 +568,7 @@ fn main() -> ExitCode {
         persist_window: shot_to.is_none(),
         ..Default::default()
     };
-    let shot = shot_to.map(|to| app::Shot::new(to, shot_layout, shot_sim, shot_solid, shot_library));
+    let shot = shot_to.map(|to| app::Shot::new(to, shot_layout, shot_sim, shot_solid, shot_library, shot_updates));
     if shot.is_some() {
         // a window that is never drawn (a locked screen, say) would wait for ever
         std::thread::spawn(|| {

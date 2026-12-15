@@ -168,6 +168,7 @@ struct Stage {
 struct Seen {
     controls: Vec<Control>,
     /// What is written on screen that is not a control: each label's words.
+    #[cfg_attr(not(test), allow(dead_code))]
     said: Vec<String>,
     events: Vec<OutputEvent>,
 }
@@ -1028,6 +1029,69 @@ mod tests {
             use bicam::cam::turn::TurnKind::{MainSpindle, PartOff, SubPickup, SubReturn};
             let at = |kind| turn.ops.iter().position(|o| o.kind == kind).unwrap_or_else(|| panic!("{name}: no {:?} in the list", kind));
             assert!(at(SubPickup) + 1 == at(PartOff) && at(PartOff) + 1 == at(SubReturn) && at(MainSpindle) + 1 == turn.ops.len(), "{name}: {:?}", turn.ops.iter().map(|o| o.kind).collect::<Vec<_>>());
+        }
+    }
+
+    /// Help > Check for updates opens a window that says which version this is, what a look found, and what is
+    /// done about newer versions when BiCAM starts. A newer version is named in the status bar too; one put in
+    /// place says it starts next time; and the first run of a newer version says so once. (A walk-through asks
+    /// nothing of the internet: what was found is given to the window here.)
+    #[test]
+    fn check_for_updates_says_what_was_found_and_what_was_done() {
+        use accesskit::Role;
+        use bicam::update::{Found, Installed, Release, VERSION};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let has = |seen: &Seen, name: &str| seen.controls.iter().any(|c| c.name == name);
+        let says = |seen: &Seen, what: &str| seen.said.iter().any(|t| t == what);
+        let picked = |seen: &Seen, name: &str| seen.controls.iter().find(|c| c.name == name && c.role == Role::RadioButton).map(|c| c.toggled == Some(true));
+        for layout in [Layout::Machinist, Layout::Cam] {
+            let mut stage = Stage::new(layout, &samples.join("mill.nc"));
+            for _ in 0..8 {
+                stage.frame(Vec::new()).unwrap();
+            }
+            let seen = stage.settle().unwrap();
+            assert!(!seen.controls.iter().any(|c| c.name.starts_with("BiCAM ")), "nothing is said of updates to begin with: {:?}", names(&seen));
+            // ---- from the Help menu: the window, with this copy's version, and installing by itself picked ----
+            let seen = click(&mut stage, &seen, "Help");
+            let seen = click(&mut stage, &seen, "Check for updates...");
+            assert!(says(&seen, &format!("This is BiCAM {VERSION}.")), "{:?}", seen.said);
+            assert!(seen.said.iter().any(|t| t.starts_with("Could not look: not asked, in a walk-through")), "{:?}", seen.said);
+            assert_eq!(picked(&seen, "Look for a newer version and install it"), Some(true), "{:?}", names(&seen));
+            assert_eq!((picked(&seen, "Look, and only tell me"), picked(&seen, "Do not look")), (Some(false), Some(false)));
+            assert!(has(&seen, "Look again") && !has(&seen, "Open the download page"), "{:?}", names(&seen));
+            let seen = click(&mut stage, &seen, "Do not look");
+            assert_eq!((picked(&seen, "Look for a newer version and install it"), picked(&seen, "Do not look")), (Some(false), Some(true)));
+            // ---- this is the newest ----
+            let release = |tag: &str| Release { tag: tag.to_string(), version: bicam::update::version(tag).unwrap(), title: String::new(), notes: "- Threads are cut in fewer passes".to_string(), page: "https://github.com/dylanroth3/BiCAM/releases/tag/v9.9.9".to_string(), when: "2026-12-15".to_string(), assets: Vec::new() };
+            stage.app.walk_update(Ok(Found::Latest(release(&format!("v{VERSION}")))), None, None);
+            let seen = stage.settle().unwrap();
+            assert!(says(&seen, "This is the newest version.") && !seen.controls.iter().any(|c| c.name.starts_with("BiCAM ")), "{:?}", seen.said);
+            // ---- a newer one is out: said in the window with its notes, and in the status bar ----
+            stage.app.walk_update(Ok(Found::Newer(release("v9.9.9"))), None, None);
+            let seen = stage.settle().unwrap();
+            assert!(says(&seen, "BiCAM 9.9.9 is out, published 2026-12-15.") && says(&seen, "- Threads are cut in fewer passes"), "{:?}", seen.said);
+            assert!(has(&seen, "Open the download page") && has(&seen, "BiCAM 9.9.9 is out"), "{:?}", names(&seen));
+            // (the tests are not run from an AppImage: this copy cannot replace itself, and says so)
+            if cfg!(target_os = "linux") {
+                assert!(!has(&seen, "Install it now") && seen.said.iter().any(|t| t.starts_with("This copy was not started from an AppImage")), "{:?}", seen.said);
+            }
+            // ---- it has been put in place: it starts next time, and where the one before is kept ----
+            let done = Installed { file: "/apps/bicam.appimage".into(), previous: "/apps/bicam.appimage.previous".into(), version: "9.9.9".to_string() };
+            stage.app.walk_update(Ok(Found::Newer(release("v9.9.9"))), Some(Ok(done)), None);
+            let seen = stage.settle().unwrap();
+            assert!(says(&seen, "It has been fetched and put in place of this one. It starts the next time BiCAM is opened.") && says(&seen, "The version before is kept as /apps/bicam.appimage.previous"), "{:?}", seen.said);
+            assert!(has(&seen, "BiCAM 9.9.9 is ready: it starts next time") && !has(&seen, "BiCAM 9.9.9 is out") && !has(&seen, "Install it now"), "{:?}", names(&seen));
+            // ---- it could not be: the reason, and the newer one is still named ----
+            stage.app.walk_update(Ok(Found::Newer(release("v9.9.9"))), Some(Err("BiCAM cannot write beside itself, in /apps (permission denied)".to_string())), None);
+            let seen = stage.settle().unwrap();
+            assert!(says(&seen, "It could not be put in place: BiCAM cannot write beside itself, in /apps (permission denied).") && has(&seen, "BiCAM 9.9.9 is out"), "{:?}", seen.said);
+            // ---- the first run of a newer version says so, once ----
+            stage.app.walk_update(Ok(Found::Latest(release(&format!("v{VERSION}")))), None, Some("0.0.9"));
+            let seen = stage.settle().unwrap();
+            assert!(says(&seen, &format!("This is BiCAM {VERSION}. The last time it ran, it was 0.0.9.")) && has(&seen, "What changed") && has(&seen, "OK"), "{:?}", seen.said);
+            assert!(seen.said.iter().any(|t| t.starts_with("The programs it posts may not be the same")), "{:?}", seen.said);
+            let seen = click(&mut stage, &seen, "OK");
+            assert!(!has(&seen, "What changed") && !seen.said.iter().any(|t| t.contains("The last time it ran")), "{:?}", seen.said);
         }
     }
 

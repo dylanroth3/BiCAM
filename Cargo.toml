@@ -3,6 +3,8 @@ name = "bicam"
 version = "0.1.0"
 edition = "2024"
 description = "BiCAM: an editor, checker and simulator for G and M code"
+license = "MIT"
+repository = "https://github.com/dylanroth3/BiCAM"
 
 [lib]
 name = "bicam"
@@ -22,6 +24,11 @@ serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 serialport = { version = "4", default-features = false }
 # (the picture library the window toolkit already brings in for the icon: it writes the PNG that --shot saves)
 image = { version = "0.25", default-features = false, features = ["png"] }
+# (asks GitHub for the newest release and fetches it, see src/update.rs. Its TLS is rustls, in the program itself,
+# so that the AppImage does not need whichever OpenSSL the system happens to have)
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# (the checksum of a fetched release: the library ureq's TLS already brings in)
+ring = "0.17"
 
 [features]
 # The walk-through (src/walk.rs): the whole interface driven with no window, every control found by its name,

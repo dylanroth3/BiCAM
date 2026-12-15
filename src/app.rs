@@ -81,6 +81,12 @@ pub struct Settings {
     /// Unsaved work is kept against a crash, and how many seconds go by between one keeping and the next.
     pub autosave: bool,
     pub autosave_secs: u32,
+    /// What is done about newer versions of BiCAM when it starts (see `bicam::update`).
+    pub updates: bicam::update::Mode,
+    /// When BiCAM last looked for a newer version by itself, in seconds since 1970.
+    pub update_checked: u64,
+    /// The version of BiCAM that ran last, to say so once when it has changed.
+    pub ran_version: String,
 }
 
 impl Default for Settings {
@@ -108,6 +114,9 @@ impl Default for Settings {
             holds_version: 2,
             autosave: true,
             autosave_secs: 30,
+            updates: bicam::update::Mode::Install,
+            update_checked: 0,
+            ran_version: String::new(),
             feed_rules: Vec::new(),
             recent: Vec::new(),
             port: PortConfig::default(),
@@ -1090,6 +1099,34 @@ pub struct App {
     compare: CompareUi,
     /// The picture of the window this run was started to take (`--shot`), if it was.
     shot: Option<Shot>,
+    /// Looking for a newer version of BiCAM, and putting it in place.
+    update: UpdateUi,
+}
+
+/// Updates: what a look for a newer version found, and what was done about it (see `bicam::update`).
+#[derive(Default)]
+struct UpdateUi {
+    /// The window is up.
+    open: bool,
+    /// A look or a fetch going on in the background: what it will send when it is done.
+    rx: Option<std::sync::mpsc::Receiver<UpdateMsg>>,
+    /// What is going on: 0 nothing, 1 looking, 2 fetching.
+    busy: u8,
+    /// How much of the new version's file has come, and of how much.
+    progress: std::sync::Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
+    /// What the last look found.
+    found: Option<Result<bicam::update::Found, String>>,
+    /// What came of putting a newer version in place.
+    installed: Option<Result<bicam::update::Installed, String>>,
+    /// Whether the start of this run has been seen to: the version noted, and a look begun if one is due.
+    started: bool,
+    /// The version that ran before this one, on the first run of a newer one.
+    updated_from: Option<String>,
+}
+
+enum UpdateMsg {
+    Found(Result<bicam::update::Found, String>),
+    Installed(Result<bicam::update::Installed, String>),
 }
 
 /// A picture of the window, asked for with `--shot`: the program opens, draws itself, saves the picture and
@@ -1105,6 +1142,9 @@ pub struct Shot {
     solid: bool,
     /// The Tool library window is open in the picture.
     library: bool,
+    /// The Check for updates window is open in the picture, on a made-up newer version: a picture asks
+    /// nothing of the internet.
+    updates: bool,
     /// When the first frame was drawn, and whether the picture has been asked for.
     since: Option<f64>,
     asked: bool,
@@ -1115,8 +1155,8 @@ impl Shot {
     /// checked and the cut stock worked out over its first frames.
     const WAIT: f64 = 1.5;
 
-    pub fn new(to: PathBuf, layout: Option<Layout>, sim: Option<f64>, solid: bool, library: bool) -> Self {
-        Self { to, layout, sim, solid, library, since: None, asked: false }
+    pub fn new(to: PathBuf, layout: Option<Layout>, sim: Option<f64>, solid: bool, library: bool, updates: bool) -> Self {
+        Self { to, layout, sim, solid, library, updates, since: None, asked: false }
     }
 }
 
@@ -1171,6 +1211,18 @@ impl App {
         }
         if shot.library {
             self.library_open = true;
+        }
+        if shot.updates && !self.update.open {
+            self.update.open = true;
+            self.update.found = Some(Ok(bicam::update::Found::Newer(bicam::update::Release {
+                tag: "v9.9.9".to_string(),
+                version: [9, 9, 9],
+                title: "BiCAM 9.9.9".to_string(),
+                notes: "(A made-up version, for the picture.)\n- Threads are cut in fewer passes\n- The post for the lathe writes its tool list first".to_string(),
+                page: format!("{}/latest", bicam::update::Source::github().page),
+                when: "2026-12-15".to_string(),
+                assets: Vec::new(),
+            })));
         }
         if let (Some(t), Some(doc)) = (shot.sim, self.docs.get_mut(self.active)) {
             doc.preview.sim_t = t;
@@ -1724,6 +1776,7 @@ impl App {
             kept_checked: 0.0,
             compare: CompareUi::default(),
             shot: None,
+            update: UpdateUi::default(),
         };
         bicam::gcode::reference::set_custom(&app.settings.custom_codes);
         // a library of holding devices from before the standard set grew is brought up to it, once
@@ -2883,6 +2936,11 @@ impl App {
                 if item(ui, "Keyboard shortcuts", "") {
                     self.shortcuts = true;
                 }
+                if item(ui, "Check for updates...", "") {
+                    self.update.open = true;
+                    let ctx = ui.ctx().clone();
+                    self.update_look(&ctx);
+                }
                 if item(ui, "About", "") {
                     self.about = true;
                 }
@@ -3139,6 +3197,7 @@ impl App {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let update_says = self.update_says();
         let pal = Palette::new(self.settings.dark);
         // the units the program in the editor is written in (the Machinist layout is where the editor is)
         let kind = self.units_kind();
@@ -3243,6 +3302,13 @@ impl App {
             if let Some((msg, _)) = &self.status {
                 dot(ui);
                 ui.weak(msg);
+            }
+            // a newer version of BiCAM: out, on its way, or in place for the next start
+            if let Some(says) = update_says {
+                dot(ui);
+                if ui.add(egui::Button::new(RichText::new(says).color(theme.ok)).frame(false)).on_hover_text("Click for what is new in it").clicked() {
+                    self.update.open = true;
+                }
             }
         });
         if open_tools {
@@ -4160,6 +4226,7 @@ impl App {
                 }); });
         }
 
+        self.update_window(ctx);
         egui::Window::new("About").open(&mut self.about).collapsible(false).resizable(scalable_known(ctx.clone(), "about")).id(scalable_id(ctx.clone(), "about")).default_size(scalable_size(ctx.clone(), "about")).show(ctx, |ui| { scalable(ui, "about", |ui| {
             ui.heading("BiCAM");
             ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
@@ -5893,8 +5960,236 @@ impl eframe::App for App {
 }
 
 /// What the walk-through looks at and does besides clicking (see `walk`), and what its tests do.
+impl App {
+    /// Look for a newer version of BiCAM, in the background.
+    fn update_look(&mut self, ctx: &egui::Context) {
+        if self.update.busy != 0 {
+            return;
+        }
+        if self.walking {
+            // (a walk-through asks nothing of the internet)
+            self.update.found = Some(Err("not asked, in a walk-through, which stays off the internet".to_string()));
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let found = bicam::update::check(&bicam::update::Source::github(), bicam::update::VERSION);
+            let _ = tx.send(UpdateMsg::Found(found));
+            ctx.request_repaint();
+        });
+        self.update.rx = Some(rx);
+        self.update.busy = 1;
+    }
+
+    /// Fetch a newer version and put it in place of this copy, in the background.
+    fn update_fetch(&mut self, ctx: &egui::Context, release: bicam::update::Release) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.update.busy != 0 || self.walking {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress = self.update.progress.clone();
+        progress.0.store(0, Relaxed);
+        progress.1.store(0, Relaxed);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let told = |got: u64, of: u64| {
+                progress.0.store(got, Relaxed);
+                progress.1.store(of, Relaxed);
+                ctx.request_repaint();
+            };
+            let done = bicam::update::install(&bicam::update::Source::github(), &release, &bicam::update::running(), &told);
+            let _ = tx.send(UpdateMsg::Installed(done));
+            ctx.request_repaint();
+        });
+        self.update.rx = Some(rx);
+        self.update.busy = 2;
+        self.update.installed = None;
+    }
+
+    /// Each frame: the start of the run seen to, once, and whatever the background has sent taken in.
+    fn update_tick(&mut self, ctx: &egui::Context) {
+        use bicam::update::{Found, Mode, VERSION};
+        if !self.update.started {
+            self.update.started = true;
+            // (not in a walk-through, and not for a picture: neither is a run of the program by its user)
+            if !self.walking && self.shot.is_none() {
+                // the first run of a newer version says so, once
+                let ran = std::mem::replace(&mut self.settings.ran_version, VERSION.to_string());
+                if bicam::update::newer(VERSION, &ran) {
+                    self.update.updated_from = Some(ran);
+                }
+                // a look by itself, once a day at most
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                if self.settings.updates != Mode::Off && now.saturating_sub(self.settings.update_checked) > 20 * 3600 {
+                    self.settings.update_checked = now;
+                    self.update_look(ctx);
+                }
+            }
+        }
+        match self.update.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            Some(UpdateMsg::Found(found)) => {
+                self.update.busy = 0;
+                self.update.rx = None;
+                let newer = match &found {
+                    Ok(Found::Newer(release)) => Some(release.clone()),
+                    _ => None,
+                };
+                self.update.found = Some(found);
+                // put in place by itself, where that is asked for and this copy can be replaced
+                if let Some(release) = newer.filter(|_| self.settings.updates == Mode::Install && bicam::update::running().file().is_some()) {
+                    self.update_fetch(ctx, release);
+                }
+            }
+            Some(UpdateMsg::Installed(done)) => {
+                self.update.busy = 0;
+                self.update.rx = None;
+                self.update.installed = Some(done);
+            }
+            None => {}
+        }
+    }
+
+    /// What the status bar says of a newer version, where there is one.
+    fn update_says(&self) -> Option<String> {
+        if let Some(Ok(done)) = &self.update.installed {
+            return Some(format!("BiCAM {} is ready: it starts next time", done.version));
+        }
+        match &self.update.found {
+            Some(Ok(bicam::update::Found::Newer(_))) if self.update.busy == 2 => Some("Fetching the new BiCAM...".to_string()),
+            Some(Ok(bicam::update::Found::Newer(release))) => Some(format!("BiCAM {} is out", release.number())),
+            _ => None,
+        }
+    }
+
+    /// The Check for updates window, and the word that is said once on the first run of a newer version.
+    fn update_window(&mut self, ctx: &egui::Context) {
+        use bicam::update::{Found, Mode, VERSION};
+        let pal = Palette::new(self.settings.dark);
+        let theme = crate::theme::Theme::new(self.settings.dark);
+        if let Some(from) = self.update.updated_from.clone() {
+            let (mut open, mut ok) = (true, false);
+            egui::Window::new("BiCAM was updated").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(format!("This is BiCAM {VERSION}. The last time it ran, it was {from}."));
+                ui.add(egui::Label::new("The programs it posts may not be the same as that version's: read the first one through before it is run.").wrap());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("What changed").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(format!("{}/tag/v{VERSION}", bicam::update::Source::github().page)));
+                    }
+                    if ui.button("OK").clicked() {
+                        ok = true;
+                    }
+                });
+            });
+            if ok || !open {
+                self.update.updated_from = None;
+            }
+        }
+        if !self.update.open {
+            return;
+        }
+        let mut open = true;
+        let mut look = false;
+        let mut fetch: Option<bicam::update::Release> = None;
+        let running = bicam::update::running();
+        egui::Window::new("Check for updates").open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.label(format!("This is BiCAM {VERSION}."));
+            ui.add_space(4.0);
+            match (self.update.busy, &self.update.found) {
+                (1, _) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Asking GitHub for the newest version...");
+                    });
+                }
+                (_, None) => {
+                    ui.weak("Not looked for yet.");
+                }
+                (_, Some(Err(why))) => {
+                    ui.add(egui::Label::new(RichText::new(format!("Could not look: {why}.")).color(pal.warning)).wrap());
+                }
+                (_, Some(Ok(Found::Nothing))) => {
+                    ui.label("No version has been published yet.");
+                }
+                (_, Some(Ok(Found::Latest(_)))) => {
+                    ui.label(RichText::new("This is the newest version.").color(theme.ok));
+                }
+                (_, Some(Ok(Found::Newer(release)))) => {
+                    ui.label(RichText::new(format!("BiCAM {} is out{}.", release.number(), if release.when.is_empty() { String::new() } else { format!(", published {}", release.when) })).strong());
+                    if !release.notes.trim().is_empty() {
+                        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(release.notes.trim()).small()).wrap());
+                        });
+                    }
+                    ui.add_space(4.0);
+                    // ---- what has been done about it ----
+                    match (self.update.busy, &self.update.installed) {
+                        (2, _) => {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let (got, of) = (self.update.progress.0.load(Relaxed), self.update.progress.1.load(Relaxed));
+                            let part = if of > 0 { got as f32 / of as f32 } else { 0.0 };
+                            ui.add(egui::ProgressBar::new(part).text(format!("Fetching it: {:.1} of {:.1} MB", got as f64 / 1e6, of as f64 / 1e6)));
+                        }
+                        (_, Some(Ok(done))) => {
+                            ui.add(egui::Label::new(RichText::new("It has been fetched and put in place of this one. It starts the next time BiCAM is opened.").color(theme.ok)).wrap());
+                            ui.add(egui::Label::new(RichText::new(format!("The version before is kept as {}", done.previous.display())).weak().small()).wrap());
+                        }
+                        (_, Some(Err(why))) => {
+                            ui.add(egui::Label::new(RichText::new(format!("It could not be put in place: {why}.")).color(pal.error)).wrap());
+                        }
+                        (_, None) => {}
+                    }
+                    ui.horizontal(|ui| {
+                        let can = running.file().is_some() && self.update.busy == 0 && !matches!(self.update.installed, Some(Ok(_)));
+                        if can && ui.button("Install it now").on_hover_text("Fetch it, check it against what GitHub says it published, and put it in place of this copy. This copy goes on running: the new one starts the next time BiCAM is opened").clicked() {
+                            fetch = Some(release.clone());
+                        }
+                        if ui.button("Open the download page").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(release.page.clone()));
+                        }
+                    });
+                    if let Some(why) = running.why_not() {
+                        ui.add(egui::Label::new(RichText::new(why).weak().small()).wrap());
+                    }
+                }
+            }
+            ui.separator();
+            ui.label("When BiCAM starts:");
+            ui.radio_value(&mut self.settings.updates, Mode::Install, "Look for a newer version and install it").on_hover_text("The new version is fetched in the background, checked, and put in place of this copy. It starts the next time BiCAM is opened, and says then that it was updated. The version before is kept beside it");
+            ui.radio_value(&mut self.settings.updates, Mode::Tell, "Look, and only tell me").on_hover_text("The status bar says when a newer version is out. Nothing is fetched until you ask");
+            ui.radio_value(&mut self.settings.updates, Mode::Off, "Do not look").on_hover_text("BiCAM asks nothing of the internet by itself. Help > Check for updates still looks when you ask");
+            ui.add(egui::Label::new(RichText::new("It looks once a day at most. GitHub is asked for the newest release and nothing else: nothing about you, this computer or your work is sent.").weak().small()).wrap());
+            ui.add_space(4.0);
+            if ui.add_enabled(self.update.busy == 0, egui::Button::new("Look again")).clicked() {
+                look = true;
+            }
+        });
+        if !open {
+            self.update.open = false;
+        }
+        if look {
+            self.update_look(ctx);
+        }
+        if let Some(release) = fetch {
+            self.update_fetch(ctx, release);
+        }
+    }
+}
+
 #[allow(dead_code)]
 impl App {
+    /// What a look for a newer version found, as a test gives it: the Check for updates window is opened on it.
+    pub(crate) fn walk_update(&mut self, found: Result<bicam::update::Found, String>, installed: Option<Result<bicam::update::Installed, String>>, updated_from: Option<&str>) {
+        self.update.found = Some(found);
+        self.update.installed = installed;
+        self.update.updated_from = updated_from.map(|v| v.to_string());
+        self.update.open = true;
+    }
+
     /// The CAM job of the program in front, if it has one.
     pub(crate) fn walk_job(&self) -> Option<&bicam::cam::Job> {
         self.docs.get(self.active).and_then(|d| d.cam.as_ref()).map(|c| &c.job)
@@ -6098,6 +6393,7 @@ impl App {
             self.applied_dark = Some(self.settings.dark);
         }
         let mut actions: Vec<Action> = Vec::new();
+        self.update_tick(ctx);
         // ---- the 3D mouse moves the view of the program in front, whatever else is going on ----
         {
             let motion = self.mouse3d.take();

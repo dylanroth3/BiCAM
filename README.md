@@ -4,6 +4,30 @@ A desktop editor for CNC and 3D-printer programs, written in Rust with egui.
 
 New here? Read the [quick start guide](QUICKSTART.md), or press F1 in the program.
 
+> **Prove every program before it cuts.** BiCAM's checks, preview and
+> simulation are aids, not proof. No program posted by BiCAM has yet been run
+> on a machine, and its post for the Citizen Cincom M32 has not been checked
+> against that lathe's manual. Read what it writes, and run it in the air first.
+
+## Download
+
+Ready-to-run builds are on the
+[releases page](https://github.com/dylanroth3/BiCAM/releases/latest):
+
+- **Linux:** `BiCAM-<version>-x86_64.AppImage`. Make it executable and run it.
+- **Windows:** `bicam-<version>-windows-x86_64.exe`, a single file that needs
+  nothing installed; or the zip, which has the guide and the samples with it.
+
+BiCAM keeps itself up to date. When it starts it asks GitHub, once a day at
+most, whether a newer version is out; if one is, it is fetched in the
+background, checked against the checksum GitHub publishes for it, and put in
+place of the running copy, to start next time. The first run of a newer version
+says so, and the version before is kept beside it as `<name>.previous`.
+**Help > Check for updates** looks at once and has the choice of *install*,
+*only tell me* or *do not look*. Only the release and its file are asked for:
+nothing about you, your computer or your work is sent. A copy built from source
+is only told that a newer version is out.
+
 ## Run
 
 ```bash
@@ -15,6 +39,14 @@ Check files without the GUI (exit status is non-zero when errors are found):
 
 ```bash
 cargo run --release -- --check --dialect grbl part.nc
+```
+
+Ask whether a newer version is out, or fetch it and put it in place of this
+copy (an AppImage, or the Windows program):
+
+```bash
+bicam --check-update
+bicam --update
 ```
 
 Save a picture of the window (it opens, is pictured, and closes; no setting
@@ -397,3 +429,8 @@ The preview and checks are aids; prove programs out on the machine as usual.
 - `src/editor.rs` - editor widget
 - `src/preview.rs` - toolpath view and simulation
 - `src/app.rs` - windows, menus, dialogs, files
+- `src/update.rs` - looking for a newer release, fetching it and putting it in place
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

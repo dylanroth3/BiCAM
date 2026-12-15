@@ -167,6 +167,8 @@ pub struct Preview {
     follow_last: Option<V3>,
     /// How far Follow Tool has carried the view along with the tool: taken off again when the run is over.
     follow_shift: V3,
+    /// The lathe tool last drawn, and which way along the spindle it pointed: for the walk-through's tests.
+    pub lathe_drawn: Option<(LatheTool, f64)>,
     /// Show only the moves made in this work offset; `None` shows them all.
     pub wcs_filter: Option<u8>,
     /// Show only the moves made on this pallet; `None` shows them all.
@@ -373,6 +375,7 @@ impl Default for Preview {
             fit_zoom: f64::INFINITY,
             follow_last: None,
             follow_shift: [0.0; 3],
+            lathe_drawn: None,
             wcs_filter: None,
             pallet_filter: None,
             pallet_marks: Vec::new(),
@@ -1027,21 +1030,147 @@ fn draw_tool(painter: &egui::Painter, project: impl Fn(V3) -> Pos2, w: V3, tip: 
     painter.add(Shape::mesh(mesh));
 }
 
-/// Draw a fixed lathe tool: a diamond insert on the end of a square bar,
-/// lying in the plane through the spindle axis. `out` points away from the axis.
-fn draw_turning_tool(painter: &egui::Painter, project: impl Fn(V3) -> Pos2, tip: V3, out: V3, shape: ToolShape) {
-    // along the bar (world X) and away from it
-    let at = |along: f64, away: f64| project([tip[0] + along, tip[1] + out[1] * away, tip[2] + out[2] * away]);
+/// How a lathe's tool stands to the part, which is how it is drawn. A turning tool comes at the bar from the
+/// side; a drill lies on the centre line; a boring bar lies along the spindle and reaches into the bore with its
+/// insert turned outwards.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LatheTool {
+    /// An outside turning or facing tool: an insert on a square bar standing away from the axis.
+    Outside,
+    /// An outside threading tool: the same bar with a pointed insert.
+    OutsideThread,
+    /// A grooving or parting blade, as wide as its cut.
+    Blade,
+    /// A drill, reamer or tap: a round tool on the centre line.
+    Axial,
+    /// A boring bar.
+    Bar,
+    /// A grooving tool for inside a bore: a blade on the side of a bar.
+    BarBlade,
+    /// A threading tool for inside a bore: a pointed insert on the side of a bar.
+    BarThread,
+}
+
+impl LatheTool {
+    /// Which of them a tool is, from its kind and from what the program calls it.
+    pub fn of(shape: ToolShape, note: Option<&str>) -> Self {
+        let note = note.unwrap_or("").to_ascii_uppercase();
+        let words: Vec<&str> = note.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let has = |p: &str| words.iter().any(|w| w.starts_with(p));
+        let thread = (has("THREAD") || has("THD") || has("THRD")) && !has("MILL");
+        match shape.kind.like() {
+            ToolKind::Drill | ToolKind::Reamer | ToolKind::Tap => Self::Axial,
+            ToolKind::BoringBar if has("GROOV") => Self::BarBlade,
+            ToolKind::BoringBar if thread => Self::BarThread,
+            ToolKind::BoringBar => Self::Bar,
+            ToolKind::Groove => Self::Blade,
+            _ if thread => Self::OutsideThread,
+            _ => Self::Outside,
+        }
+    }
+
+    /// The tool lies along the spindle, not across it.
+    pub fn along_the_spindle(self) -> bool {
+        matches!(self, Self::Axial | Self::Bar | Self::BarBlade | Self::BarThread)
+    }
+}
+
+/// Which way a tool that lies along the spindle points, and how small a bore it works in, read from the run of
+/// moves it makes about move `i`. A tool goes into the stock point first, so its body is on the side its first
+/// cut along the spindle comes from. A tool that only cuts across (a groove in a bore) has its body on the side
+/// it comes in from and goes back out to, which is where its moves reach past its cuts. Gives +1 where the body
+/// is towards +Z (the usual: a tool in the turret, working on the front of the part), -1 where it is towards
+/// the chuck (work on the back of the part), and +1 where nothing says; and the smallest radius it cuts at,
+/// 0 where it cuts on the centre line or not at all.
+pub fn lathe_run(segs: &[Segment], i: usize) -> (f64, f64) {
+    const FAR: usize = 4000;
+    const MOVED: f64 = 0.05;
+    let Some(here) = segs.get(i) else { return (1.0, 0.0) };
+    let same = |s: &Segment| s.tool == here.tool && s.mode == MODE_TURN;
+    let mut first = i;
+    while first > 0 && i - first < FAR && same(&segs[first - 1]) {
+        first -= 1;
+    }
+    let mut last = i;
+    while last + 1 < segs.len() && last - i < FAR && same(&segs[last + 1]) {
+        last += 1;
+    }
+    let run = &segs[first..=last];
+    let cuts = || run.iter().filter(|s| s.kind != MoveKind::Rapid);
+    let bore = cuts().flat_map(|s| [s.from, s.to]).map(|p| (p[1] * p[1] + p[2] * p[2]).sqrt()).fold(f64::MAX, f64::min);
+    let bore = if bore == f64::MAX { 0.0 } else { bore };
+    if let Some(s) = cuts().find(|s| (s.to[0] - s.from[0]).abs() > MOVED) {
+        return (if s.to[0] < s.from[0] { 1.0 } else { -1.0 }, bore);
+    }
+    // (no cut along the spindle: the moves between the cuts say where it came from. The first move of the run
+    // is left out, since it comes from wherever the tool was changed)
+    let (lo, hi) = cuts().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s.from[0]).min(s.to[0]), hi.max(s.from[0]).max(s.to[0])));
+    let reach = |want: fn(f64, f64) -> f64, start: f64| run.iter().skip(1).filter(|s| s.kind == MoveKind::Rapid).flat_map(|s| [s.from[0], s.to[0]]).fold(start, want);
+    let (below, above) = (reach(f64::min, f64::MAX), reach(f64::max, f64::MIN));
+    let toward = if lo > hi || above > hi + MOVED { 1.0 } else if below < lo - MOVED { -1.0 } else { 1.0 };
+    (toward, bore)
+}
+
+/// Draw a lathe's tool where its tip is. `out` points away from the spindle's axis on the tool's side of it,
+/// `toward` is which way along the spindle a tool that lies along it has its body (see [`lathe_run`]), and
+/// `bore` the smallest radius it cuts at, which a boring bar has to fit inside.
+#[allow(clippy::too_many_arguments)]
+fn draw_lathe_tool(painter: &egui::Painter, project: impl Fn(V3) -> Pos2, view: V3, tip: V3, out: V3, shape: ToolShape, body: &ToolBody, form: LatheTool, toward: f64, bore: f64) {
     let (insert, bar) = (Color32::from_rgb(226, 190, 88), Color32::from_rgb(120, 124, 134));
     let edge = Stroke::new(1.0_f32, Color32::from_rgb(60, 62, 70));
-    if shape.kind == ToolKind::Groove {
-        // a blade as wide as the groove it cuts
-        let wdt = shape.diameter.max(0.5);
-        painter.add(Shape::convex_polygon(vec![at(0.0, 0.0), at(wdt, 0.0), at(wdt, 22.0), at(0.0, 22.0)], insert, edge));
-        painter.add(Shape::convex_polygon(vec![at(-2.0, 22.0), at(wdt + 10.0, 22.0), at(wdt + 10.0, 60.0), at(-2.0, 60.0)], bar, edge));
-    } else {
-        painter.add(Shape::convex_polygon(vec![at(0.0, 0.0), at(7.0, 3.0), at(9.0, 12.0), at(2.0, 9.0)], insert, edge));
-        painter.add(Shape::convex_polygon(vec![at(1.0, 9.0), at(14.0, 9.0), at(14.0, 60.0), at(1.0, 60.0)], bar, edge));
+    if form == LatheTool::Axial {
+        // round, on its own axis, which is the spindle's: drawn as the solid it is, from whichever side it is seen
+        draw_tool(painter, &project, view, tip, [toward, 0.0, 0.0], shape, body);
+        return;
+    }
+    if form.along_the_spindle() {
+        // ---- a bar lying along the spindle, its insert reaching outwards at the front ----
+        // (the size the program gives is the bar's; with none given, or one too big for the bore it works in,
+        // a bar that fits three quarters of the bore)
+        let mut dia = if shape.diameter > 3.01 { shape.diameter } else { 8.0 };
+        if bore > 1.0 {
+            dia = dia.min(bore * 1.5);
+        }
+        let dia = dia.clamp(1.5, 80.0);
+        let at = |along: f64, away: f64| project([tip[0] + along * toward, tip[1] + out[1] * away, tip[2] + out[2] * away]);
+        // the insert's point stands a little proud of the bar's side
+        let centre = -(dia * 0.62);
+        let front = if form == LatheTool::Bar { dia * 0.1 } else { -dia * 0.2 };
+        let length = (dia * 5.0).clamp(25.0, 120.0);
+        let round = ToolBody { flute_len: 0.5, shank_dia: dia, stickout: length, holder_dia: dia + 16.0, holder_len: 28.0, ..ToolBody::guess(ToolShape::new(dia, ToolKind::Flat)) };
+        let start = [tip[0] + front * toward, tip[1] + out[1] * centre, tip[2] + out[2] * centre];
+        draw_tool(painter, &project, view, start, [toward, 0.0, 0.0], ToolShape::new(dia, ToolKind::Flat), &round);
+        let size = (dia * 0.45).clamp(2.0, 9.0);
+        let points = match form {
+            LatheTool::BarBlade => {
+                let wide = 2.5_f64.min(dia * 0.5);
+                vec![at(0.0, 0.0), at(wide, 0.0), at(wide, centre), at(0.0, centre)]
+            }
+            LatheTool::BarThread => vec![at(0.0, 0.0), at(size * 0.58, -size), at(-size * 0.58, -size)],
+            _ => vec![at(0.0, 0.0), at(size * 0.95, -size * 0.3), at(size * 1.25, -size * 1.2), at(size * 0.3, -size * 0.9)],
+        };
+        painter.add(Shape::convex_polygon(points, insert, edge));
+        return;
+    }
+    // ---- a tool that comes at the bar from the side: flat, in the plane through the spindle's axis ----
+    // along the spindle (world X) and away from it
+    let at = |along: f64, away: f64| project([tip[0] + along, tip[1] + out[1] * away, tip[2] + out[2] * away]);
+    match form {
+        LatheTool::Blade => {
+            // a blade as wide as the groove it cuts
+            let wdt = shape.diameter.max(0.5);
+            painter.add(Shape::convex_polygon(vec![at(0.0, 0.0), at(wdt, 0.0), at(wdt, 22.0), at(0.0, 22.0)], insert, edge));
+            painter.add(Shape::convex_polygon(vec![at(-2.0, 22.0), at(wdt + 10.0, 22.0), at(wdt + 10.0, 60.0), at(-2.0, 60.0)], bar, edge));
+        }
+        LatheTool::OutsideThread => {
+            // the thread's own sixty degrees, point first
+            painter.add(Shape::convex_polygon(vec![at(0.0, 0.0), at(5.2, 9.0), at(-5.2, 9.0)], insert, edge));
+            painter.add(Shape::convex_polygon(vec![at(-6.5, 9.0), at(6.5, 9.0), at(6.5, 60.0), at(-6.5, 60.0)], bar, edge));
+        }
+        _ => {
+            painter.add(Shape::convex_polygon(vec![at(0.0, 0.0), at(7.0, 3.0), at(9.0, 12.0), at(2.0, 9.0)], insert, edge));
+            painter.add(Shape::convex_polygon(vec![at(1.0, 9.0), at(14.0, 9.0), at(14.0, 60.0), at(1.0, 60.0)], bar, edge));
+        }
     }
 }
 
@@ -3761,7 +3890,10 @@ impl Preview {
                 r[0] * u[1] - r[1] * u[0],
             ];
             if sg.mode == MODE_TURN {
-                draw_turning_tool(&painter, project, p, ax, shape);
+                let form = LatheTool::of(shape, self.tool_notes.get(&sg.tool).map(|n| n.as_str()));
+                let (toward, bore) = if form.along_the_spindle() { lathe_run(segs, sim_idx.min(segs.len() - 1)) } else { (1.0, 0.0) };
+                self.lathe_drawn = Some((form, toward));
+                draw_lathe_tool(&painter, project, view, p, ax, shape, &body, form, toward, bore);
             } else {
                 draw_tool(&painter, project, view, p, ax, shape, &body);
                 // the machine's head above it, where the tool stands upright
@@ -4407,6 +4539,57 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
+    /// A lathe's tool is drawn by what it is: a drill on the centre line, a boring bar along the spindle with
+    /// its insert turned outwards, a turning tool from the side. Every one of them used to be drawn as a
+    /// turning tool standing up from the part.
+    #[test]
+    fn a_lathes_tool_is_drawn_by_what_it_is() {
+        let hints = bicam::stock::guess_lathe_tools;
+        let src = "(T0101 CNMG ROUGH OD TURNING)\n(T0303 3MM GROOVE TOOL)\n(T0404 60 DEG THREAD TOOL)\n(T0505 12MM DRILL)\n(T0606 16MM BORING BAR)\n(T0707 ID GROOVE TOOL)\n(T0808 ID THREAD TOOL)\n(T0909 M8 TAP)\n(T1010 10MM REAMER)\nG21\n";
+        let shapes = hints(&crate::gcode::parse::parse_program(src), src);
+        let form = |t: u32, note: &str| LatheTool::of(shapes[&t], Some(note));
+        assert_eq!(form(1, "CNMG ROUGH OD TURNING"), LatheTool::Outside);
+        assert_eq!(form(3, "3MM GROOVE TOOL"), LatheTool::Blade);
+        assert_eq!(form(4, "60 DEG THREAD TOOL"), LatheTool::OutsideThread);
+        assert_eq!(form(5, "12MM DRILL"), LatheTool::Axial);
+        assert_eq!(form(6, "16MM BORING BAR"), LatheTool::Bar);
+        assert_eq!(form(7, "ID GROOVE TOOL"), LatheTool::BarBlade);
+        assert_eq!(form(8, "ID THREAD TOOL"), LatheTool::BarThread);
+        assert_eq!(form(9, "M8 TAP"), LatheTool::Axial);
+        assert_eq!(form(10, "10MM REAMER"), LatheTool::Axial);
+        // with nothing said of it, a tool is taken by its kind alone
+        assert_eq!(LatheTool::of(shapes[&6], None), LatheTool::Bar);
+        assert!(LatheTool::Bar.along_the_spindle() && LatheTool::Axial.along_the_spindle() && !LatheTool::Outside.along_the_spindle() && !LatheTool::Blade.along_the_spindle());
+    }
+
+    /// A tool that lies along the spindle has its body on the side it goes into the stock from: towards +Z for
+    /// work on the front of the part, towards the chuck for work on its back.
+    #[test]
+    fn a_tool_along_the_spindle_points_the_way_it_goes_in() {
+        use crate::gcode::interp::Options;
+        use crate::gcode::reference::Dialect;
+        let run = |body: &str, line: usize| {
+            let text = format!("%\nO1\n(T0505 12MM DRILL)\n(T0606 16MM BORING BAR)\n(T0707 ID GROOVE TOOL)\n(T0808 ID THREAD TOOL)\nG21 G18 G40 G97 G99\n{body}M30\n%\n");
+            let a = crate::gcode::analyze(&text, &Options { dialect: Dialect::Lathe, rapid_rate: 5000.0 });
+            let i = a.segments.iter().position(|s| s.line == 6 + line).unwrap_or_else(|| panic!("no move on line {line} of {body:?}"));
+            lathe_run(&a.segments, i)
+        };
+        // a drill from the front: in at Z5, down to Z-35
+        assert_eq!(run("T0505\nG0 X0. Z5.\nG1 Z-35. F0.1\nG0 Z5.\n", 3).0, 1.0);
+        // a boring bar: two passes, at 24 and at 28 diameter; the bore it must fit is the smaller
+        let (toward, bore) = run("T0606\nG0 X24. Z2.\nG1 Z-30. F0.15\nG0 X22.\nG0 Z2.\nG0 X28.\nG1 Z-30.\nG0 X26.\nG0 Z2.\n", 7);
+        assert_eq!(toward, 1.0);
+        assert!((bore - 12.0).abs() < 1e-6, "{bore}");
+        // a thread in a bore, whose first cut is the feed out to depth: the pass along the spindle says which way
+        assert_eq!(run("T0808\nG0 X26. Z5.\nG1 X28.8 F0.1\nG1 Z-15. F1.5\nG0 X26.\nG0 Z5.\n", 4).0, 1.0);
+        // a groove in a bore cuts across only: it came in from +Z and goes back out that way
+        assert_eq!(run("T0707\nG0 X26. Z2.\nG0 Z-20.\nG1 X32. F0.05\nG0 X26.\nG0 Z2.\n", 4).0, 1.0);
+        // work on the back of the part: the drill goes in towards +Z, so its body is towards the chuck
+        assert_eq!(run("T0505\nG0 X0. Z-90.\nG1 Z-70. F0.1\nG0 Z-90.\n", 3).0, -1.0);
+        // and with no cut at all there is nothing to say: the usual way
+        assert_eq!(run("T0505\nG0 X0. Z5.\nG0 Z2.\n", 3), (1.0, 0.0));
+    }
+
     use super::*;
 
     fn read(text: &str) -> Analysis {

@@ -18,8 +18,8 @@ cargo run --release -- --check --dialect grbl part.nc
 ```
 
 Save a picture of the window (it opens, is pictured, and closes; no setting
-is changed). `--cam` or `--machinist` picks the layout and `--sim` moves the
-simulation on by so many seconds:
+is changed). `--cam` or `--machinist` picks the layout, `--sim` moves the
+simulation on by so many seconds, and `--solid` shows the cut stock as a solid:
 
 ```bash
 cargo run --release -- --shot window.png --machinist --sim 30 samples/mill.nc
@@ -88,7 +88,10 @@ See [packaging/README.md](packaging/README.md) for how they are built.
   and G70 finishing from their P/Q profile blocks, G76 threading, the single
   cycles G90 / G92 / G94, and simple G74 / G75 pecks (G72 / G73 are shown as one
   pass along the profile). The solid view shows the turned bar as a round part
-  with a cutaway, including drilled and bored holes and grooves.
+  with a cutaway, including drilled and bored holes and grooves. The tool is
+  drawn as what the program calls it: a turning or threading tool standing away
+  from the bar, a grooving blade, a drill, reamer or tap on the centre line, a
+  boring bar (or an ID grooving or threading tool) lying along the spindle.
 - **Mill-turn**: lathes with driven tools. The C axis (`C`, incremental `H`) and
   Y axis (`Y`, incremental `V`) are tracked; live-tool spindle codes (M133 / M134 /
   M135 and the common M33-35, M103-105 forms), C-axis engage (M154 / M155), polar

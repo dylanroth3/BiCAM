@@ -1096,6 +1096,8 @@ pub struct Shot {
     layout: Option<Layout>,
     /// How far on the simulation is moved, in seconds, where that is asked for.
     sim: Option<f64>,
+    /// The cut stock is shown as a solid.
+    solid: bool,
     /// When the first frame was drawn, and whether the picture has been asked for.
     since: Option<f64>,
     asked: bool,
@@ -1106,8 +1108,8 @@ impl Shot {
     /// checked and the cut stock worked out over its first frames.
     const WAIT: f64 = 1.5;
 
-    pub fn new(to: PathBuf, layout: Option<Layout>, sim: Option<f64>) -> Self {
-        Self { to, layout, sim, since: None, asked: false }
+    pub fn new(to: PathBuf, layout: Option<Layout>, sim: Option<f64>, solid: bool) -> Self {
+        Self { to, layout, sim, solid, since: None, asked: false }
     }
 }
 
@@ -1156,6 +1158,9 @@ impl App {
         }
         if shot.asked {
             return;
+        }
+        if let (true, Some(doc)) = (shot.solid, self.docs.get_mut(self.active)) {
+            doc.preview.solid = true;
         }
         if let (Some(t), Some(doc)) = (shot.sim, self.docs.get_mut(self.active)) {
             doc.preview.sim_t = t;
@@ -5695,17 +5700,21 @@ impl App {
                 section(ui, "Console");
                 egui::TopBottomPanel::bottom("console_input").frame(egui::Frame::none()).show_inside(ui, |ui| {
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    // (the button first, at the right, and the line to type on takes what room is left. Giving the
+                    // line "the width less 64" left the row a little wider than the window whenever the button
+                    // was wider than that, and the window grew by the difference every frame, across the screen)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_type = connected && state != State::Sending;
+                        let send = ui.add_enabled(can_type, egui::Button::new("Send line"));
                         let r = ui.add_enabled(
                             can_type,
                             egui::TextEdit::singleline(&mut self.send.manual)
-                                .desired_width(ui.available_width() - 64.0)
+                                .desired_width(ui.available_width())
                                 .hint_text(if connected { "Type a command, for example $$ or M114" } else { "Connect to type commands" })
                                 .font(egui::TextStyle::Monospace),
                         );
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if (ui.add_enabled(can_type, egui::Button::new("Send line")).clicked() || enter) && !self.send.manual.trim().is_empty() {
+                        if (send.clicked() || enter) && !self.send.manual.trim().is_empty() {
                             if let Some(l) = &self.send.link {
                                 l.command(std::mem::take(&mut self.send.manual));
                             }
@@ -5948,6 +5957,18 @@ impl App {
     /// Where the simulated tool is on screen, as the viewer last drew it: nowhere when no run is under way.
     pub(crate) fn walk_tool_on_screen(&self) -> Option<egui::Pos2> {
         self.docs[self.active].preview.tool_on_screen()
+    }
+
+    /// The simulation of the program in front moved to this many seconds in.
+    pub(crate) fn walk_sim_to(&mut self, seconds: f64) {
+        if let Some(doc) = self.docs.get_mut(self.active) {
+            doc.preview.sim_t = seconds;
+        }
+    }
+
+    /// The lathe tool the viewer last drew, and which way along the spindle it pointed.
+    pub(crate) fn walk_lathe_tool(&self) -> Option<(crate::preview::LatheTool, f64)> {
+        self.docs.get(self.active).and_then(|d| d.preview.lathe_drawn)
     }
 
     /// Where a point of the job in front is on screen, as the viewer last drew it.
@@ -10940,15 +10961,38 @@ fn scale_style(ui: &mut egui::Ui, k: f32) {
 
 /// For a window laid out to the room it is given: scales its text to the size it has been dragged to,
 /// against the size it opens at (a height of 0: by its width alone).
+///
+/// What is in the window may need more width than the window opens at. The window then grows to fit, and were
+/// the text scaled to that new width it would need more again, and the window would go on growing until it
+/// filled the screen. So the width the contents need at their plain size is learned: when the window is found
+/// wider than it was with nobody dragging it, it grew to fit what is in it, and that width, taken back to the
+/// plain size, is what the scale is worked out against from then on.
 fn scale_to(ui: &mut egui::Ui, base: [f32; 2]) {
+    /// How wide the window was when last drawn, the scale it was drawn at, and the width its contents have
+    /// been found to need at the plain size (0: no more than the window opens at).
+    #[derive(Clone, Copy)]
+    struct Last {
+        room: f32,
+        k: f32,
+        need: f32,
+    }
     let room = ui.available_size();
-    let mut k = room.x / base[0];
+    let id = ui.id().with("scale_to");
+    let last = ui.ctx().data(|d| d.get_temp::<Last>(id));
+    let dragging = ui.input(|i| i.pointer.any_down());
+    let mut need = last.map_or(0.0, |l| l.need);
+    if let Some(l) = last.filter(|l| !dragging && room.x > l.room + 0.5) {
+        need = need.max(room.x / l.k.max(0.1));
+    }
+    let mut k = room.x / base[0].max(need);
     if base[1] > 0.0 {
         k = k.min(room.y / base[1]);
     }
     let k = k.clamp(0.6, 2.2);
-    if (k - 1.0).abs() > 0.04 {
-        scale_style(ui, k);
+    let used = if (k - 1.0).abs() > 0.04 { k } else { 1.0 };
+    ui.ctx().data_mut(|d| d.insert_temp(id, Last { room: room.x, k: used, need }));
+    if used != 1.0 {
+        scale_style(ui, used);
     }
 }
 

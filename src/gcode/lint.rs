@@ -62,9 +62,18 @@ pub fn lint(lines: &[Line], source: &str, dialect: Dialect) -> Vec<Diagnostic> {
                 }
             }
         }
-        if !dialect.is_printer() && dialect != Dialect::Generic {
+        // A letter with no number. A printer's firmware reads some commands with bare letters (G28 X Y homes
+        // those axes), so there nothing is said; and Generic, which reads a printer's program as well as a
+        // machine tool's, lets them by on a line with such a command and nowhere else. On every other line a
+        // bare letter is an error to any control. Where the line has the same letter with its number, the bare
+        // one is said to be left over, which is a thing that can be put right without asking.
+        if !dialect.is_printer() && !(dialect == Dialect::Generic && takes_bare_letters(l)) {
             for (letter, at) in &l.flags {
-                push(*at, at + 1, Severity::Error, format!("Address '{}' has no numeric value", letter));
+                let twin = l.words.iter().find(|w| w.letter == *letter).and_then(|w| text.get(i)?.get(w.start..w.end));
+                push(*at, at + 1, Severity::Error, match twin {
+                    Some(twin) => format!("Address '{}' has no numeric value: {} is on the same line, so this one is left over", letter, twin.trim()),
+                    None => format!("Address '{}' has no numeric value", letter),
+                });
             }
         }
         if l.block_delete {
@@ -215,6 +224,16 @@ fn has_decimal_point(l: &Line, token: usize) -> bool {
     t.end - t.start > 1 + sign + int_digits
 }
 
+/// Whether a line holds a command a 3D printer's firmware reads bare letters with: G28 X Y homes those axes,
+/// M84 X lets that motor go, and the firmware's own settings (M100 and up) take letters as switches.
+fn takes_bare_letters(l: &Line) -> bool {
+    l.words.iter().any(|w| match w.letter {
+        'G' => matches!(w.value as i64, 28 | 29 | 34),
+        'M' => matches!(w.value as i64, 17 | 18 | 84) || w.value >= 100.0,
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +252,25 @@ mod tests {
         // said to be in a Citizen's words, they are that lathe's own; and each channel numbers its lines for itself
         let own = msgs(&format!("%\nO1 (X)\n( POST: CITIZEN CINCOM M32 )\n{body}"), Dialect::Lathe);
         assert!(!own.iter().any(|m| m.contains("Unknown code") || m.contains("is not supported") || m.contains("Line number")), "{own:?}");
+    }
+
+    /// A letter with no number is an error on a machine tool whatever the controller is set to, Generic
+    /// included; a printer's commands that are written with bare letters are let by.
+    #[test]
+    fn a_letter_with_no_number_is_found_with_any_controller_but_a_printers() {
+        let bare = |m: &Vec<String>| m.iter().filter(|m| m.contains("has no numeric value")).count();
+        for d in [Dialect::Generic, Dialect::Fanuc, Dialect::LinuxCnc, Dialect::Grbl] {
+            let m = msgs("%\nO1\nN10 G21 G90\nN20 G43 H Z15.\nN30 G1 X F200.\nN40 M30\n%", d);
+            assert_eq!(bare(&m), 2, "{d:?}: {m:?}");
+        }
+        // with the same letter numbered on the line, it is said to be left over
+        let m = msgs("N20 G43 H2 H Z15.\nM30", Dialect::Generic);
+        assert!(m.iter().any(|m| m == "Address 'H' has no numeric value: H2 is on the same line, so this one is left over"), "{m:?}");
+        // a printer's homing and motor commands, as its own firmware reads them and as Generic does
+        for d in [Dialect::Marlin, Dialect::Generic] {
+            let m = msgs("G28 X Y\nG29\nM84 X Y E\nM420 S\nG1 X10 F1500", d);
+            assert_eq!(bare(&m), 0, "{d:?}: {m:?}");
+        }
     }
 
     #[test]

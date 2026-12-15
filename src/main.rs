@@ -44,6 +44,7 @@ OPTIONS:
     --shot <file.png>                                open the window, save a picture of it and close; nothing is remembered
     --cam, --machinist                               with --shot: the layout to picture (default: the one last used)
     --sim <seconds>                                  with --shot: the simulation moved on this far
+    --solid                                          with --shot: the cut stock shown as a solid
     --size <WxH>                                     with --shot: the size of the window (default 1360x860)
     -h, --help                                       show this help
 ";
@@ -321,6 +322,7 @@ fn main() -> ExitCode {
     let mut shot_to: Option<PathBuf> = None;
     let mut shot_layout: Option<app::Layout> = None;
     let mut shot_sim: Option<f64> = None;
+    let mut shot_solid = false;
     let mut size = [1360.0_f32, 860.0];
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -377,6 +379,7 @@ fn main() -> ExitCode {
             },
             "--cam" => shot_layout = Some(app::Layout::Cam),
             "--machinist" => shot_layout = Some(app::Layout::Machinist),
+            "--solid" => shot_solid = true,
             "--sim" => match args.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0) {
                 Some(v) => shot_sim = Some(v),
                 None => {
@@ -499,7 +502,7 @@ fn main() -> ExitCode {
         persist_window: shot_to.is_none(),
         ..Default::default()
     };
-    let shot = shot_to.map(|to| app::Shot::new(to, shot_layout, shot_sim));
+    let shot = shot_to.map(|to| app::Shot::new(to, shot_layout, shot_sim, shot_solid));
     if shot.is_some() {
         // a window that is never drawn (a locked screen, say) would wait for ever
         std::thread::spawn(|| {

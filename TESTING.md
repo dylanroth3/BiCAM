@@ -449,6 +449,7 @@ Check these by hand:
 - [ ] **Toolpaths open on a click** (new 2026-11-22): in the tree, on each machine, the toolpath rows have no Edit button. A click on a row should open its window, a second click on the same row close it, and a click on another row switch to that one. Up, Dn, Copy and Delete should act on the row clicked last.
 - [ ] **Call next tool** (new 2026-11-22): in the tree open Post and tick Next tool. In a job with two or more tools, each `T.. M6` should be followed by a line with the next tool's T number alone, and the last by the first tool's. **Handbook check:** confirm your machine pre-selects on a T word without M6 and does not change tools on it.
 - [ ] **Attempt to fix** (new 2026-11-22): open `samples/checks_example.nc`, open Problems. Press Fix on one message and check the line was changed as the bar at the foot says. Press Undo fix. Press Attempt to fix all: about 26 messages should go down to 3, and What the last attempt did should list each change. Read the program: is every change one you would have made? Note any fix that is wrong for your control.
+- [ ] **A letter with no number** (new 2026-12-15): in a mill program after a tool change to T2, type a line `G43 H Z15.`. It should be marked as an error whatever the controller is set to. Press Attempt to fix all: the line should read `G43 H2 Z15.`, with no `H` left behind and no message left on it. Then type `G43 H2 H Z15.`: the spare `H` should be reported as left over, and a fix should take it out. A bare letter with nothing to say what its number is (`G1 X F200.`) should be reported and have no Fix.
 - [ ] **H and D checks, illegal characters** (new 2026-11-22): open `samples/checks_example.nc`. Every faulty line should be marked, with a message that says what is wrong. Then open your own proven programs: note any H, D or character message that is a false alarm on your control (for one, whether your control needs a D word with G41).
 - [ ] **Direction of a rotation** (new 2026-11-22): Tools > Transform > Rotate. Rotate a program 90 counter-clockwise, undo, then 90 clockwise, and check each turned the way it says.
 - [ ] **Resizing every other window** (new 2026-11-22): open Go to line, Renumber lines, Transform, About, Keyboard shortcuts, the Holding device library, Speeds and feeds, Features, Draw, Tool library, the guide and Machine connection. Each should open at its usual size, and dragging a corner should scale its text. Note any that opens too small, cuts text off, or creeps bigger by itself.
@@ -693,6 +694,14 @@ through before running one: the changes of station above all.
       station only.
 - [ ] At the machine, the first time: run it in the air, single block, over
       every change of station.
+
+## 0g. Known issues put right (new 2026-12-15)
+
+- [ ] **Machine connection stays its size:** Machinist layout, Send to Machine. The window should open about 540 wide and stay there; it used to grow across the screen by itself. Drag its edge wider: the text should grow with it and stop when you let go. Do the same with Machine > Tool library, Machine > Speeds and feeds, Help > Quick start guide, and Draw and Features in the CAM layout.
+- [ ] **Type a command line:** in Machine connection, connected to the Simulator port, the line to type on and Send line should fill the row at the foot of the window, with the button at the right.
+- [ ] **Lathe tools in the simulation:** open `samples/lathe.nc`, Solid on, and play it. The roughing and finishing tools should stand away from the bar, the groove tool should be a blade, the thread tool should have a pointed insert, and the 12 mm drill should be a round tool on the centre line coming in from the front.
+- [ ] **Boring bars:** play a turning program of your own that bores, with the tool named in a remark (as in `(T0606 16MM BORING BAR)`). The bar should lie along the spindle inside the bore with its insert turned outwards. A tool with ID in its name (ID GROOVE, ID THREAD) should be drawn the same way with a blade or a pointed insert. Note any tool that is drawn the wrong way round or the wrong kind, with what the program calls it.
+- [ ] **The bar's size:** open `samples/citizen_m32_pin.nc` in the Machinist layout with Solid on. The note over the picture should say the bar is 10 mm, and nothing about rapid moves cutting into the bar; it used to say 38 mm.
 
 ## 0f. The new look (new 2026-12-13)
 

@@ -1327,13 +1327,58 @@ pub fn guess_bar_diameter(lines: &[Line], text: &str) -> Option<f64> {
             if !words.iter().any(|w| matches!(*w, "BAR" | "STOCK" | "BILLET" | "MATERIAL")) {
                 continue;
             }
+            // (a remark about the bar can give other figures than its size: "38 PCT OF THE BAR USED", the
+            // volume cut away, a weight. Those are left out before a size is looked for, or a bar ten
+            // millimetres thick is drawn thirty-eight)
+            let c = without_other_measures(&c);
             let nums = scan_numbers(&c);
+            // the figure that stands before the word that says it is a diameter ("BAR 10 DIA", "50MM DIA
+            // BAR") is the one, whatever other figures the remark goes on to give ("1 ON THE FACE")
+            let before_dia = c.match_indices("DIA").filter(|(p, _)| is_word_start(&c, *p)).find_map(|(p, _)| {
+                let n = nums.iter().filter(|n| n.end <= p).max_by_key(|n| n.end)?;
+                let scale = match c[n.end..p].trim() {
+                    "" => unit,
+                    "MM" => 1.0,
+                    "\"" | "IN" | "INCH" => 25.4,
+                    _ => return None,
+                };
+                Some(n.value * scale).filter(|d| *d > 0.0 && *d < 2000.0)
+            });
+            if let Some(d) = before_dia {
+                return Some(d);
+            }
             if let Some(shape) = shape_in(&c, &nums, unit, None) {
                 return Some(shape.diameter);
             }
         }
     }
     None
+}
+
+/// A remark with the figures taken out that are measures of something other than a length: a percentage, a
+/// volume, a weight ("38 PCT", "38%", "2.43 CM3", "11 G").
+fn without_other_measures(remark: &str) -> String {
+    let other = |unit: &str| matches!(unit.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '%'), "PCT" | "PERCENT" | "%" | "CM3" | "MM3" | "IN3" | "CC" | "G" | "KG" | "LB" | "LBS");
+    let number = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',')) && w.chars().any(|c| c.is_ascii_digit());
+    let words: Vec<&str> = remark.split_whitespace().collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        // (the word without the bracket or comma it may stand against)
+        let core = w.trim_start_matches(['(', '[', ':', '|']).trim_end_matches([',', ';', ')', ']']);
+        // the figure and its unit apart ("38 PCT"), or written as one ("38%", "2.43CM3")
+        let digits = core.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ','));
+        if number(core) && words.get(i + 1).is_some_and(|u| other(u)) {
+            i += 2;
+        } else if digits.len() < core.len() && !digits.is_empty() && other(digits) {
+            i += 1;
+        } else {
+            out.push(w);
+            i += 1;
+        }
+    }
+    out.join(" ")
 }
 
 /// Find tool sizes in a program's comments.
@@ -2112,6 +2157,14 @@ mod tests {
         assert_eq!(bar("(50MM DIA BAR, Z0 ON THE FINISHED FACE)\nG21"), Some(50.0));
         assert_eq!(bar("G20\n(STOCK DIA. 2.)"), Some(50.8));
         assert_eq!(bar("(T0505 12MM DRILL)\nG21"), None);
+        // a remark that says how much of the bar is used, or how much is cut away, is not its size: the bar of
+        // BiCAM's own sliding-headstock programs was read as 38 mm from "38 PCT OF THE BAR USED"
+        assert_eq!(bar("( TO CUT AWAY: 2.43 CM3, 38 PCT OF THE BAR USED )\n( STOCK: BAR 10 DIA | FED OUT THROUGH THE GUIDE BUSHING | 1 ON THE FACE )\nG21"), Some(10.0));
+        assert_eq!(bar("(38% OF THE BAR USED)\n(BAR 2.43CM3 CUT AWAY, 11 G)\n(25MM DIA BAR)\nG21"), Some(25.0));
+        for (sample, dia) in [("citizen_m32_pin.nc", 10.0), ("swiss_pin.nc", 10.0), ("swiss_two_channels.nc", 10.0), ("lathe.nc", 50.0)] {
+            let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join(sample)).unwrap();
+            assert_eq!(bar(&text), Some(dia), "{sample}");
+        }
     }
 
     #[test]

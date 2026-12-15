@@ -48,6 +48,8 @@ enum Kind {
     CompStillOn,
     CycleStillOn,
     Renumber,
+    /// A letter with no number, on a line that has the same letter with one: it is left over.
+    SpareLetter,
 }
 
 fn kind(message: &str) -> Option<Kind> {
@@ -56,6 +58,8 @@ fn kind(message: &str) -> Option<Kind> {
         Kind::RemarkCharacter
     } else if m.starts_with("Illegal character") {
         Kind::Character
+    } else if m.starts_with("Address '") && m.contains("is left over") {
+        Kind::SpareLetter
     } else if m.starts_with("A '(' inside a remark") {
         Kind::RemarkBracket
     } else if m.starts_with("A tab:") {
@@ -194,13 +198,31 @@ pub fn fix(text: &str, d: &Diagnostic) -> Option<(String, String)> {
             };
             (format!("{})", body) + end, format!("Remark on {} closed with ')'", at))
         }
-        Kind::NoH => {
-            let (t, g) = (tool?, word('G', &[43.0, 44.0, 43.4])?);
-            (format!("{} H{}{}", &src[..g.end], t, &src[g.end..]), format!("H{} added to {} (the tool in the spindle is T{})", t, at, t))
+        Kind::NoH | Kind::NoD => {
+            let (letter, codes): (char, &[f64]) = if kind == Kind::NoH { ('H', &[43.0, 44.0, 43.4]) } else { ('D', &[41.0, 42.0]) };
+            let (t, g) = (tool?, word('G', codes)?);
+            // a letter that stands there with no number is given its number where it stands: adding the word
+            // beside it would leave the bare letter in the line. With no such letter the word goes after the code
+            match line.flags.iter().find(|f| f.0 == letter).filter(|f| src.is_char_boundary(f.1) && f.1 < src.len()) {
+                Some((_, bare)) => (format!("{}{}{}{}", &src[..*bare], letter, t, &src[bare + 1..]), format!("The {} with no number on {} made {}{} (the tool in the spindle is T{})", letter, at, letter, t, t)),
+                None => (format!("{} {}{}{}", &src[..g.end], letter, t, &src[g.end..]), format!("{}{} added to {} (the tool in the spindle is T{})", letter, t, at, t)),
+            }
         }
-        Kind::NoD => {
-            let (t, g) = (tool?, word('G', &[41.0, 42.0])?);
-            (format!("{} D{}{}", &src[..g.end], t, &src[g.end..]), format!("D{} added to {} (the tool in the spindle is T{})", t, at, t))
+        Kind::SpareLetter => {
+            // ("Address 'H' has no numeric value: ...": the letter is the tenth character)
+            let letter = d.message.chars().nth(9)?;
+            let bare = line.flags.iter().find(|f| f.0 == letter && f.1 == d.start).or_else(|| line.flags.iter().find(|f| f.0 == letter))?.1;
+            if !line.words.iter().any(|w| w.letter == letter) || bare >= src.len() || !src.is_char_boundary(bare) {
+                return None;
+            }
+            // the letter goes, and with it one of the spaces it stood between
+            let (mut from, mut to) = (bare, bare + 1);
+            if src[..from].ends_with(' ') {
+                from -= 1;
+            } else if src[to..].starts_with(' ') {
+                to += 1;
+            }
+            (format!("{}{}", &src[..from], &src[to..]), format!("The {} with no number on {} taken out: the line has its {} word already", letter, at, letter))
         }
         Kind::WrongH | Kind::WrongD => {
             let letter = if kind == Kind::WrongH { 'H' } else { 'D' };
@@ -265,7 +287,8 @@ pub fn fix_all(text: &str, check: &dyn Fn(&str) -> Vec<Diagnostic>) -> Attempt {
             if d.line == last_line {
                 continue;
             }
-            if let Some((new, what)) = fix(&out.text, d) {
+            // (a fix that leaves the program as it was is not a fix made, and is not said to be one)
+            if let Some((new, what)) = fix(&out.text, d).filter(|f| f.0 != out.text) {
                 out.text = new;
                 out.done.push(what);
                 last_line = d.line;
@@ -325,6 +348,38 @@ mod tests {
         let found = check("G43 Z5.\nM30");
         let d = found.iter().find(|d| d.message.contains("with no H word")).unwrap();
         assert!(fix("G43 Z5.\nM30", d).is_none());
+    }
+
+    /// A letter left with no number (G43 H, G41 D) is given its number where it stands. Adding the word beside
+    /// it left "G43 H2 H" in the program, which no control reads, with nothing said about it.
+    #[test]
+    fn a_letter_with_no_number_is_given_it_where_it_stands_and_a_spare_one_is_taken_out() {
+        let (t, what) = one("T2 M6\nN270 G43 H Z15.\nM30", "with no H word");
+        assert_eq!(t, "T2 M6\nN270 G43 H2 Z15.\nM30");
+        assert!(what.contains("made H2"), "{what}");
+        assert!(!check(&t).iter().any(|d| d.message.contains("no numeric value") || d.message.contains("no H word")), "{:?}", check(&t));
+        assert_eq!(one("T3 M6\nG43 H3 Z5.\nG1 G41 D X10. F200.\nG40 X0.\nM30", "with no D word").0, "T3 M6\nG43 H3 Z5.\nG1 G41 D3 X10. F200.\nG40 X0.\nM30");
+        // a program an earlier BiCAM left that way: the spare letter is found and taken out
+        let (t, what) = one("T2 M6\nN270 G43 H2 H Z15.\nM30", "is left over");
+        assert_eq!(t, "T2 M6\nN270 G43 H2 Z15.\nM30");
+        assert!(what.contains("taken out"), "{what}");
+        assert_eq!(one("T2 M6\nG43 H H2 Z15.\nM30", "is left over").0, "T2 M6\nG43 H2 Z15.\nM30");
+        // a bare letter with nothing to say what its number should be is left for the programmer
+        let found = check("T2 M6\nG43 H2 Z15.\nG1 X F200.\nM30");
+        let d = found.iter().find(|d| d.message.contains("no numeric value")).expect("the bare X is found");
+        assert!(!fixable(d) && fix("T2 M6\nG43 H2 Z15.\nG1 X F200.\nM30", d).is_none(), "{}", d.message);
+        // all at once, with the controller left at Generic as the program opens with: the line is put right, the
+        // message goes, and nothing is counted that changed nothing
+        let generic = |t: &str| analyze(t, &Options { dialect: Dialect::Generic, rapid_rate: 5000.0 }).diagnostics;
+        let text = "%\nO1\nN10 G21 G90 G17\nN20 T2 M6\nN30 S1000 M3\nN40 G0 X0. Y0.\nN270 G43 H Z15.\nN280 G1 Z-1. F100.\nN290 G0 Z50.\nN300 M30\n%\n";
+        assert!(generic(text).iter().any(|d| d.line == 6 && d.message.contains("no numeric value")), "{:?}", generic(text));
+        let a = fix_all(text, &generic);
+        assert_eq!(a.text.lines().nth(6), Some("N270 G43 H2 Z15."));
+        assert_eq!(a.done.len(), 1, "{:?}", a.done);
+        assert!(!generic(&a.text).iter().any(|d| d.line == 6), "{:?}", generic(&a.text));
+        let left = "%\nO1\nN10 G21 G90 G17\nN20 T2 M6\nN30 S1000 M3\nN40 G0 X0. Y0.\nN270 G43 H2 H Z15.\nN280 G1 Z-1. F100.\nN290 G0 Z50.\nN300 M30\n%\n";
+        assert!(generic(left).iter().any(|d| d.line == 6 && d.message.contains("is left over")), "{:?}", generic(left));
+        assert_eq!(fix_all(left, &generic).text.lines().nth(6), Some("N270 G43 H2 Z15."));
     }
 
     #[test]

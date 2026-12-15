@@ -167,6 +167,8 @@ struct Stage {
 #[derive(Default)]
 struct Seen {
     controls: Vec<Control>,
+    /// What is written on screen that is not a control: each label's words.
+    said: Vec<String>,
     events: Vec<OutputEvent>,
 }
 
@@ -202,7 +204,7 @@ impl Stage {
             self.copied = out.platform_output.copied_text.clone();
         }
         self.pastes += out.viewport_output.values().flat_map(|v| v.commands.iter()).filter(|c| matches!(c, egui::ViewportCommand::RequestPaste)).count();
-        Ok(Seen { controls: out.platform_output.accesskit_update.as_ref().map(controls).unwrap_or_default(), events: out.platform_output.events })
+        Ok(Seen { controls: out.platform_output.accesskit_update.as_ref().map(controls).unwrap_or_default(), said: out.platform_output.accesskit_update.as_ref().map(|u| u.nodes.iter().filter(|(_, n)| n.role() == accesskit::Role::Label).filter_map(|(_, n)| n.name().map(|t| t.to_string())).collect()).unwrap_or_default(), events: out.platform_output.events })
     }
 
     /// Some frames with nothing done in them, a quarter of a second and more going by: long enough for the
@@ -1027,6 +1029,45 @@ mod tests {
             let at = |kind| turn.ops.iter().position(|o| o.kind == kind).unwrap_or_else(|| panic!("{name}: no {:?} in the list", kind));
             assert!(at(SubPickup) + 1 == at(PartOff) && at(PartOff) + 1 == at(SubReturn) && at(MainSpindle) + 1 == turn.ops.len(), "{name}: {:?}", turn.ops.iter().map(|o| o.kind).collect::<Vec<_>>());
         }
+    }
+
+    /// The box at the head of a recreated job's list is short: one line, and its two buttons. How the program was
+    /// read is behind Notes, which opens and shuts; what there is to set is in view without it.
+    #[test]
+    fn a_recreated_job_s_notes_are_folded_away() {
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let has = |seen: &Seen, name: &str| seen.controls.iter().any(|c| c.name == name);
+        // (the notes are written as a list, each begun with a dash)
+        let notes = |seen: &Seen| -> Vec<String> { seen.said.iter().filter(|t| t.starts_with("- ")).cloned().collect() };
+        let says = |seen: &Seen, what: &str| seen.said.iter().any(|t| t == what);
+        // ---- a lathe job with nothing to act on: seven notes, none of them in view ----
+        let mut stage = Stage::new(Layout::Cam, &samples.join("citizen_m32_pin.nc"));
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        assert!(has(&seen, "Notes (7)") && has(&seen, "Post from the job") && has(&seen, "Forget this job"), "{:?}", names(&seen));
+        assert!(says(&seen, "RECREATED FROM THE PROGRAM") && says(&seen, "14 toolpaths and the part's profile were made from this program. The program itself is unchanged."), "{:?}", seen.said);
+        assert!(notes(&seen).is_empty(), "the notes are shut to begin with: {:?}", notes(&seen));
+        let seen = click(&mut stage, &seen, "Notes (7)");
+        assert!(has(&seen, "Hide notes") && !has(&seen, "Notes (7)"), "{:?}", names(&seen));
+        let open = notes(&seen);
+        assert_eq!(open.len(), 7, "{open:?}");
+        // (the tree gives them in no set order)
+        assert!(open.iter().any(|n| n.starts_with("- The program is worded for a Citizen")) && open.iter().any(|n| n.starts_with("- The program hands the part over to the sub-spindle")), "{open:?}");
+        let seen = click(&mut stage, &seen, "Hide notes");
+        assert!(has(&seen, "Notes (7)") && notes(&seen).is_empty(), "{:?}", notes(&seen));
+        // ---- a sheet job whose thickness is for the user to set: that is in view, the rest is not ----
+        let mut stage = Stage::new(Layout::Cam, &samples.join("laser_sheet.nc"));
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        let open = notes(&seen);
+        assert!(open.len() == 1 && open[0].starts_with("- How thick the stock is cannot be told"), "{open:?}");
+        assert!(has(&seen, "Notes (2)") && seen.said.iter().any(|t| t.ends_with(" and the model were made from this program. The program itself is unchanged.")), "{:?}", seen.said);
+        let seen = click(&mut stage, &seen, "Notes (2)");
+        assert_eq!(notes(&seen).len(), 3, "{:?}", notes(&seen));
     }
 
     /// The simulation bar under the Machinist viewer plays and holds the program by one button, its Follow Tool

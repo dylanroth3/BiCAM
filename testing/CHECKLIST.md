@@ -718,6 +718,13 @@ through before running one: the changes of station above all.
 - [ ] **The same on `samples/swiss_two_channels.nc`**, whose sub-spindle work is in `$2`.
 - [ ] **A real collision is still found:** make a copy of `swiss_two_channels.nc`, add the lines `G0 Z70.` and `G0 X6.` after the `G0 Z39.5 M8` line of its third ROUGH TURN, and open the copy in the CAM layout. One collision should show, on the third Rough turn (toolpath 7), not the first.
 
+## 0j. The recreated job's box, made shorter (new 2026-12-15)
+
+- [ ] **Short to begin with:** open `samples/citizen_m32_pin.nc` in the CAM layout. The green RECREATED FROM THE PROGRAM box should hold one line ("14 toolpaths and the part's profile were made from this program. The program itself is unchanged."), a **Notes (7)** button in its corner, and Post from the job and Forget this job. No list of notes.
+- [ ] **Notes opens and shuts:** press Notes (7). The seven notes appear in small grey text and the button reads **Hide notes**; press it and they go.
+- [ ] **It stays as you left it:** open the notes, close BiCAM and start it again on the same file. They should still be open.
+- [ ] **What is yours to set stays in view:** open `samples/laser_sheet.nc`. "How thick the stock is cannot be told..." should show in amber without pressing anything, and the button should read Notes (2).
+
 ## 0f. The new look (new 2026-12-13)
 
 The colours, the toolbar icons, the simulation bar and the status bar are in

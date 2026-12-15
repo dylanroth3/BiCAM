@@ -30,6 +30,15 @@ pub struct Recreated {
     pub stations: Vec<Station>,
 }
 
+/// Whether a note tells of something to set, or of work that was not made again, as against how the program
+/// was read. The box at the head of the list keeps these in view and folds the rest away under Notes. A new
+/// note of that kind needs its words here, or it is folded away with the rest.
+pub fn needs_a_look(note: &str) -> bool {
+    const TELLS: [&str; 8] = ["not made again", "could be made again", "not given a size", "cannot be told", "too many to make a setup", "only roughly the program's", "does not say how wide", "left out"];
+    // (material left out of the model on purpose is how the model is made, not something lost)
+    TELLS.iter().any(|t| note.contains(t)) && !note.contains("is left out of the model")
+}
+
 /// One place a program works at: a pallet, and a work offset on it. Its moves make one part.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Station {

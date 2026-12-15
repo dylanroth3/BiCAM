@@ -101,6 +101,28 @@ fn a_re_gripped_program_comes_back_whole() {
     assert!((reach(&t.opened) - reach(&t.again)).abs() < 0.6, "{} {}", reach(&t.opened), reach(&t.again));
 }
 
+/// The notes of a recreated job that are for the user to act on (something to set, work not made again) are told
+/// from those that say how the program was read: the box at the head of the list keeps the first in view and
+/// folds the rest away.
+#[test]
+fn the_notes_to_act_on_are_told_from_the_rest() {
+    let look = |name: &str| -> Vec<String> { trip(name).made.notes.iter().filter(|n| cam::recreate::needs_a_look(n)).cloned().collect() };
+    // (how a program was read: nothing to act on)
+    for name in ["citizen_m32_pin.nc", "swiss_two_channels.nc", "mill.nc", "lathe.nc", "pallets.nc"] {
+        assert!(look(name).is_empty(), "{name}: {:?}", look(name));
+        assert!(trip(name).made.notes.len() >= 2, "{name}");
+    }
+    // (something to set, or something only roughly made again)
+    for (name, tells) in [("laser_sheet.nc", "How thick the stock is cannot be told"), ("grbl.nc", "Some tools are not given a size"), ("five_axis.nc", "The program turns or tilts the part")] {
+        let found = look(name);
+        assert!(found.len() == 1 && found[0].starts_with(tells), "{name}: {found:?}");
+    }
+    for told in ["2 toolpaths with driven tools are not made again (T5, T6): what they cut cannot be told", "Nothing could be made again from the moves on G55", "The program works on 9 work offsets or pallets, too many to make a setup of each: it is followed as if it were one"] {
+        assert!(cam::recreate::needs_a_look(told), "{told}");
+    }
+    assert!(!cam::recreate::needs_a_look("Material the program cuts off from the part (offcuts round it, the slug out of a window) is left out of the model"));
+}
+
 /// The part of a program from the line that begins its last channel: the sub-spindle's work. The numbers its
 /// toolpaths are given are left out, since a job that has more toolpaths in front numbers them on.
 fn last_channel(text: &str) -> Vec<String> {

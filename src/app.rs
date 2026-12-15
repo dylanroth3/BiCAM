@@ -7291,23 +7291,15 @@ impl App {
             };
             let ctx = ui.ctx().clone();
             if state.from_program {
-                egui::Frame::group(ui.style()).inner_margin(6.0).show(ui, |ui| {
-                    ui.label(RichText::new("RECREATED FROM THE PROGRAM").small().strong().color(TREE_GOOD));
-                    ui.add(egui::Label::new(format!("The {} toolpath{} below and the model were worked out from the moves of the program you opened. The program itself is kept exactly as it was.", state.job.ops.len(), if state.job.ops.len() == 1 { "" } else { "s" })).wrap());
-                    for note in &state.recreate_notes {
-                        ui.add(egui::Label::new(RichText::new(format!("- {}", note)).weak().small()).wrap());
+                // (Some(true): post from the job from here on; Some(false): let the job go)
+                match recreated_box(ui, &state.recreate_notes, state.job.ops.len(), "model") {
+                    Some(true) => {
+                        state.from_program = false;
+                        state.posted = None;
                     }
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Post from the job").on_hover_text("Write the program afresh from this job, in place of the one that was opened, and keep it up to date as you change the toolpaths. The new program will not be the same as the old: flat toolpaths follow the same lines, but the moves between them, the drilling and any 3D passes are BiCAM's own. Save the original under another name first if you want to keep it").clicked() {
-                            state.from_program = false;
-                            state.posted = None;
-                        }
-                        if ui.small_button("Forget this job").on_hover_text("Let go of the recreated toolpaths and model, and leave the program as a plain program").clicked() {
-                            state.forget = true;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
+                    Some(false) => state.forget = true,
+                    None => {}
+                }
             }
             tree_help(ui);
             let model_info = state.model_info.clone();
@@ -9944,6 +9936,8 @@ enum Mark {
 }
 
 const TREE_GOOD: egui::Color32 = egui::Color32::from_rgb(86, 190, 120);
+/// Something in the tree that is for the user to set.
+const TREE_WARN: egui::Color32 = egui::Color32::from_rgb(226, 170, 70);
 
 // ---- pictures of parameters ---------------------------------------------------------------------------------
 // Every parameter in a toolpath's window has a small picture beside its name, and the one the pointer is on
@@ -11667,6 +11661,55 @@ fn offset_band(ui: &mut egui::Ui, wcs: u32, says: &str, tip: &str) {
     resp.on_hover_text(tip);
 }
 
+/// The box at the head of the list of a job recreated from the program that was opened: one line saying so,
+/// whatever there is to set or was not made again, and what can be done with the job. How the program was
+/// read (the stock, the machine, what stands for what) is behind Notes, shut to begin with. Gives back what
+/// was pressed: Some(true) for Post from the job, Some(false) for Forget this job.
+fn recreated_box(ui: &mut egui::Ui, notes: &[String], count: usize, shape: &str) -> Option<bool> {
+    let id = egui::Id::new("cam_recreated_notes");
+    let mut shown = ui.ctx().data_mut(|d| d.get_persisted::<bool>(id).unwrap_or(false));
+    let before = shown;
+    let (look, rest): (Vec<&String>, Vec<&String>) = notes.iter().partition(|n| bicam::cam::recreate::needs_a_look(n));
+    let mut pressed = None;
+    egui::Frame::group(ui.style()).inner_margin(6.0).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("RECREATED FROM THE PROGRAM").small().strong().color(TREE_GOOD));
+            if !rest.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if shown { "Hide notes".to_string() } else { format!("Notes ({})", rest.len()) };
+                    if ui.small_button(label).on_hover_text("How the program was read to make this job: the stock, the machine it is set up for, and what stands for what").clicked() {
+                        shown = !shown;
+                    }
+                });
+            }
+        });
+        ui.add(egui::Label::new(format!("{} toolpath{} and the {} were made from this program. The program itself is unchanged.", count, if count == 1 { "" } else { "s" }, if shape == "profile" { "part's profile" } else { shape })).wrap());
+        // (what there is to set, or what was not made again, is always in view)
+        for note in &look {
+            ui.add(egui::Label::new(RichText::new(format!("- {}", note)).small().color(TREE_WARN)).wrap());
+        }
+        if shown {
+            for note in &rest {
+                ui.add(egui::Label::new(RichText::new(format!("- {}", note)).weak().small()).wrap());
+            }
+        }
+        ui.horizontal(|ui| {
+            let more = if shape == "profile" { "The new program is BiCAM's own and will not be the same as the old" } else { "The new program will not be the same as the old: flat toolpaths follow the same lines, but the moves between them, the drilling and any 3D passes are BiCAM's own" };
+            if ui.small_button("Post from the job").on_hover_text(format!("Write the program afresh from this job, in place of the one that was opened, and keep it up to date as you change the toolpaths. {more}. Save the original under another name first if you want to keep it")).clicked() {
+                pressed = Some(true);
+            }
+            if ui.small_button("Forget this job").on_hover_text(format!("Let go of the recreated toolpaths and {shape}, and leave the program as a plain program")).clicked() {
+                pressed = Some(false);
+            }
+        });
+    });
+    if shown != before {
+        ui.ctx().data_mut(|d| d.insert_persisted(id, shown));
+    }
+    ui.add_space(4.0);
+    pressed
+}
+
 /// How to read the tree, in four short steps. Hidden and shown with the button at its top.
 fn tree_help(ui: &mut egui::Ui) {
     let id = egui::Id::new("cam_tree_help");
@@ -12049,23 +12092,15 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             if state.from_program {
-                egui::Frame::group(ui.style()).inner_margin(6.0).show(ui, |ui| {
-                    ui.label(RichText::new("RECREATED FROM THE PROGRAM").small().strong().color(TREE_GOOD));
-                    ui.add(egui::Label::new(format!("The {} toolpath{} below and the part's profile were worked out from the moves of the program you opened. The program itself is kept exactly as it was.", count, if count == 1 { "" } else { "s" })).wrap());
-                    for note in &state.recreate_notes {
-                        ui.add(egui::Label::new(RichText::new(format!("- {}", note)).weak().small()).wrap());
+                // (Some(true): post from the job from here on; Some(false): let the job go)
+                match recreated_box(ui, &state.recreate_notes, count, "profile") {
+                    Some(true) => {
+                        state.from_program = false;
+                        state.posted = None;
                     }
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Post from the job").on_hover_text("Write the program afresh from this job, in place of the one that was opened, and keep it up to date as you change the toolpaths. The new program is BiCAM's own and will not be the same as the old. Save the original under another name first if you want to keep it").clicked() {
-                            state.from_program = false;
-                            state.posted = None;
-                        }
-                        if ui.small_button("Forget this job").on_hover_text("Let go of the recreated toolpaths and profile, and leave the program as a plain program").clicked() {
-                            state.forget = true;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
+                    Some(false) => state.forget = true,
+                    None => {}
+                }
             }
             tree_help(ui);
             // ---- setups: each a holding of the part, with its own profile and turning work, on its own work offset ----

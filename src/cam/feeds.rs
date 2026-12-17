@@ -27,7 +27,7 @@ impl Default for FeedOpt {
 /// What optimising did, for telling the user.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Gain {
-    /// Seconds of feed moves before and after.
+    /// Seconds of feed moves before and after, plunges and all.
     pub before: f64,
     pub after: f64,
     /// How many lines were given a feed of their own.
@@ -72,6 +72,7 @@ pub fn optimise(text: &str, job: &Job) -> Result<(String, Gain), String> {
     // for each line: what its feed moves took off, how far they went across and in all, and with which tool
     let mut took = vec![0.0f64; lines.len()];
     let mut across = vec![0.0f64; lines.len()];
+    let mut along = vec![0.0f64; lines.len()];
     let mut feeds = vec![false; lines.len()];
     let mut tool_of = vec![0u32; lines.len()];
     for s in &a.segments {
@@ -80,7 +81,9 @@ pub fn optimise(text: &str, job: &Job) -> Result<(String, Gain), String> {
         stock.cut(s.from, s.to, tools.get(&s.tool).copied().unwrap_or_else(|| ToolShape::flat(6.0)), rapid);
         if !rapid && s.line < lines.len() {
             took[s.line] += stock.taken - before;
-            across[s.line] += (s.to[0] - s.from[0]).hypot(s.to[1] - s.from[1]);
+            let flat = (s.to[0] - s.from[0]).hypot(s.to[1] - s.from[1]);
+            across[s.line] += flat;
+            along[s.line] += flat.hypot(s.to[2] - s.from[2]);
             feeds[s.line] = true;
             tool_of[s.line] = s.tool;
         }
@@ -127,9 +130,11 @@ pub fn optimise(text: &str, job: &Job) -> Result<(String, Gain), String> {
             _ => asked,
         };
         if feeds[k] {
-            if across[k] > 1e-6 && asked > 0.0 {
-                gain.before += across[k] / asked * 60.0;
-                gain.after += across[k] / want.max(1.0) * 60.0;
+            // (all the way the tool is fed, down and up as well as across: a ball going over the sides of a part
+            // travels mostly up and down)
+            if asked > 0.0 {
+                gain.before += along[k] / asked * 60.0;
+                gain.after += along[k] / want.max(1.0) * 60.0;
             }
             if (want - now).abs() > 0.5 && want > 0.0 {
                 let code_end = line.find('(').unwrap_or(line.len());

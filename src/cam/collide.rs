@@ -1911,6 +1911,9 @@ mod tests {
         let (posted, one_fed) = (post(&fed), post(&fed_alone));
         assert!(!posted.text.contains("(<<") && !posted.text.contains("(>>)") && !posted.text.contains("(-") && !posted.text.contains("(!"), "{}", posted.text);
         assert_eq!(posted.gain.is_some(), one_fed.gain.is_some(), "{:#?}", posted.notes);
+        // (the times it gives are for all three parts)
+        let (all, one) = (posted.gain.unwrap(), one_fed.gain.unwrap());
+        assert!(one.before > 0.0 && (all.before - 3.0 * one.before).abs() < 1e-6 && (all.after - 3.0 * one.after).abs() < 1e-6, "{all:?} {one:?}");
         let feeds = |text: &str, wcs: &str| -> Vec<String> {
             // (the F words of the moves made in one work offset, in order)
             let mut now = "G54";

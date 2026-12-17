@@ -1791,6 +1791,14 @@ mod tests {
         let machinist = cut(&mut stage);
         assert!(cam.0 == 0 && cam.1 == 0 && cam.2 > 1.0, "{cam:?}");
         assert!(machinist.0 == 0 && machinist.1 == 0 && (machinist.2 - cam.2).abs() < 0.02 * cam.2, "{machinist:?} against {cam:?}");
+        // ---- nor is one found while the first moves are played, a piece at a time ----
+        stage.app.walk_sim_to(0.0);
+        stage.settle().unwrap();
+        for k in 1..60 {
+            stage.app.walk_sim_to(k as f64 * 0.02);
+            stage.frame(Vec::new()).unwrap();
+        }
+        assert_eq!(stage.app.walk_solid().map(|s| (s.0, s.1)), Some((0, 0)));
         // ---- a rapid that does go into the stock is still found: the first that says a height, and a later one ----
         let first = stage.app.walk_text().lines().find(|l| l.starts_with("G43 ")).unwrap().to_string();
         let at = stage.app.walk_text().lines().find(|l| l.contains("G54 X")).unwrap().to_string();

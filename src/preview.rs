@@ -2256,6 +2256,22 @@ impl Preview {
         tool_lookup(&self.tools, &self.tool_hints, t)
     }
 
+    /// How many of the moves a program begins with are made before it is known how high the tool is. In a CAM job
+    /// the stock stands above Z0, where the first rapid starts from in this picture, and the machine really comes
+    /// from above, so those are no crash. In the CAM layout that is the approach as far as the first cut; where
+    /// the program is gone through with the job's stock, it is as far as the rapid that first says a height, which
+    /// is looked at only where it ends.
+    fn unsure_until(&self, segs: &[Segment]) -> usize {
+        if self.cad_grid {
+            // (one more: the move before the count's end is the one looked at where it ends, and that is the cut)
+            segs.iter().position(|s| s.kind != MoveKind::Rapid).map_or(segs.len(), |k| k + 1)
+        } else if self.stock_box.is_some() {
+            segs.iter().position(|s| s.kind != MoveKind::Rapid || (s.to[2] - s.from[2]).abs() > 1e-9).map_or(segs.len(), |k| k + 1)
+        } else {
+            0
+        }
+    }
+
     /// Bring the stock up to `desired` segments cut, within a time budget.
     /// Returns false while there is still cutting to do.
     fn update_stock(&mut self, a: &Analysis, rev: u64, desired: usize) -> bool {
@@ -2319,21 +2335,15 @@ impl Preview {
                 self.fit_pending = true;
             }
         }
+        let unsure = self.unsure_until(segs);
         let st = self.stock.as_mut().unwrap();
         let started = std::time::Instant::now();
         let desired = desired.min(segs.len());
-        // in a CAM job the stock stands above Z0, where the program's first rapid
-        // starts from in this picture: the machine really comes from above, so
-        // the approach before the first cut is not a crash
-        let first_cut = if self.cad_grid { segs.iter().position(|s| s.kind != MoveKind::Rapid).unwrap_or(segs.len()) } else { 0 };
-        // (and where the program is gone through with the stock of the job it is posted from: until it has said a
-        // height, where the tool is up and down is not known. The move that says it is looked at where it ends)
-        let height_said = (!self.cad_grid && self.stock_box.is_some()).then(|| segs.iter().position(|s| s.kind != MoveKind::Rapid || (s.to[2] - s.from[2]).abs() > 1e-9).unwrap_or(segs.len()));
         while self.applied < desired {
             let sg = &segs[self.applied];
             let shown = !matches!(self.wcs_filter, Some(w) if sg.wcs != w) && !matches!(self.pallet_filter, Some(p) if sg.pallet != p);
-            let from_unknown = sg.kind == MoveKind::Rapid && self.applied < first_cut.max(height_said.unwrap_or(0));
-            let from = if height_said == Some(self.applied) && sg.kind == MoveKind::Rapid { sg.to } else { sg.from };
+            let from_unknown = sg.kind == MoveKind::Rapid && self.applied + 1 < unsure;
+            let from = if self.applied + 1 == unsure && sg.kind == MoveKind::Rapid { sg.to } else { sg.from };
             if let Some(kerf) = self.wire_kerf {
                 // a wire cuts from top to bottom wherever it is fed; between cuts it is not there at all.
                 // The slot is drawn at least a cell and a half wide, or it would not show
@@ -3573,12 +3583,15 @@ impl Preview {
                 // nothing playing: show the finished part
                 let desired = if sim_active { sim_idx } else { segs.len() };
                 let caught_up = self.update_stock(a, rev, desired);
+                let unsure = self.unsure_until(segs);
                 if let Some(st) = &mut self.stock {
                     if caught_up && sim_active {
                         // cutting is idempotent, so the part-done move can be re-cut every frame
                         if let Some(p) = self.sim_pos {
                             let sg = &segs[sim_idx];
-                            if sg.kind != MoveKind::Extrude && !hidden(sg) {
+                            // (a rapid made before the program has said where the tool is up and down is not looked
+                            // at while it is under way either: see `update_stock`)
+                            if sg.kind != MoveKind::Extrude && !hidden(sg) && (sg.kind != MoveKind::Rapid || sim_idx >= unsure) {
                                 let tool = tool_lookup(&self.tools, &self.tool_hints, sg.tool);
                                 st.paint = paint_of(sg.tool);
                                 st.cut(sg.from, p, tool, sg.kind == MoveKind::Rapid);

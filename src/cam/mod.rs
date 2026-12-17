@@ -4062,22 +4062,72 @@ fn plan_surface(op: &Op, g: &Geometry, stock_left: Option<&crate::stock::Stock>)
         distances(&left, nx, ny)
     });
     // ---- or only where the toolpaths before have left more on the model than is wanted ------
-    let standing: Option<Vec<f32>> = stock_left.map(|st| {
-        // a spot is worth visiting if the stock there stands above where this tool's tip
-        // would be: then the tool takes something off. (Against the tip height a cell to
-        // any side as well, since the two grids do not line up at a wall.)
-        let left: Vec<bool> = (0..nx * ny)
+    let standing: Option<Vec<bool>> = stock_left.map(|st| {
+        let at = |k: usize| [f.hm.origin[0] + ((k % nx) as f64 + 0.5) * cell, f.hm.origin[1] + ((k / nx) as f64 + 0.5) * cell];
+        let reach = (r / cell).ceil() as isize;
+        // (how far the underside of the tool is above its tip, by the square of how many cells it is from the axis)
+        let lifts: Vec<f64> = (0..).map(|d2| (d2 as f64).sqrt() * cell).take_while(|d| *d <= r).map(|d| f.tool.lift(d)).collect();
+        // ---- what this tool would take: wherever the stock stands above what it would leave there ----
+        let mut over_it = vec![f32::NEG_INFINITY; nx * ny];
+        for (k, over_it) in over_it.iter_mut().enumerate() {
+            let [x, y] = at(k);
+            let stands = stock_at(st, x, y);
+            let (i, j) = (k % nx, k / nx);
+            let own = f.hm.height(i, j) as f64;
+            if stands - own.max(f.lowest) < 0.05 + leave {
+                continue;
+            }
+            let beside = |o: usize| (j + o / 3).saturating_sub(1).min(ny - 1) * nx + (i + o % 3).saturating_sub(1).min(nx - 1);
+            // (the two grids do not line up at a wall: what stands within a cell of one is the wall itself)
+            if (0..9).any(|o| f.hm.height(beside(o) % nx, beside(o) / nx) as f64 > own + 3.0 * cell) {
+                continue;
+            }
+            // (the underside of the tool at every place it can be. With `off`, at the worst of that place and
+            // half a stepover to each side of it: the passes come only so near to the best one)
+            let spot = |a: isize, b: isize| -> f64 {
+                if a < 0 || b < 0 || a >= nx as isize || b >= ny as isize {
+                    return f64::MIN;
+                }
+                let d2 = (a - i as isize).pow(2) + (b - j as isize).pow(2);
+                lifts.get(d2 as usize).map_or(f64::MAX, |l| f.surface[b as usize * nx + a as usize] as f64 + l)
+            };
+            let under = |off: isize| {
+                let mut low = f64::MAX;
+                for b in (j as isize - reach).max(0)..=(j as isize + reach).min(ny as isize - 1) {
+                    for a in (i as isize - reach).max(0)..=(i as isize + reach).min(nx as isize - 1) {
+                        let mut here = spot(a, b);
+                        if off > 0 && here < low {
+                            here = here.max(spot(a - off, b)).max(spot(a + off, b)).max(spot(a, b - off)).max(spot(a, b + off));
+                        }
+                        low = low.min(here);
+                    }
+                }
+                low
+            };
+            let low = under(0);
+            // (where the tool cannot get down to the model, at the foot of a wall, some always stays: there the
+            // stock has to stand above the tip itself to be worth coming for)
+            let reaches = low - own.max(f.lowest) < 0.05 + leave;
+            if if reaches { stands - low > 0.05 && (stands - low > r || stands - under((0.5 * over / cell).round() as isize) > 0.05) } else { (0..9).all(|o| stands - f.surface[beside(o)] as f64 > 0.1) } {
+                *over_it = stands as f32;
+            }
+        }
+        // ---- and a spot is worth visiting if the tool, as low as the model lets it go there, is in any of that.
+        // (Anywhere under it, not only under its tip: on a slope a ball cuts with its side, and at the foot of a
+        // chamfer along the part's edge its tip is out over nothing) ----
+        let floor = st.bottom.min(f.lowest) as f32 - 1.0;
+        let rests = mesh::HeightMap { z: over_it, floor, ..f.hm }.tool_surface(&f.tool);
+        let left: Vec<bool> = (0..nx * ny).map(|k| rests[k] - f.surface[k] > 0.02).collect();
+        // (and a cell to any side, so that a pass begins and ends clear of it: but not over an edge, where the
+        // tool would go all the way down the side of the part and up again at the end of every pass)
+        (0..nx * ny)
             .map(|k| {
-                let (i, j) = (k % nx, k / nx);
-                let (x, y) = (f.hm.origin[0] + (i as f64 + 0.5) * cell, f.hm.origin[1] + (j as f64 + 0.5) * cell);
-                let stock = stock_at(st, x, y);
-                (0..9).all(|o| {
-                    let (a, b) = ((i + o % 3).saturating_sub(1).min(nx - 1), (j + o / 3).saturating_sub(1).min(ny - 1));
-                    stock - f.surface[b * nx + a] as f64 > 0.1
+                left[k] || (0..9).any(|o| {
+                    let n = ((k / nx + o / 3).saturating_sub(1).min(ny - 1)) * nx + (k % nx + o % 3).saturating_sub(1).min(nx - 1);
+                    left[n] && f.surface[k] > f.surface[n] - 3.0 * cell as f32
                 })
             })
-            .collect();
-        distances(&left, nx, ny)
+            .collect()
     });
     let touch = (r / cell) as f32 + 1.0;
     let ball_or_flat = &f.tool;
@@ -4085,10 +4135,14 @@ fn plan_surface(op: &Op, g: &Geometry, stock_left: Option<&crate::stock::Stock>)
     let lifted = std::cell::Cell::new(0.0f64);
     let height = |x, y| {
         let k = f.cell(x, y)?;
-        if !(f.inside)(x, y) || (flat_limit > 0.0 && f.steep[k] as f64 > flat_limit) || corners.as_ref().is_some_and(|d| d[k] > touch) || standing.as_ref().is_some_and(|d| d[k] > 1.5) {
+        if !(f.inside)(x, y) || (flat_limit > 0.0 && f.steep[k] as f64 > flat_limit) || corners.as_ref().is_some_and(|d| d[k] > touch) || standing.as_ref().is_some_and(|d| !d[k]) {
             return None;
         }
         let z = (f.hm.drop_cutter(x, y, ball_or_flat) + leave).max(f.lowest);
+        // (the very edge of the part runs through this spot, and here the tool is already over it)
+        if standing.is_some() && z < f.surface[k] as f64 - 3.0 * cell {
+            return None;
+        }
         // where the holder would touch the model, the tool is held up clear of it
         match f.holder.as_ref().map(|h| h[k] as f64) {
             Some(floor) if floor > z => {
@@ -7287,6 +7341,11 @@ pub fn post(job: &Job) -> Posted {
     // ---- and the whole of it again at every station ------------------------------------------
     if many {
         o = stations::expand(&o, &spec);
+        // (what optimising saved, it saved at every one of them)
+        if let Some(g) = gain.as_mut() {
+            let parts = stations.len();
+            (g.before, g.after, g.changed) = (g.before * parts as f64, g.after * parts as f64, g.changed * parts);
+        }
     }
     Posted { text: output::finish(&o, job), notes, summary, gain }
 }
@@ -8719,6 +8778,46 @@ mod link_tests {
 #[cfg(test)]
 mod rest_stock_tests {
     use super::*;
+
+    /// A ball sent after only what is left finishes the edges of a block as well as it would going over the whole
+    /// of it, without touching the top and sides that are done. Before 2026-12-17 it went by the stock under its
+    /// tip alone, and left up to 1.2 mm at the foot of a chamfer and of a round along the part's edge.
+    #[test]
+    fn a_ball_after_what_is_left_finishes_the_edges_and_nothing_else() {
+        let mut j = Job { geometry: mesh::geometry(step::load(include_str!("../../samples/cube.step")).unwrap().mesh), ..Default::default() };
+        j.stock = StockDef { side: 2.3, top: 1.0, bottom: 8.0, ..Default::default() };
+        j.place();
+        let ball = Op { tool: 3, diameter: 6.0, tool_kind: ToolKind::Ball, tool_name: "6 mm ball mill".into(), step_over: 0.1, low_links: true, ..Op::new(OpKind::Surface) };
+        let before = vec![
+            Op { tool: 1, diameter: 12.0, depth: 1.0, ..Op::new(OpKind::Face) },
+            Op { tool: 2, diameter: 12.0, depth: 26.9, step_down: 3.0, ..Op::new(OpKind::Contour) },
+        ];
+        // the stock as the program leaves it, how long the ball was fed for, and how low it went
+        let run = |rest: bool| {
+            let mut j = j.clone();
+            j.ops = before.iter().cloned().chain([Op { rest_stock: rest, ..ball.clone() }]).collect();
+            let posted = post(&j);
+            assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+            let a = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+            let (lo, hi) = j.stock_box.unwrap();
+            let mut st = crate::stock::Stock::new([lo[0], lo[1]], [hi[0], hi[1]], hi[2], lo[2], 400);
+            let first = a.segments.iter().position(|s| s.kind != crate::gcode::interp::MoveKind::Rapid).unwrap();
+            for s in &a.segments[first..] {
+                let tool = if s.tool == 3 { crate::stock::ToolShape::new(6.0, ToolKind::Ball) } else { crate::stock::ToolShape::flat(12.0) };
+                st.cut(s.from, s.to, tool, s.kind == crate::gcode::interp::MoveKind::Rapid);
+            }
+            assert_eq!(st.rapid_hits, 0);
+            let fed = || a.segments.iter().filter(|s| s.tool == 3 && s.kind != crate::gcode::interp::MoveKind::Rapid);
+            (st, fed().map(|s| s.time).sum::<f64>(), j.top - fed().map(|s| s.to[2]).fold(f64::MAX, f64::min))
+        };
+        let (all, rest) = (run(false), run(true));
+        // (a spot in the very corner of the stock's grid aside)
+        let more = all.0.h.iter().zip(&rest.0.h).filter(|(a, b)| *b - *a > 0.03).count();
+        assert!(more < 10, "{more} spots left higher than by going over everything");
+        assert!(rest.1 < 0.25 * all.1, "{} s against {} s", rest.1, all.1);
+        // (the chamfer and the round are 2.54 mm: it has no business down the sides)
+        assert!(all.2 > 25.0 && rest.2 < 8.0, "{} and {} deep", all.2, rest.2);
+    }
 
     fn length(text: &str) -> f64 {
         let a = crate::gcode::analyze(text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
@@ -10179,6 +10278,10 @@ mod more_toolpath_tests {
         // it says how much time that saves
         let (_, gain) = feeds::optimise(&plain.text, &job).unwrap();
         assert!(gain.after < 0.8 * gain.before && gain.changed > 5, "{gain:?}");
+        // (and that is what the programs themselves take: before 2026-12-17 only the way across was counted)
+        let fed = |text: &str| crate::gcode::analyze(text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 }).segments.iter().filter(|s| s.kind != crate::gcode::interp::MoveKind::Rapid).map(|s| s.time).sum::<f64>();
+        let (was, is) = (fed(&plain.text), fed(&fast.text));
+        assert!((gain.before - was).abs() < 0.01 * was && (gain.after - is).abs() < 0.01 * is, "{gain:?} against {was} and {is}");
         // the limits are the user's: no faster than a quarter more
         job.feed_opt.fastest = 1.25;
         assert!(feed_of(&post(&job).text).iter().all(|c| c.1 <= 500.0));

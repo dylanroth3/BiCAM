@@ -233,6 +233,13 @@ pub struct Preview {
     lib_pick: HashMap<u32, String>,
     /// Revision for which library tools were last matched to the program's tools.
     matched_rev: u64,
+    /// The tools of the CAM job the program is written from, by number: what the list of tools shows and the
+    /// picture is cut with. What is changed in the list is then handed back to be changed in the job (see
+    /// `PreviewResponse::tool_change`), so that the job, the program and the picture cannot disagree. `None`
+    /// where the program is all there is to go by: the sizes set in the list are then the viewer's own.
+    pub job_tools: Option<HashMap<u32, JobTool>>,
+    /// The viewer's own sizes, bodies and library names, put aside while a job's tools are shown.
+    own_tools: Option<(HashMap<u32, ToolShape>, HashMap<u32, ToolBody>, HashMap<u32, String>)>,
     /// Draw the tool itself at the simulated position.
     /// Leave out the play controls and timeline (the CAM layout shows the finished job).
     pub hide_playback: bool,
@@ -416,6 +423,8 @@ impl Default for Preview {
             bodies: HashMap::new(),
             lib_pick: HashMap::new(),
             matched_rev: u64::MAX,
+            job_tools: None,
+            own_tools: None,
             hide_playback: false,
             cad_grid: false,
             compare: false,
@@ -1523,7 +1532,31 @@ impl Preview {
     }
 }
 
+/// A tool of the CAM job, as the toolpaths with its number have it. A length or a holder of 0 is not known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobTool {
+    pub name: String,
+    pub shape: ToolShape,
+    pub flute_len: f64,
+    pub stickout: f64,
+    pub holder_dia: f64,
+    pub holder_len: f64,
+}
+
+/// What was changed about one of the job's tools in the list of tools.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolChange {
+    /// Another tool altogether, from the library.
+    Tool(LibraryTool),
+    Diameter(f64),
+    Kind(ToolKind),
+    Flute(f64),
+    Stickout(f64),
+}
+
 pub struct PreviewResponse {
+    /// With a job's tools in the list: the number of the tool that was changed there, and how.
+    pub tool_change: Option<(u32, ToolChange)>,
     /// Line of the segment the user clicked.
     pub clicked_line: Option<usize>,
     /// Line being executed by the simulation, when it is active.
@@ -2167,7 +2200,50 @@ impl Preview {
         self.vox_applied >= desired
     }
 
-    fn tool_for(&self, t: u32) -> ToolShape {
+    /// Take the tools from the job, when there is one to take them from, and go back to the viewer's own when
+    /// there no longer is.
+    fn take_job_tools(&mut self, library: &[LibraryTool]) {
+        let Some(job) = &self.job_tools else {
+            if let Some(own) = self.own_tools.take() {
+                (self.tools, self.bodies, self.lib_pick) = own;
+                self.matched_rev = u64::MAX;
+            }
+            return;
+        };
+        if self.own_tools.is_none() {
+            self.own_tools = Some((std::mem::take(&mut self.tools), std::mem::take(&mut self.bodies), std::mem::take(&mut self.lib_pick)));
+        }
+        self.tools.clear();
+        self.bodies.clear();
+        self.lib_pick.clear();
+        for (t, tool) in job {
+            let mut shape = tool.shape;
+            // the library's tool it is: by name if it still has that tool's size and kind, else one like it
+            let lib = library.iter().find(|l| l.name == tool.name && l.matches(shape)).or_else(|| library.iter().find(|l| l.matches(shape)));
+            // (the angle of the tip is not kept in the job: it is the library tool's, or what the name says)
+            if let Some(angle) = lib.map(|l| l.shape).or(self.tool_hints.get(t).copied()).filter(|s| s.kind == shape.kind).map(|s| s.point_angle) {
+                shape.point_angle = angle;
+            }
+            let known = [tool.flute_len, tool.stickout, tool.holder_dia, tool.holder_len];
+            if lib.is_some() || known.iter().any(|v| *v > 0.0) {
+                let mut body = lib.map_or_else(|| ToolBody::guess(shape), |l| l.body);
+                for (to, v) in [&mut body.flute_len, &mut body.stickout, &mut body.holder_dia, &mut body.holder_len].into_iter().zip(known) {
+                    if v > 0.0 {
+                        *to = v;
+                    }
+                }
+                body.stickout = body.stickout.max(body.flute_len);
+                body.measured |= tool.stickout > 0.0;
+                self.bodies.insert(*t, body);
+            }
+            if let Some(l) = lib {
+                self.lib_pick.insert(*t, l.name.clone());
+            }
+            self.tools.insert(*t, shape);
+        }
+    }
+
+    pub(crate) fn tool_for(&self, t: u32) -> ToolShape {
         tool_lookup(&self.tools, &self.tool_hints, t)
     }
 
@@ -2331,9 +2407,10 @@ impl Preview {
             }
         };
         self.rebuild_cum(segs, rev);
-        let mut resp = PreviewResponse { clicked_line: None, clicked_wire: None, hover_at: None, clicked_at: None, clicked_face: None, clicked_point: None, clicked_fixture: None, clamp_drag: None, clicked_edge: None, sim_line: None, open_library: false, restate_pallets: None };
+        let mut resp = PreviewResponse { tool_change: None, clicked_line: None, clicked_wire: None, hover_at: None, clicked_at: None, clicked_face: None, clicked_point: None, clicked_fixture: None, clamp_drag: None, clicked_edge: None, sim_line: None, open_library: false, restate_pallets: None };
         // tools the program describes that are in the library take their measurements from it
-        if self.matched_rev != rev {
+        self.take_job_tools(library);
+        if self.matched_rev != rev && self.job_tools.is_none() {
             self.matched_rev = rev;
             for t in &a.stats.tools {
                 if self.tools.contains_key(t) || self.lib_pick.contains_key(t) {
@@ -2569,7 +2646,11 @@ impl Preview {
                     let list: Vec<u32> = if a.stats.tools.is_empty() { vec![0] } else { a.stats.tools.clone() };
                     let total = self.total();
                     ui.horizontal(|ui| {
-                        ui.weak("Pick a library tool for a tool number to use its real measurements, including the holder.");
+                        ui.weak(if self.job_tools.is_some() {
+                            "The job's tools. A change made here is made in every toolpath with that tool number."
+                        } else {
+                            "Pick a library tool for a tool number to use its real measurements, including the holder."
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Tool library...").on_hover_text("See, edit and add to the tools you keep").clicked() {
                                 resp.open_library = true;
@@ -2587,6 +2668,8 @@ impl Preview {
                             for t in list {
                                 let mut shape = self.tool_for(t);
                                 let before = shape;
+                                // (one of the job's tools: what is changed is handed back for the job to change)
+                                let of_job = self.job_tools.as_ref().is_some_and(|j| j.contains_key(&t));
                                 // the tool's colour on the timeline; clicking goes to where it starts work
                                 let start = self.tool_spans.iter().find(|s| s.0 == t).map(|s| s.1);
                                 let used: f64 = self.tool_spans.iter().filter(|s| s.0 == t).map(|s| s.2 - s.1).sum();
@@ -2618,7 +2701,7 @@ impl Preview {
                                     .selected_text(picked.clone().unwrap_or_else(|| "-".into()))
                                     .width(150.0)
                                     .show_ui(ui, |ui| {
-                                        if ui.selectable_label(picked.is_none(), "- (not from the library)").clicked() {
+                                        if !of_job && ui.selectable_label(picked.is_none(), "- (not from the library)").clicked() {
                                             choose = Some(None);
                                         }
                                         for (k, lib) in library.iter().enumerate() {
@@ -2630,6 +2713,7 @@ impl Preview {
                                     .response
                                     .on_hover_text("Use a tool from the library: its size, type, flute length, shank and holder");
                                 match choose {
+                                    Some(Some(k)) if of_job => resp.tool_change = Some((t, ToolChange::Tool(library[k].clone()))),
                                     Some(Some(k)) => {
                                         shape = library[k].shape;
                                         self.bodies.insert(t, library[k].body);
@@ -2671,7 +2755,9 @@ impl Preview {
                                     } else {
                                         "Drills and chamfer mills cut with a pointed tip; the others cut a plain cylinder of this diameter"
                                     });
-                                if shape.kind.pointed() && !lathe {
+                                if shape.kind.pointed() && of_job {
+                                    ui.label(format!("{}°", shape.point_angle)).on_hover_text("Angle across the tip: the library tool's. Change it in the tool library");
+                                } else if shape.kind.pointed() && !lathe {
                                     ui.add(egui::DragValue::new(&mut shape.point_angle).range(60.0..=180.0).speed(1.0).suffix("°"))
                                         .on_hover_text("Angle across the tip (a 45 degree chamfer mill is 90)");
                                 } else {
@@ -2687,7 +2773,9 @@ impl Preview {
                                     ui.label("");
                                     ui.label("");
                                 }
-                                if body != body_before {
+                                if body != body_before && of_job {
+                                    resp.tool_change = Some((t, if body.flute_len != body_before.flute_len { ToolChange::Flute(body.flute_len) } else { ToolChange::Stickout(body.stickout) }));
+                                } else if body != body_before {
                                     body.stickout = body.stickout.max(body.flute_len);
                                     // typed in, so trusted for collision checking
                                     body.measured = true;
@@ -2699,7 +2787,7 @@ impl Preview {
                                     if !self.lib_pick.contains_key(&t)
                                         && ui.small_button("+ Library").on_hover_text("Add this tool, as set here, to the tool library").clicked()
                                     {
-                                        let name = self.tool_notes.get(&t).cloned().unwrap_or_else(|| format!("{} mm {}", shape.diameter, shape.kind.name()));
+                                        let name = self.job_tools.as_ref().and_then(|j| j.get(&t)).map(|j| j.name.clone()).or_else(|| self.tool_notes.get(&t).cloned()).unwrap_or_else(|| format!("{} mm {}", shape.diameter, shape.kind.name()));
                                         let mut kept = body;
                                         kept.measured = true;
                                         library.push(LibraryTool { name: name.clone(), shape, body: kept });
@@ -2707,7 +2795,9 @@ impl Preview {
                                         self.lib_pick.insert(t, name);
                                     }
                                 });
-                                if self.tools.contains_key(&t) || self.bodies.contains_key(&t) {
+                                if of_job {
+                                    ui.weak("from the job").on_hover_text("The size and kind set in the toolpaths with this tool number");
+                                } else if self.tools.contains_key(&t) || self.bodies.contains_key(&t) {
                                     if ui.small_button("Reset").on_hover_text("Go back to what the program says about this tool").clicked() {
                                         self.tools.remove(&t);
                                         self.bodies.remove(&t);
@@ -2722,7 +2812,13 @@ impl Preview {
                                         .on_hover_text("Nothing about this tool was found in the program's comments, so a default is used. Set its size and type here");
                                 }
                                 ui.end_row();
-                                if shape != before {
+                                if of_job {
+                                    if shape.kind != before.kind {
+                                        resp.tool_change = Some((t, ToolChange::Kind(shape.kind)));
+                                    } else if shape.diameter != before.diameter {
+                                        resp.tool_change = Some((t, ToolChange::Diameter(shape.diameter)));
+                                    }
+                                } else if shape != before {
                                     self.tools.insert(t, shape);
                                 }
                             }

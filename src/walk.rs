@@ -1647,6 +1647,133 @@ mod tests {
         assert!(seen.controls.iter().any(|c| c.name == "Compare with..." && !c.enabled), "{:?}", names(&seen));
     }
 
+    /// A contour round the outside of the plate's pocket, and a 5 mm drill in its 6 mm holes: the job is sound in
+    /// every other way, and makes the wrong part. Both are said under the list, on the toolpaths' own rows and in
+    /// the count on the toolbar, and go when they are put right.
+    #[test]
+    fn toolpaths_that_do_not_cut_what_is_drawn_are_told_of() {
+        use bicam::cam::{Op, OpKind, Side};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let says = |seen: &Seen, what: &str| seen.said.iter().filter(|t| t.contains(what)).count();
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        let pocket = stage.app.walk_job().unwrap().geometry.chains.iter().position(|c| c.bounds().is_some_and(|(a, b)| (b[0] - a[0] - 44.0).abs() < 0.01)).expect("the pocket's outline");
+        stage.app.walk_add_toolpath(Op { chains: vec![pocket], ..Op::new(OpKind::Contour) });
+        stage.app.walk_add_toolpath(Op::new(OpKind::Pocket));
+        stage.app.walk_add_toolpath(Op { tool: 2, ..Op::new(OpKind::Drill) });
+        let seen = stage.settle().unwrap();
+        assert_eq!(says(&seen, "Drawing: Contour (1) cuts round the outside of an outline that lies inside the part (44 x 24 mm)"), 1, "{:?}", seen.said);
+        assert_eq!(says(&seen, "Drawing: Drill (3) is 5 mm and makes 4 holes drawn 6 mm."), 1, "{:?}", seen.said);
+        assert_eq!(says(&seen, "2 warnings"), says(&seen, "warnings"), "{:?}", seen.said);
+        assert!(says(&seen, "2 warnings") >= 1 && says(&seen, "No problems") == 0, "{:?}", seen.said);
+        // ---- one number for two sizes of mill: counted as a warning too ----
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_add_toolpath(Op { diameter: 8.0, tool_name: "8 mm end mill".into(), ..Op::new(OpKind::Contour) });
+        stage.app.walk_add_toolpath(Op::new(OpKind::Pocket));
+        let seen = stage.settle().unwrap();
+        assert_eq!(says(&seen, "Tools: T1 is 2 different tools: 8 mm (8 mm end mill) in Contour (1); 6 mm (6 mm end mill) in Pocket (2)."), 1, "{:?}", seen.said);
+        assert!(says(&seen, "1 warning") >= 1, "{:?}", seen.said);
+        // ---- put right ----
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_add_toolpath(Op::new(OpKind::Contour));
+        stage.app.walk_add_toolpath(Op { chains: vec![pocket], side: Side::Inside, name: "Round the pocket".into(), ..Op::new(OpKind::Contour) });
+        stage.app.walk_add_toolpath(Op { tool: 2, diameter: 6.0, tool_name: "6 mm drill".into(), ..Op::new(OpKind::Drill) });
+        let seen = stage.settle().unwrap();
+        assert_eq!(says(&seen, "Drawing: ") + says(&seen, "Tools: "), 0, "{:?}", seen.said);
+    }
+
+    /// In the CAM layout the viewer's list of tools is the job's: a size typed there goes to every toolpath with
+    /// that tool number, to the program and to the picture, and a size changed in a toolpath shows there. In the
+    /// Machinist layout it is the viewer's own, and changes nothing but the picture.
+    #[test]
+    fn the_list_of_tools_changes_the_job_in_the_cam_layout() {
+        use bicam::cam::{Op, OpKind};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let type_into = |stage: &mut Stage, at: egui::Pos2, what: &str| {
+            press(stage, at);
+            stage.frame(vec![egui::Event::Text(what.into())]).unwrap();
+            for pressed in [true, false] {
+                stage.frame(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::default() }]).unwrap();
+            }
+            stage.settle().unwrap()
+        };
+        // (the sizes are the first numbers in the list's rows, one under the other)
+        let sizes = |seen: &Seen| -> Vec<egui::Pos2> {
+            let head = seen.controls.iter().filter(|c| c.name.starts_with("Tools (")).map(|c| c.rect.bottom()).fold(0.0, f32::max);
+            let kinds: Vec<egui::Rect> = seen.controls.iter().filter(|c| c.role == accesskit::Role::ComboBox && c.rect.top() > head && c.rect.top() < head + 160.0).map(|c| c.rect).collect();
+            let mut at: Vec<egui::Pos2> = Vec::new();
+            for c in seen.controls.iter().filter(|c| c.role == accesskit::Role::SpinButton) {
+                let row: Vec<&egui::Rect> = kinds.iter().filter(|k| (k.center().y - c.rect.center().y).abs() < 4.0).collect();
+                if row.iter().any(|k| k.right() < c.rect.left()) && row.iter().any(|k| k.left() > c.rect.right()) {
+                    at.push(c.rect.center());
+                }
+            }
+            at.sort_by(|a, b| a.y.total_cmp(&b.y));
+            at
+        };
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_add_toolpath(Op::new(OpKind::Contour));
+        stage.app.walk_add_toolpath(Op::new(OpKind::Pocket));
+        stage.app.walk_add_toolpath(Op { tool: 2, ..Op::new(OpKind::Drill) });
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new("cam_op_win"), false));
+        let mut seen = stage.settle().unwrap();
+        if !stage.app.walk_tools_open() {
+            seen = click(&mut stage, &seen, "Tools (2)");
+        }
+        let tools = |stage: &Stage| -> Vec<(u32, f64, String)> { stage.app.walk_job().unwrap().ops.iter().map(|o| (o.tool, o.diameter, o.tool_name.clone())).collect() };
+        assert!(seen.said.iter().any(|t| t.starts_with("The job's tools.")), "{:?}", seen.said);
+        let at = sizes(&seen);
+        assert_eq!(at.len(), 2, "{at:?}");
+        // ---- T1 made 8 mm: both toolpaths that use it, and T2 made 6 ----
+        let seen = type_into(&mut stage, at[0], "8");
+        assert_eq!(tools(&stage), vec![(1, 8.0, "8 mm end mill".into()), (1, 8.0, "8 mm end mill".into()), (2, 5.0, "5 mm drill".into())]);
+        type_into(&mut stage, sizes(&seen)[1], "6");
+        assert_eq!(tools(&stage)[2], (2, 6.0, "6 mm drill".into()));
+        let text = stage.app.walk_text().to_string();
+        assert!(text.contains("( T1 | 8 MM END MILL | H1 | TOOL DIA. - 8. )") && text.contains("( T2 | 6 MM DRILL | H2 | TOOL DIA. - 6. )"), "{text}");
+        let drawn = |stage: &Stage, t: u32| stage.app.walk_drawn_tool(t).map(|s| (s.diameter, s.kind)).unwrap();
+        assert_eq!((drawn(&stage, 1), drawn(&stage, 2)), ((8.0, bicam::stock::ToolKind::Flat), (6.0, bicam::stock::ToolKind::Drill)));
+        // ---- undone in the job, it is undone in the picture: nothing of it is kept in the list ----
+        while stage.app.walk_undo(false) && tools(&stage)[0].1 != 6.0 {}
+        stage.settle().unwrap();
+        assert_eq!((tools(&stage)[0].1, drawn(&stage, 1).0), (6.0, 6.0));
+        // ---- a plain program in the Machinist layout: the picture's size, and the program left alone ----
+        let (mut stage, mut seen) = started(Layout::Machinist, &samples.join("mill.nc"));
+        let text = stage.app.walk_text().to_string();
+        if !stage.app.walk_tools_open() {
+            let n = names(&seen).into_iter().find(|n| n.starts_with("Tools (")).expect("the Tools button");
+            seen = click(&mut stage, &seen, &n);
+        }
+        let used = sizes(&seen);
+        type_into(&mut stage, used[0], "7.3");
+        assert!((1..100).any(|t| stage.app.walk_drawn_tool(t).is_some_and(|s| s.diameter == 7.3)));
+        assert_eq!(stage.app.walk_text(), text);
+    }
+
+    /// The drill made 6 mm by typing it is called a 6 mm drill, in the job and in the program's tool list.
+    #[test]
+    fn a_tools_name_follows_the_diameter_typed_in() {
+        use bicam::cam::{Op, OpKind};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_add_toolpath(Op::new(OpKind::Drill));
+        let seen = stage.settle().unwrap();
+        assert!(stage.app.walk_text().contains("5 MM DRILL"), "{}", stage.app.walk_text());
+        let seen = if seen.controls.iter().any(|c| c.name == "Diameter" && c.role == accesskit::Role::SpinButton) { seen } else {
+            stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new("cam_op_win"), true));
+            stage.settle().unwrap()
+        };
+        let at = seen.controls.iter().find(|c| c.name == "Diameter" && c.role == accesskit::Role::SpinButton).map(|c| c.rect.center()).unwrap_or_else(|| panic!("no Diameter: {:?}", names(&seen)));
+        press(&mut stage, at);
+        stage.frame(vec![egui::Event::Text("6".into())]).unwrap();
+        let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::default() };
+        stage.frame(vec![enter(true)]).unwrap();
+        stage.frame(vec![enter(false)]).unwrap();
+        stage.settle().unwrap();
+        let op = stage.app.walk_job().unwrap().ops[0].clone();
+        assert_eq!((op.diameter, op.tool_name.as_str()), (6.0, "6 mm drill"));
+        assert!(stage.app.walk_text().contains("6 MM DRILL") && !stage.app.walk_text().contains("5 MM DRILL"), "{}", stage.app.walk_text());
+    }
+
     #[test]
     fn the_walk_through_finds_nothing_wrong() {
         let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");

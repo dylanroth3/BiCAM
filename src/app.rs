@@ -386,6 +386,54 @@ struct DrawState {
     engrave_depth: f64,
 }
 
+/// The tools of a mill job by number, for the viewer's list of tools and its picture. None for a lathe, a wire or
+/// a torch; and none for a job made again from a program, which is kept as it was opened and has its own tools.
+fn job_tools(c: &CamState) -> Option<std::collections::HashMap<u32, crate::preview::JobTool>> {
+    use bicam::cam::OpKind;
+    if c.from_program || c.job.turn.is_some() || c.job.wire.is_some() || c.job.torch.is_some() {
+        return None;
+    }
+    let mut tools = std::collections::HashMap::new();
+    for o in c.job.ops.iter().filter(|o| o.enabled && !matches!(o.kind, OpKind::Probe | OpKind::ToolSet)) {
+        // (a number given to two tools: the first, as in the program's own list)
+        tools.entry(o.tool).or_insert_with(|| crate::preview::JobTool {
+            name: o.tool_name.clone(),
+            shape: bicam::stock::ToolShape { corner: o.corner_radius, taper: o.taper, ..bicam::stock::ToolShape::new(o.diameter, o.tool_kind) },
+            flute_len: o.flute_len,
+            stickout: o.stickout,
+            holder_dia: o.holder_dia,
+            holder_len: o.holder_len,
+        });
+    }
+    Some(tools)
+}
+
+/// A tool changed in the viewer's list of tools: changed in every toolpath of the job that has its number.
+fn change_job_tool(job: &mut bicam::cam::Job, t: u32, change: &crate::preview::ToolChange) {
+    use crate::preview::ToolChange;
+    use bicam::cam::OpKind;
+    for o in job.ops.iter_mut().filter(|o| o.tool == t && !matches!(o.kind, OpKind::Probe | OpKind::ToolSet)) {
+        match change {
+            ToolChange::Tool(tool) => o.take_tool(tool),
+            ToolChange::Diameter(mm) => o.set_diameter(*mm),
+            ToolChange::Kind(kind) => o.set_tool_kind(*kind),
+            ToolChange::Flute(mm) => {
+                o.flute_len = *mm;
+                if o.stickout > 0.0 {
+                    o.stickout = o.stickout.max(*mm);
+                }
+            }
+            ToolChange::Stickout(mm) => o.stickout = mm.max(o.flute_len),
+        }
+    }
+}
+
+/// What of a job's toolpaths does not agree with the drawing, or with each other's tools, as notes for the job.
+fn against_drawing(job: &bicam::cam::Job) -> impl Iterator<Item = String> {
+    let tools = bicam::cam::drawing::shared_numbers(job).into_iter().map(|n| format!("Tools: {}", n));
+    bicam::cam::drawing::check(job).into_iter().map(|(_, n)| format!("Drawing: {}", n)).chain(tools)
+}
+
 /// Add the Draw window's shape to a job; lettering can bring the toolpath that engraves it.
 fn draw_into(job: &mut bicam::cam::Job, d: &DrawState) {
     use bicam::cam::{Op, OpKind, Pattern, Side};
@@ -741,7 +789,7 @@ impl Doc {
         }
         // ---- what the CAM job has to say goes into the same report as what the checker found in the program:
         // collisions as errors, toolpaths in the wrong order as warnings, the rest as notes ----
-        const FROM_JOB: [&str; 3] = ["Collision: ", "Order: ", "Job: "];
+        const FROM_JOB: [&str; 5] = ["Collision: ", "Order: ", "Drawing: ", "Tools: ", "Job: "];
         let said: Vec<bicam::gcode::Diagnostic> = match &self.cam {
             Some(c) => {
                 let mut out = Vec::new();
@@ -752,6 +800,9 @@ impl Doc {
                     let (severity, message) = if n.starts_with("Order: ") {
                         // (a tool fetched twice is a saving to be had, not a fault)
                         (if n.contains("save the tool changes") { Severity::Info } else { Severity::Warning }, n.clone())
+                    } else if n.starts_with("Drawing: ") || n.starts_with("Tools: ") {
+                        // (a toolpath that does not cut what is drawn, or one tool number for two tools)
+                        (Severity::Warning, n.clone())
                     } else if n.contains("left out") || n.contains("would hit") || n.contains("cannot") || n.contains("not in the program") {
                         (Severity::Warning, format!("Job: {}", n))
                     } else {
@@ -4512,6 +4563,8 @@ impl App {
                             }
                         });
                     });
+                // (here the program is what there is to go by: the sizes set in the list of tools are the viewer's own)
+                doc.preview.job_tools = None;
                 let r = doc.preview.ui(ui, &doc.analysis, doc.analysis_rev, doc.editor.cursor_line, dark, library, transform::has_restated_pallets(&doc.text));
                 if let Some(l) = r.clicked_line {
                     actions.push(Action::Jump(l));
@@ -6293,6 +6346,11 @@ impl App {
         }
     }
 
+    /// The size and kind the viewer draws and cuts with for a tool number.
+    pub(crate) fn walk_drawn_tool(&self, t: u32) -> Option<bicam::stock::ToolShape> {
+        self.docs.get(self.active).map(|d| d.preview.tool_for(t))
+    }
+
     /// Whether the viewer's list of the program's tools is open.
     pub(crate) fn walk_tools_open(&self) -> bool {
         self.docs.get(self.active).is_some_and(|d| d.preview.tools_open())
@@ -6741,7 +6799,11 @@ impl App {
                     }
                 }
             }
+            doc.preview.job_tools = doc.cam.as_ref().and_then(|c| job_tools(c));
             let r = doc.preview.ui(ui, &doc.analysis, doc.analysis_rev, 0, dark, library, transform::has_restated_pallets(&doc.text));
+            if let (Some((t, change)), Some(c)) = (&r.tool_change, doc.cam.as_mut()) {
+                change_job_tool(&mut c.job, *t, change);
+            }
             if let (true, Some(c)) = (drawing, doc.cam.as_mut()) {
                 let snap = d.snap;
                 let land = |q: [f64; 2]| {
@@ -7271,6 +7333,7 @@ impl App {
                 let posted = bicam::cam::post(&cam.job);
                 cam.scan = bicam::cam::collide::scan(&cam.job, &posted);
                 cam.notes = bicam::cam::order::check(&cam.job).into_iter().map(|n| format!("Order: {}", n)).collect();
+                cam.notes.extend(against_drawing(&cam.job));
                 cam.notes.extend(posted.notes);
                 cam.notes.push("The job has been changed since the program was opened. These checks are of the job as it is now; the program itself is as it was opened until you press Post from the job".into());
             }
@@ -7337,6 +7400,7 @@ impl App {
         cam.show_hit = None;
         // (the order the toolpaths run in is looked over every time the job is posted, which is every time it changes)
         cam.notes = bicam::cam::order::check(job).into_iter().map(|n| format!("Order: {}", n)).collect();
+        cam.notes.extend(against_drawing(job));
         cam.notes.extend(posted.notes);
         cam.summary = posted.summary;
         cam.feed_gain = posted.gain;
@@ -8839,6 +8903,10 @@ impl App {
                             let collides = state.scan.hits.iter().filter(|h| h.toolpath == op.name && h.at.is_some()).count();
                             let (dot, toolpath) = match summary {
                                 Some(_) if collides > 0 => (egui::Color32::from_rgb(232, 72, 72), format!("{} COLLISION{}: see Collisions", collides, if collides == 1 { "" } else { "S" })),
+                                // (its tool's number is also another tool's: the machine would cut with the wrong one)
+                                Some(_) if state.notes.iter().any(|n| n.starts_with(&format!("Tools: T{} is ", op.tool)) && n.contains(&format!("{} ({})", op.name, k + 1))) => (ui.visuals().warn_fg_color, format!("T{} IS TWO TOOLS: see below the list", op.tool)),
+                                // (posted, but not cutting what is drawn: amber, with the reason under the list)
+                                Some(_) if state.notes.iter().any(|n| n.strip_prefix("Drawing: ").is_some_and(|n| n.starts_with(&format!("{} ({}) ", op.name, k + 1)))) => (ui.visuals().warn_fg_color, "NOT AS DRAWN: see below the list".to_string()),
                                 Some((mm, lines)) if mm >= 1000.0 => (TREE_GOOD, format!("{:.2} m of cut, {} lines", mm / 1000.0, lines)),
                                 Some((mm, lines)) => (TREE_GOOD, format!("{:.0} mm of cut, {} lines", mm, lines)),
                                 None if !op.enabled => (weak, "left out of the program".to_string()),
@@ -9593,20 +9661,9 @@ impl App {
                         egui::ComboBox::from_id_salt("cam_tool").width(128.0).selected_text(op.tool_name.clone()).show_ui(ui, |ui| {
                             for (name, dia, kind, body) in &library {
                                 if ui.selectable_label(*name == op.tool_name, name).clicked() {
-                                    op.tool_name = name.clone();
-                                    op.diameter = *dia;
-                                    op.tool_kind = *kind;
-                                    // a bull nose brings its corner radius, a tapered tool its taper
-                                    if let Some(shape) = library_shapes.get(name) {
-                                        op.corner_radius = if kind.cornered() { shape.corner.min(*dia / 2.0) } else { 0.0 };
-                                        op.taper = if kind.tapered() { shape.taper } else { 0.0 };
-                                    }
-                                    // the library knows how long the tool is and what holds it
-                                    op.flute_len = body.flute_len;
-                                    op.stickout = body.stickout;
-                                    op.holder_dia = body.holder_dia;
-                                    op.holder_len = body.holder_len;
-                                    op.tool_life = body.life;
+                                    // (the library knows how long the tool is and what holds it)
+                                    let shape = library_shapes.get(name).copied().unwrap_or_else(|| bicam::stock::ToolShape::new(*dia, *kind));
+                                    op.take_tool(&bicam::stock::LibraryTool { name: name.clone(), shape, body: *body });
                                     op.tool = others.iter().find(|(n, d, _)| n == name && d == dia).map(|(_, _, t)| *t).unwrap_or_else(|| if others.iter().any(|(_, _, t)| *t == op.tool) { next_tool } else { op.tool });
                                 }
                             }
@@ -9616,7 +9673,11 @@ impl App {
                     });
                     ui.end_row();
                     param_label(ui, if op.kind.is_3d() && op.taper > 0.0 { "Tip diameter" } else { "Diameter" });
-                    mm(ui, &mut op.diameter, 0.1, 200.0, "Cutting diameter. For a tapered tool, the diameter of its ball tip");
+                    let mut size = op.diameter;
+                    mm(ui, &mut size, 0.1, 200.0, "Cutting diameter. For a tapered tool, the diameter of its ball tip. A size in the tool's name follows it");
+                    if size != op.diameter {
+                        op.set_diameter(size);
+                    }
                     ui.end_row();
                     if op.kind.is_3d() {
                         let flat = op.tool_kind.like() != bicam::stock::ToolKind::Ball;

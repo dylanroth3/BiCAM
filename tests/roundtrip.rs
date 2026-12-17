@@ -418,6 +418,30 @@ fn the_example_jobs_post_clean_programs() {
     }
 }
 
+/// The toolpaths made again from the sample mill programs cut what is drawn, and are not said to differ from it.
+/// The example jobs are sound but for one thing, which is said: each has a 5 mm drill for the plate's 6 mm holes.
+#[test]
+fn sound_jobs_are_not_said_to_differ_from_their_drawing() {
+    let mut wrong = Vec::new();
+    for name in ["avoid_example.bicam", "collision_example.bicam", "next_tool_example.bicam", "order_example.bicam"] {
+        let mut job: Job = serde_json::from_str(&sample(name)).unwrap();
+        job.place();
+        let said = cam::drawing::check(&job);
+        assert!(said.len() == 1 && said[0].1.contains("is 5 mm and makes 4 holes drawn 6 mm"), "{name}: {said:?}");
+    }
+    for name in ["mill.nc", "recreate_example.nc", "mastercam.nc", "grbl.nc", "two_offsets.nc", "pallets.nc", "checks_example.nc"] {
+        let made = trip(name).made;
+        let mut job = made.job.clone();
+        for k in 0..made.stations.len().max(1) {
+            if k > 0 {
+                job.activate(k);
+            }
+            wrong.extend(cam::drawing::check(&job).into_iter().map(|(_, n)| n).chain(cam::drawing::shared_numbers(&job)).map(|n| format!("{name}, setup {}: {n}", k + 1)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A wire program's skim passes and its side come back, so that posting from the job is the same work.
 #[test]
 fn a_recreated_wire_job_posts_its_passes_again() {

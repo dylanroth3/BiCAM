@@ -9,6 +9,7 @@
 //! fraction of the map's cell.
 
 pub mod collide;
+pub mod drawing;
 pub mod dxf;
 pub mod import;
 pub mod mesh;
@@ -3338,6 +3339,44 @@ fn simplify3(pts: &[[f64; 3]], tol: f64) -> Vec<[f64; 3]> {
 }
 
 impl Op {
+    /// Cut with this tool from the library: its name, size, kind and shape, and how long it is and what holds it.
+    /// The tool's number is left as it is.
+    pub fn take_tool(&mut self, tool: &crate::stock::LibraryTool) {
+        self.tool_name = tool.name.clone();
+        self.diameter = tool.shape.diameter;
+        self.tool_kind = tool.shape.kind;
+        // a bull nose brings its corner radius, a tapered tool its taper
+        self.corner_radius = if tool.shape.kind.cornered() { tool.shape.corner.min(tool.shape.diameter / 2.0) } else { 0.0 };
+        self.taper = if tool.shape.kind.tapered() { tool.shape.taper } else { 0.0 };
+        self.flute_len = tool.body.flute_len;
+        self.stickout = tool.body.stickout;
+        self.holder_dia = tool.body.holder_dia;
+        self.holder_len = tool.body.holder_len;
+        self.tool_life = tool.body.life;
+    }
+
+    /// Set the tool's diameter, and the size in its name with it.
+    pub fn set_diameter(&mut self, mm: f64) {
+        self.tool_name = crate::stock::resized_name(&self.tool_name, self.diameter, mm);
+        self.diameter = mm;
+    }
+
+    /// Set what kind of tool it is, and the kind in its name with it: a "6 mm drill" made an end mill is a
+    /// "6 mm end mill". What only the old kind has (a corner radius, a taper) goes.
+    pub fn set_tool_kind(&mut self, kind: ToolKind) {
+        let (was, now) = (self.tool_kind.name(), kind.name());
+        if let Some(at) = self.tool_name.to_ascii_lowercase().find(&was.to_ascii_lowercase()) {
+            self.tool_name.replace_range(at..at + was.len(), now);
+        }
+        self.tool_kind = kind;
+        if !kind.cornered() {
+            self.corner_radius = 0.0;
+        }
+        if !kind.tapered() {
+            self.taper = 0.0;
+        }
+    }
+
     /// The shape of this toolpath's tool, for following a model.
     pub fn cutter(&self) -> mesh::Cutter {
         let r = (self.diameter / 2.0).max(0.05);
@@ -7566,6 +7605,33 @@ mod tests {
         assert_eq!(back.geometry.holes, j.geometry.holes);
         assert_eq!(back.geometry.chains.len(), 2);
         assert_eq!(post(&back).text.lines().count(), post(&j).text.lines().count());
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+    use crate::stock::{LibraryTool, ToolKind};
+
+    #[test]
+    fn a_toolpath_takes_a_tool_a_size_and_a_kind() {
+        let mut op = Op { tool: 4, ..Op::new(OpKind::Drill) };
+        op.set_diameter(6.0);
+        assert_eq!((op.diameter, op.tool_name.as_str()), (6.0, "6 mm drill"));
+        op.set_tool_kind(ToolKind::Flat);
+        assert_eq!((op.tool_kind, op.tool_name.as_str()), (ToolKind::Flat, "6 mm end mill"));
+        // a name that does not say what kind it is stays as it is
+        op.tool_name = "My 6 mm favourite".into();
+        op.set_tool_kind(ToolKind::Ball);
+        assert_eq!(op.tool_name, "My 6 mm favourite");
+        // a tool from the library, with all that is known of it, under the number the toolpath has
+        let mut bull = LibraryTool::new("10 mm bull nose R1", 10.0, ToolKind::BullNose);
+        bull.shape.corner = 1.0;
+        op.take_tool(&bull);
+        assert_eq!((op.tool, op.diameter, op.corner_radius, op.tool_name.as_str()), (4, 10.0, 1.0, "10 mm bull nose R1"));
+        assert_eq!((op.flute_len, op.stickout), (bull.body.flute_len, bull.body.stickout));
+        op.set_tool_kind(ToolKind::Flat);
+        assert_eq!(op.corner_radius, 0.0);
     }
 }
 

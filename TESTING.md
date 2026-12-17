@@ -728,6 +728,15 @@ through before running one: the changes of station above all.
 - [ ] **Do not look:** pick "Do not look" and start BiCAM again: nothing should be said of updates, and Look again should still work when pressed.
 - [ ] **A copy built from source** (`cargo run`) should say a newer version is out, offer the download page, and say it cannot replace itself.
 
+## 0l. Toolpaths that do not cut what is drawn (new 2026-12-16)
+
+- [ ] **A contour on the wrong side:** open `samples/plate.dxf` in the CAM layout and add a Contour. With it selected, click the pocket's outline in the view. Its dot should turn amber with NOT AS DRAWN on its row, a line beginning "Drawing: Contour (1) cuts round the outside..." should show under the list, and the toolbar should count a warning. Set Side to Inside: all three go. Outside again, then Automatic under Geometry: they go too.
+- [ ] **A drill of the wrong size:** add a Drill to the same job. It starts at 5 mm and the holes are drawn 6 mm, which should be said the same way. Choose a 6 mm drill: it goes.
+- [ ] **The tool's name follows its size:** type 6 as the Drill's Diameter instead of choosing a tool. The tool should now be called 6 mm drill, on its row and in the program's tool list. A name of your own with no size in it should stay as it is.
+- [ ] **One number, two tools:** with a Contour and a Pocket both on T1, type 8 as the Contour's Diameter. Both rows should turn amber with "T1 IS TWO TOOLS", and a line beginning "Tools: T1 is 2 different tools" should name both. Give the Contour T3: it goes.
+- [ ] **The list of tools over the view is the job's:** in the CAM layout, click Tools over the view and type 8 as T1's Size. Every toolpath on T1 should become 8 mm, with the name following, and the Solid picture should agree. Undo takes it back, in the list too. Choose a Library tool there: every toolpath on that number takes it.
+- [ ] **No false alarms:** open some jobs of your own. Note any toolpath that is right and is still said not to be as drawn.
+
 ## 0j. The recreated job's box, made shorter (new 2026-12-15)
 
 - [ ] **Short to begin with:** open `samples/citizen_m32_pin.nc` in the CAM layout. The green RECREATED FROM THE PROGRAM box should hold one line ("14 toolpaths and the part's profile were made from this program. The program itself is unchanged."), a **Notes (7)** button in its corner, and Post from the job and Forget this job. No list of notes.

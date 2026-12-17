@@ -73,9 +73,13 @@ Skip 6 if you have no probe, and 7 if you have no tool setter.
 
 ## C. Mill: in the window (about 20 minutes)
 
-- [ ] **9. Make a job.** Import `samples/plate.dxf`. Add a **Contour**, a
+- [x] **9. Make a job.** Import `samples/plate.dxf`. Add a **Contour**, a
       **Pocket** and a **Drill**. Each opens its own window, and the numbers
       you type stay as typed. **Solid** shows the part you expect.
+      *Found 2026-12-16: a Contour put on the pocket, and a 5 mm drill in 6 mm
+      holes, went unsaid; BiCAM now warns of both. A drill typed
+      in as 6 mm was still called 5 MM DRILL in the program; its name now
+      follows its size.*
 - [ ] **10. Set the zero by clicking.** **Placement > Click a face or
       feature**, then click a hole. The zero mark moves to its centre.
 - [ ] **11. It stops a crash.** In **Holding devices**, add a clamp and drag
@@ -91,10 +95,10 @@ Skip 6 if you have no probe, and 7 if you have no tool setter.
 
 ## D. Citizen: in the window (about 15 minutes)
 
-- [ ] **14. Open the sample.** `samples/citizen_m32_pin.nc`. The toolbar says
+- [x] **14. Open the sample.** `samples/citizen_m32_pin.nc`. The toolbar says
       **No problems**, there are 14 toolpaths, and the view shows a stepped
       pin 80 mm long.
-- [ ] **15. Post it again.** Press **Post from the job**. The program still
+- [x] **15. Post it again.** Press **Post from the job**. The program still
       has `$1`, `$2` and `$3`, and the hand-over to the back spindle is still
       in it.
 - [ ] **16. Put a code right.** Under **Machine**, open **The words of this

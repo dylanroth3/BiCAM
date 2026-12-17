@@ -1736,9 +1736,108 @@ fn shape_in(c: &str, nums: &[Num], unit: f64, tool_num: Option<usize>) -> Option
     Some(shape)
 }
 
+/// A tool's name after its diameter has been changed from `old` to `new`, mm: "5 mm drill" made 6 mm is a
+/// "6 mm drill". The name is what the program's tool list tells whoever loads the tool, so it must not go on
+/// giving the old size. Only a size that was the tool's diameter is changed: one written with its unit (5 mm,
+/// 5.0MM, 1/4", 0.25 in) or as D5 or Ø5. A name with no such size in it is left as it is.
+pub fn resized_name(name: &str, old: f64, new: f64) -> String {
+    let same = |v: f64| (v - old).abs() < 0.006;
+    if !(new > 0.0) || (new - old).abs() < 5e-4 {
+        return name.to_string();
+    }
+    let c: Vec<char> = name.chars().collect();
+    let digit = |i: usize| c.get(i).is_some_and(|c| c.is_ascii_digit());
+    let number = |mut i: usize| -> Option<(f64, usize)> {
+        let from = i;
+        while digit(i) || (c.get(i) == Some(&'.') && (digit(i + 1) || i > from)) {
+            i += 1;
+        }
+        c[from..i].iter().collect::<String>().parse().ok().map(|v| (v, i))
+    };
+    let word = |i: usize, w: &str| {
+        let n = w.chars().count();
+        i + n <= c.len() && c[i..i + n].iter().zip(w.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b)) && !(w.ends_with(|x: char| x.is_alphabetic()) && c.get(i + n).is_some_and(|x| x.is_alphabetic()))
+    };
+    let mut i = 0;
+    while i < c.len() {
+        // (the start of a number, not the middle of one or of a word: the 6 of M6 is a thread, not a diameter)
+        let before = if i == 0 { None } else { Some(c[i - 1]) };
+        let marked = before.is_some_and(|b| matches!(b, 'Ø' | 'ø')) || (before.is_some_and(|b| matches!(b, 'D' | 'd')) && (i < 2 || !c[i - 2].is_alphanumeric()));
+        let starts = (digit(i) || (c[i] == '.' && digit(i + 1))) && (marked || !before.is_some_and(|b| b.is_alphanumeric() || matches!(b, '.' | '/' | '-')));
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let Some((mut v, mut end)) = number(i) else { i += 1; continue };
+        // 1/4 and 1-1/4
+        let fraction = |from: usize| {
+            let (a, e) = number(from)?;
+            let (b, e) = number(e + 1).filter(|_| c.get(e) == Some(&'/'))?;
+            (b > 0.0).then_some((a / b, e))
+        };
+        if let Some((part, e)) = fraction(i) {
+            (v, end) = (part, e);
+        } else if let Some((part, e)) = matches!(c.get(end), Some('-' | ' ')).then(|| fraction(end + 1)).flatten() {
+            (v, end) = (v + part, e);
+        }
+        let unit = if c.get(end) == Some(&' ') { end + 1 } else { end };
+        let size = crate::cam::num(new);
+        let size = size.trim_end_matches('.');
+        let (hit, to, put) = if word(unit, "mm") {
+            (same(v), end, size.to_string())
+        } else if let Some(w) = ["\"", "”", "inch", "in"].iter().find(|w| word(unit, w)) {
+            // (a size in inches is given in millimetres once it is changed: what it was typed in)
+            (same(v * 25.4), unit + w.chars().count(), format!("{size} mm"))
+        } else {
+            (marked && same(v), end, size.to_string())
+        };
+        if hit {
+            return c[..i].iter().copied().chain(put.chars()).chain(c[to..].iter().copied()).collect();
+        }
+        i = end.max(i + 1);
+    }
+    name.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tools_name_follows_its_size() {
+        for (name, old, new, after) in [
+            ("5 mm drill", 5.0, 6.0, "6 mm drill"),
+            ("5 mm drill", 5.0, 6.35, "6.35 mm drill"),
+            ("8.5 mm drill", 8.5, 10.0, "10 mm drill"),
+            ("5.0MM DRILL", 5.0, 5.5, "5.5MM DRILL"),
+            ("DRILL 5 MM", 5.0, 6.0, "DRILL 6 MM"),
+            ("10 mm bull nose R1", 10.0, 12.0, "12 mm bull nose R1"),
+            ("D6 END MILL", 6.0, 8.0, "D8 END MILL"),
+            ("Ø6 end mill", 6.0, 8.0, "Ø8 end mill"),
+            ("1/4\" end mill", 6.35, 8.0, "8 mm end mill"),
+            ("1-1/4 in face mill", 31.75, 40.0, "40 mm face mill"),
+            (".25 inch drill", 6.35, 6.0, "6 mm drill"),
+            // no size in it, another size, or a size that is not the diameter: left as it is
+            ("My good drill", 5.0, 6.0, "My good drill"),
+            ("5 mm drill", 6.0, 7.0, "5 mm drill"),
+            ("M6 tap", 6.0, 8.0, "M6 tap"),
+            ("15 mm drill", 5.0, 6.0, "15 mm drill"),
+            ("5 flute mill", 5.0, 6.0, "5 flute mill"),
+            ("Corner R5", 5.0, 6.0, "Corner R5"),
+            ("", 5.0, 6.0, ""),
+            ("5 mm drill", 5.0, 5.0, "5 mm drill"),
+        ] {
+            assert_eq!(resized_name(name, old, new), after, "{name}: {old} to {new}");
+        }
+        // dragged there a little at a time, as the number in the window is
+        let (mut name, mut d) = ("5 mm drill".to_string(), 5.0);
+        for k in 1..=100 {
+            let to = ((5.0 + k as f64 * 0.01) * 1000.0_f64).round() / 1000.0;
+            name = resized_name(&name, d, to);
+            d = to;
+        }
+        assert_eq!(name, "6 mm drill");
+    }
     use crate::gcode::parse::parse_program;
 
     fn block() -> Stock {

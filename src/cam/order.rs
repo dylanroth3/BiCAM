@@ -58,7 +58,9 @@ fn mill(job: &Job) -> Vec<String> {
         }
     }
     // ---- the part is not cut free while there is still work to do on it ----
-    let through = job.stock.thickness - 1e-6;
+    // (it is free once it is cut to the underside of the stock: how thick the stock is, with whatever is left
+    // under the part, or only how thick a drawing is said to be when there is no stock yet)
+    let through = job.stock_box.map_or(job.stock.thickness, |(lo, _)| job.top - lo[2]) - 1e-6;
     if let Some((k, free)) = cut.iter().find(|(_, o)| o.kind == OpKind::Contour && o.side == Side::Outside && o.tabs == 0 && o.depth >= through) {
         if let Some((j, next)) = cut.iter().find(|(j, _)| j > k) {
             out.push(format!("{} cuts the part free before {} runs: the part will be loose. Run it last, or give it tabs", said(*k, free), said(*j, next)));
@@ -157,6 +159,25 @@ mod tests {
         assert!(said.len() == 1 && said[0].starts_with("T2 is changed to 2 times"), "{said:?}");
         j.ops.swap(1, 2);
         assert!(check(&j).is_empty(), "{:?}", check(&j));
+    }
+
+    /// Before 2026-12-16 a job from a 3D model was told that an outside contour cut the part free whenever it was
+    /// deeper than the 10 mm a flat drawing is taken to be, however much stock was left under it.
+    #[test]
+    fn a_part_is_free_only_when_cut_to_the_underside_of_its_stock() {
+        let free = |j: &Job| check(j).iter().any(|s| s.contains("cuts the part free"));
+        let mut j = Job::default();
+        j.stock.thickness = 10.0;
+        j.top = 1.0;
+        j.stock_box = Some(([-2.3, -2.3, -33.4], [27.7, 27.7, 1.0]));
+        j.ops = vec![Op { depth: 26.9, ..named(OpKind::Contour, "Contour", 1) }, named(OpKind::Surface, "Surface", 2)];
+        assert!(!free(&j), "{:?}", check(&j));
+        j.ops[0].depth = 34.4;
+        assert!(free(&j), "{:?}", check(&j));
+        // (thinner than the 10 mm: free sooner)
+        j.stock_box = Some(([-2.3, -2.3, -4.0], [27.7, 27.7, 1.0]));
+        j.ops[0].depth = 5.0;
+        assert!(free(&j), "{:?}", check(&j));
     }
 
     #[test]

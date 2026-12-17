@@ -1681,6 +1681,126 @@ mod tests {
         assert_eq!(says(&seen, "Drawing: ") + says(&seen, "Tools: "), 0, "{:?}", seen.said);
     }
 
+    /// In the CAM layout Ctrl+S saves the job, not the program posted from it, and closing with a job that is not
+    /// saved asks first. Before 2026-12-16 Ctrl+S there saved the program, an empty one if there were no toolpaths
+    /// yet, took the star off the tab, and let BiCAM close with the job in no file at all.
+    #[test]
+    fn ctrl_s_saves_the_job_in_the_cam_layout() {
+        use bicam::cam::{Op, OpKind};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let key = |stage: &mut Stage, key: egui::Key| {
+            let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+            for pressed in [true, false] {
+                stage.frame(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]).unwrap();
+            }
+            stage.settle().unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("bicam-save-job-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // ---- a drawing just imported has nothing to lose; its set-up has, before there is any program ----
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        assert!(stage.app.walk_tab().1.is_empty(), "{:?}", stage.app.walk_tab());
+        stage.app.walk_change_job(|j| {
+            j.stock.side = 2.0;
+            j.place();
+        });
+        for _ in 0..40 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        assert!(stage.app.walk_text().trim().is_empty());
+        let (name, lost) = stage.app.walk_tab();
+        assert!(name.ends_with(" *") && lost == vec!["The job plate: its drawing, setup and toolpaths".to_string()], "{name} {lost:?}");
+        // ---- Ctrl+S asks for a job file; it does not save the program ----
+        stage.app.walk_asked();
+        key(&mut stage, egui::Key::S);
+        assert_eq!(stage.app.walk_asked(), vec!["a file dialog".to_string()]);
+        // ---- Ctrl+W asks before it closes, and says what would be lost ----
+        let seen = key(&mut stage, egui::Key::W);
+        assert!(seen.said.iter().any(|t| t == "The job plate: its drawing, setup and toolpaths") && stage.app.walk_job().is_some(), "{:?}", seen.said);
+        // (the window is put in the middle once its size is known)
+        let seen = { stage.settle().unwrap(); stage.settle().unwrap() };
+        let seen = click(&mut stage, &seen, "Cancel");
+        assert!(!seen.controls.iter().any(|c| c.name == "Discard"));
+        // ---- a name with no ending gets it, and the tab takes the name and loses its star ----
+        stage.app.walk_add_toolpath(Op::new(OpKind::Contour));
+        stage.settle().unwrap();
+        assert!(stage.app.walk_save_job_to(&dir.join("mine")));
+        stage.settle().unwrap();
+        assert_eq!((stage.app.walk_job_path(), stage.app.walk_tab()), (Some(dir.join("mine.bicam")), ("mine.bicam".to_string(), Vec::new())));
+        let back: bicam::cam::Job = serde_json::from_str(&std::fs::read_to_string(dir.join("mine.bicam")).unwrap()).unwrap();
+        assert!(back.ops.len() == 1 && back.stock.side == 2.0);
+        // (but not over a file that was never chosen)
+        assert!(!stage.app.walk_save_job_to(&dir.join("mine")) && stage.app.walk_error().is_some_and(|e| e.contains("there is already a")));
+        // ---- changed again, it has a star, and Ctrl+S goes straight to the file it has ----
+        stage.app.walk_change_job(|j| j.ops[0].depth = 4.0);
+        for _ in 0..40 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        assert_eq!(stage.app.walk_tab(), ("mine.bicam *".to_string(), vec!["The job mine.bicam: its drawing, setup and toolpaths".to_string()]));
+        stage.app.walk_asked();
+        let seen = key(&mut stage, egui::Key::S);
+        assert_eq!(stage.app.walk_asked(), vec!["a job save".to_string()], "{:?} {:?}", seen.said, stage.app.walk_error());
+        assert!(stage.app.walk_save_job_to(&dir.join("mine.bicam")) && stage.app.walk_tab().1.is_empty());
+        // ---- in the Machinist layout Ctrl+S is the program's, as ever ----
+        stage.app.walk_set_layout(Layout::Machinist);
+        stage.settle().unwrap();
+        stage.app.walk_asked();
+        key(&mut stage, egui::Key::S);
+        assert_eq!(stage.app.walk_asked(), vec!["a file dialog".to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // ---- every sample job opens with nothing to lose, though its program is in no file ----
+        for e in std::fs::read_dir(&samples).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "bicam")) {
+            let (mut stage, _) = started(Layout::Cam, &e.path());
+            for _ in 0..40 {
+                stage.frame(Vec::new()).unwrap();
+            }
+            let (name, lost) = stage.app.walk_tab();
+            assert!(lost.is_empty() && name == e.file_name().to_string_lossy(), "{:?}: {name} {lost:?}", e.path());
+        }
+        // ---- a job made again from a program is not one to save: there Ctrl+S is still the program's ----
+        let (mut stage, _) = started(Layout::Cam, &samples.join("citizen_m32_pin.nc"));
+        stage.app.walk_asked();
+        key(&mut stage, egui::Key::S);
+        assert_eq!(stage.app.walk_asked(), vec!["a save".to_string()]);
+    }
+
+    /// The Machinist layout cuts a job's program out of the stock the job has. Before 2026-12-16 it guessed a far
+    /// bigger block from the moves, whose walls the holder then ran into, and took the first move of the program,
+    /// made before it has said any height, for a rapid through the stock.
+    #[test]
+    fn the_machinist_layout_cuts_a_job_out_of_the_stock_it_has() {
+        use bicam::cam::{Op, OpKind};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_change_job(|j| {
+            (j.stock.side, j.stock.top, j.stock.bottom) = (2.3, 1.0, 8.0);
+            j.place();
+        });
+        stage.app.walk_add_toolpath(Op { tool: 1, depth: 1.0, ..Op::new(OpKind::Face) });
+        stage.app.walk_add_toolpath(Op { tool: 2, depth: 10.0, step_down: 3.0, diameter: 12.0, tool_name: "12 mm end mill".into(), ..Op::new(OpKind::Contour) });
+        stage.app.walk_show_solid();
+        let cut = |stage: &mut Stage| {
+            stage.app.walk_sim_to(1e9);
+            for _ in 0..200 {
+                stage.frame(Vec::new()).unwrap();
+            }
+            stage.app.walk_solid().expect("nothing is cut")
+        };
+        let cam = cut(&mut stage);
+        stage.app.walk_set_layout(Layout::Machinist);
+        let machinist = cut(&mut stage);
+        assert!(cam.0 == 0 && cam.1 == 0 && cam.2 > 1.0, "{cam:?}");
+        assert!(machinist.0 == 0 && machinist.1 == 0 && (machinist.2 - cam.2).abs() < 0.02 * cam.2, "{machinist:?} against {cam:?}");
+        // ---- a rapid that does go into the stock is still found: the first that says a height, and a later one ----
+        let first = stage.app.walk_text().lines().find(|l| l.starts_with("G43 ")).unwrap().to_string();
+        let at = stage.app.walk_text().lines().find(|l| l.contains("G54 X")).unwrap().to_string();
+        stage.app.walk_edit_text(&first, "G43 H1 Z11. M8\nG0 X20. Y20.\nG0 Z-4.\nG0 Z11.");
+        assert!(cut(&mut stage).0 > 0);
+        stage.app.walk_edit_text("G43 H1 Z11. M8\nG0 X20. Y20.\nG0 Z-4.\nG0 Z11.", "G43 H1 Z-4. M8");
+        stage.app.walk_edit_text(&at, "G0 G90 G54 X20. Y20. S6000 M3");
+        assert!(cut(&mut stage).0 > 0);
+    }
+
     /// With every button over the view that a mill job can have, the row goes on to a second line where it does not
     /// fit: before 2026-12-16 it ran on behind the list of toolpaths and took the view with it, its key, its cube
     /// and the timeline.

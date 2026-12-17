@@ -309,6 +309,10 @@ struct CamState {
     /// was last saved as a job: for keeping it against a crash.
     changes: u64,
     changes_saved: u64,
+    /// The .bicam file the job was last saved to or opened from. `None` until then: saving asks for one.
+    job_path: Option<PathBuf>,
+    /// The program as it was last posted, to tell one that has been changed by hand since.
+    posted_text: u64,
     /// What optimising the feeds did, the last time the program was posted.
     feed_gain: Option<bicam::cam::feeds::Gain>,
     /// The job was made again from a program that was opened: the program is kept exactly as it was, and is
@@ -633,7 +637,7 @@ impl CamState {
         // where the part sits and what it is cut from, worked out from the job's own settings
         job.place();
         job.store_setup();
-        let mut state = Box::new(Self { job, sel: 0, from_program: false, recreate_notes: Vec::new(), stations: Vec::new(), station_summaries: Vec::new(), opened: Vec::new(), station_shown: None, forget: false, kept_turn: None, kept_wire: None, kept_torch: Vec::new(), model_info: None, scan: Default::default(), show_hit: None, look_at: None, pick_zero: false, pick_station: None, station_grid: (2, 1, 0.0, 0.0), pick_axis: 0, axis_said: String::new(), clamp_said: String::new(), hold_cmd: None, hold_lib_open: false, hold_tab: 1, hold_lib_tab: 1, hold_lib_find: String::new(), zero_sets: 0, zero_where: 0, posted: None, notes: Vec::new(), summary: Vec::new(), tab: 0, model: None, model_edges: None, wires: None, pending_scale: None, refit: false, replace: false, post_cmd: None, post_name: String::new(), feed_gain: None, history: Default::default(), history_checked: 0.0, changes: 0, changes_saved: 0, file_checked: -10.0, file_time: None, file_changed: None, file_cmd: None, pick_face: false, face_action: 0, model_before: Vec::new(), face_marks: Vec::new() });
+        let mut state = Box::new(Self { job, sel: 0, from_program: false, recreate_notes: Vec::new(), stations: Vec::new(), station_summaries: Vec::new(), opened: Vec::new(), station_shown: None, forget: false, kept_turn: None, kept_wire: None, kept_torch: Vec::new(), model_info: None, scan: Default::default(), show_hit: None, look_at: None, pick_zero: false, pick_station: None, station_grid: (2, 1, 0.0, 0.0), pick_axis: 0, axis_said: String::new(), clamp_said: String::new(), hold_cmd: None, hold_lib_open: false, hold_tab: 1, hold_lib_tab: 1, hold_lib_find: String::new(), zero_sets: 0, zero_where: 0, posted: None, notes: Vec::new(), summary: Vec::new(), tab: 0, model: None, model_edges: None, wires: None, pending_scale: None, refit: false, replace: false, post_cmd: None, post_name: String::new(), feed_gain: None, history: Default::default(), history_checked: 0.0, changes: 0, changes_saved: 0, job_path: None, posted_text: 0, file_checked: -10.0, file_time: None, file_changed: None, file_cmd: None, pick_face: false, face_action: 0, model_before: Vec::new(), face_marks: Vec::new() });
         state.placed();
         state
     }
@@ -708,6 +712,44 @@ impl Doc {
     /// program stands as it was opened, and the job can be made from it again.)
     fn posting_job(&self) -> Option<&CamState> {
         self.cam.as_deref().filter(|c| !c.from_program)
+    }
+
+    /// The job has changes that were never saved as a job.
+    fn job_unsaved(&self) -> bool {
+        self.posting_job().is_some_and(|c| c.changes != c.changes_saved || (c.job_path.is_none() && self.dirty))
+    }
+
+    /// The program has changes that are in no file, and that its job would not bring back: there is no job, the
+    /// program has been changed by hand since it was posted, or it was saved and the file is now out of date.
+    fn program_unsaved(&self) -> bool {
+        self.dirty && self.posting_job().is_none_or(|c| self.path.is_some() || (!self.text.is_empty() && hash_str(&self.text) != c.posted_text))
+    }
+
+    /// Closing it would lose something.
+    fn unsaved(&self) -> bool {
+        self.job_unsaved() || self.program_unsaved()
+    }
+
+    /// What would be lost by closing it, a line for each thing.
+    fn would_lose(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let (true, Some(c)) = (self.job_unsaved(), self.posting_job()) {
+            let name = c.job_path.as_ref().and_then(|p| p.file_name()).map_or_else(|| c.job.name.clone(), |n| n.to_string_lossy().into_owned());
+            out.push(format!("The job {}: its drawing, setup and toolpaths", name));
+        }
+        if self.program_unsaved() {
+            out.push(if self.posting_job().is_some() && self.path.is_some() { format!("The program {}: the file is not the program as the job now has it", self.name()) } else { format!("The program {}", self.name()) });
+        }
+        out
+    }
+
+    /// Its name on its tab, with a star while what the layout saves with Ctrl+S is not saved: the job in the CAM
+    /// layout, the program in the Machinist one.
+    fn tab_name(&self, layout: Layout) -> String {
+        let job = self.posting_job().filter(|_| layout == Layout::Cam);
+        let name = job.and_then(|c| c.job_path.as_ref()).and_then(|p| p.file_name()).map_or_else(|| self.name(), |n| n.to_string_lossy().into_owned());
+        let star = if job.is_some() { self.job_unsaved() } else { self.dirty };
+        format!("{}{}", name, if star { " *" } else { "" })
     }
 
     /// What there is to keep against a crash: the text's revision and the job's, if either has changes that
@@ -946,6 +988,10 @@ enum Action {
     ImportDrawing,
     OpenJob,
     SaveJob,
+    SaveJobAs,
+    /// The program, whichever layout is up (in the CAM layout Save is the job).
+    SaveProgram,
+    SaveProgramAs,
     SetupSheet,
     CamDraw,
     CamFeatures,
@@ -1884,11 +1930,23 @@ impl App {
         }
         // a saved CAM job opens as a job, in the CAM layout
         if ext == "bicam" {
+            // (open already: that tab, with whatever has been changed in it)
+            if let Some(i) = self.docs.iter().position(|d| d.posting_job().is_some_and(|c| c.job_path.as_deref() == Some(path))) {
+                self.active = i;
+                self.settings.layout = Layout::Cam;
+                return;
+            }
             match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<bicam::cam::Job>(&t).map_err(|e| e.to_string())) {
                 Ok(job) => {
                     self.new_doc(String::new());
                     let i = self.active;
-                    self.docs[i].cam = Some(CamState::new(job));
+                    let mut cam = CamState::new(job);
+                    // (one opened from the temporary folder asks where to go when it is saved: what is there is cleared away)
+                    cam.job_path = Some(path.to_path_buf()).filter(|p| !p.starts_with(std::env::temp_dir()));
+                    if cam.job_path.is_some() {
+                        self.note_recent(path);
+                    }
+                    self.docs[i].cam = Some(cam);
                     self.settings.layout = Layout::Cam;
                 }
                 Err(e) => self.error = Some(format!("Could not read {} as a CAM job:\n{}", path.display(), e)),
@@ -1916,6 +1974,113 @@ impl App {
             }
             Err(e) => self.error = Some(format!("Could not open {}:\n{}", path.display(), e)),
         }
+    }
+
+    /// Put a file at the head of those opened and saved lately.
+    fn note_recent(&mut self, path: &Path) {
+        self.settings.recent.retain(|p| p != path);
+        self.settings.recent.insert(0, path.to_path_buf());
+        self.settings.recent.truncate(10);
+    }
+
+    /// Look at every job for a change made since it was last looked at, so that none is missed as it is saved or closed.
+    fn note_changes(&mut self) {
+        for cam in self.docs.iter_mut().filter_map(|d| d.cam.as_mut()) {
+            if cam.history.note(&mut cam.job) {
+                cam.changes += 1;
+            }
+        }
+    }
+
+    fn job_dialog(&self, idx: usize) -> rfd::FileDialog {
+        let mut d = rfd::FileDialog::new().add_filter("BiCAM job", &["bicam"]);
+        let Some(cam) = self.docs.get(idx).and_then(|d| d.cam.as_ref()) else { return d };
+        // (beside where it was saved last, or else beside the drawing it was made from)
+        let near = cam.job_path.clone().or_else(|| Some(PathBuf::from(&cam.job.source_file)));
+        if let Some(dir) = near.as_ref().and_then(|p| p.parent()).filter(|p| p.is_dir()) {
+            d = d.set_directory(dir);
+        }
+        d.set_file_name(cam.job_path.as_ref().and_then(|p| p.file_name()).map_or_else(|| format!("{}.bicam", cam.job.name), |n| n.to_string_lossy().into_owned()))
+    }
+
+    /// Save the job: to the file it has, or to one that is asked for.
+    fn save_job_from_menu(&mut self, idx: usize, save_as: bool, ctx: &egui::Context) {
+        let Some(cam) = self.docs.get(idx).and_then(|d| d.cam.as_ref()) else { return };
+        match cam.job_path.clone().filter(|_| !save_as) {
+            Some(path) => {
+                self.write_job(idx, path);
+            }
+            None => {
+                let dialog = self.job_dialog(idx);
+                self.pick(ctx, move || dialog.save_file().map(|p| Picked::SaveJob(idx, p)));
+            }
+        }
+    }
+
+    /// Write the job to a file. `true` when it is saved.
+    fn write_job(&mut self, idx: usize, path: PathBuf) -> bool {
+        if self.walking {
+            self.walk_asked.push("a job save".into());
+            return false;
+        }
+        self.put_job(idx, path)
+    }
+
+    fn put_job(&mut self, idx: usize, path: PathBuf) -> bool {
+        // (a name typed without its ending gets it: Open job looks for .bicam files, and nothing else opens as a job)
+        let named = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bicam"));
+        let path = if named { path } else { PathBuf::from(format!("{}.bicam", path.display())) };
+        if !named && path.exists() {
+            self.error = Some(format!("The job was not saved: there is already a {}.\nSave it again and choose that file if it is to be replaced, or give another name.", path.display()));
+            return false;
+        }
+        self.note_changes();
+        let Some(cam) = self.docs.get_mut(idx).and_then(|d| d.cam.as_mut()) else { return false };
+        match serde_json::to_string(&cam.job).map_err(|e| e.to_string()).and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                cam.changes_saved = cam.changes;
+                cam.job_path = Some(path.clone());
+                self.note_recent(&path);
+                self.status = Some((format!("Saved the job to {}", path.display()), 0.0));
+                true
+            }
+            Err(e) => {
+                self.error = Some(format!("Could not save {}:\n{}", path.display(), e));
+                false
+            }
+        }
+    }
+
+    /// Why the program of a job is held back: it has collisions, and is not to be saved or sent with them.
+    fn held_back(&self, idx: usize) -> Option<String> {
+        let c = self.docs.get(idx).and_then(|d| d.cam.as_ref())?;
+        let n = c.scan.hits.len();
+        (n > 0 && c.job.collide.on && c.job.collide.hold).then(|| HELD.replace("{}", &format!("{} collision{}", n, if n == 1 { "" } else { "s" })))
+    }
+
+    /// Save everything closing a tab would lose. `false` if any of it was not saved.
+    fn save_all_of(&mut self, idx: usize) -> bool {
+        let Some(doc) = self.docs.get(idx) else { return true };
+        let (job, program) = (doc.job_unsaved(), doc.program_unsaved());
+        if job {
+            if self.walking {
+                self.walk_asked.push("a job save".into());
+                return false;
+            }
+            let known = self.docs[idx].cam.as_ref().and_then(|c| c.job_path.clone());
+            let Some(path) = known.or_else(|| self.job_dialog(idx).save_file()) else { return false };
+            if !self.write_job(idx, path) {
+                return false;
+            }
+        }
+        if program {
+            if let Some(why) = self.held_back(idx).filter(|_| self.docs[idx].posting_job().is_some()) {
+                self.error = Some(why);
+                return false;
+            }
+            return self.save_doc(idx, false);
+        }
+        true
     }
 
     fn file_dialog(&self) -> rfd::FileDialog {
@@ -2042,16 +2207,7 @@ impl App {
                 }
             }
             Picked::SaveJob(idx, path) => {
-                if let Some(cam) = self.docs.get_mut(idx).and_then(|d| d.cam.as_mut()) {
-                    let text = serde_json::to_string(&cam.job).unwrap_or_default();
-                    match std::fs::write(&path, text) {
-                        Ok(()) => {
-                            cam.changes_saved = cam.changes;
-                            self.status = Some((format!("Saved the job to {}", path.display()), 0.0));
-                        }
-                        Err(e) => self.error = Some(format!("Could not save {}:\n{}", path.display(), e)),
-                    }
-                }
+                self.write_job(idx, path);
             }
             Picked::LatheOffsets(path) => {
                 let i = self.active;
@@ -2413,14 +2569,19 @@ impl App {
     }
 
     fn perform(&mut self, action: Action, ctx: &egui::Context) {
+        // in the CAM layout it is the job that is worked on, and the job that is saved: the program is posted from it
+        // (a job made again from a program that was opened is not one: there the program is what there is to save)
+        let of_job = self.settings.layout == Layout::Cam && self.docs.get(self.active).is_some_and(|d| d.posting_job().is_some());
+        let action = match action {
+            Action::Save if of_job => Action::SaveJob,
+            Action::SaveAs if of_job => Action::SaveJobAs,
+            a => a,
+        };
         // while the job has collisions, its program is not saved or sent (unless that is switched off)
-        if matches!(action, Action::Save | Action::SendWindow) && self.settings.layout == Layout::Cam {
-            if let Some(c) = self.docs.get(self.active).and_then(|d| d.cam.as_ref()) {
-                let n = c.scan.hits.len();
-                if n > 0 && c.job.collide.on && c.job.collide.hold {
-                    self.error = Some(format!("This job has {} collision{}, so its program is held back.\n\nOpen Collisions in the toolpaths list to see what runs into what and put it right. To save or send it all the same, untick \"Hold the program back\" there.", n, if n == 1 { "" } else { "s" }));
-                    return;
-                }
+        if matches!(action, Action::Save | Action::SaveProgram | Action::SaveProgramAs | Action::SendWindow) && self.settings.layout == Layout::Cam {
+            if let Some(why) = self.held_back(self.active) {
+                self.error = Some(why);
+                return;
             }
         }
         match action {
@@ -2480,13 +2641,10 @@ impl App {
                     self.pick(ctx, move || rfd::FileDialog::new().add_filter("Web page", &["html"]).set_file_name(name).save_file().map(|p| Picked::SaveSheet(i, p)));
                 }
             }
-            Action::SaveJob => {
-                let i = self.active;
-                if let Some(cam) = self.docs[i].cam.as_ref() {
-                    let name = format!("{}.bicam", cam.job.name);
-                    self.pick(ctx, move || rfd::FileDialog::new().add_filter("BiCAM job", &["bicam"]).set_file_name(name).save_file().map(|p| Picked::SaveJob(i, p)));
-                }
-            }
+            Action::SaveJob => self.save_job_from_menu(self.active, false, ctx),
+            Action::SaveJobAs => self.save_job_from_menu(self.active, true, ctx),
+            Action::SaveProgram => self.save_from_menu(self.active, false, ctx),
+            Action::SaveProgramAs => self.save_from_menu(self.active, true, ctx),
             Action::CamLathe(on) => {
                 let i = self.active;
                 if let Some(state) = self.docs[i].cam.as_mut() {
@@ -2619,7 +2777,8 @@ impl App {
             Action::Save => self.save_from_menu(self.active, false, ctx),
             Action::SaveAs => self.save_from_menu(self.active, true, ctx),
             Action::Close(i) => {
-                if self.docs.get(i).map_or(false, |d| d.dirty) {
+                self.note_changes();
+                if self.docs.get(i).is_some_and(|d| d.unsaved()) {
                     self.active = i;
                     self.prompt = Some(Prompt::CloseTab(i));
                 } else {
@@ -2629,7 +2788,7 @@ impl App {
             Action::Quit => {
                 if self.sending() {
                     self.error = Some("A program is being sent to the machine. Stop it before quitting.".into());
-                } else if self.docs.iter().any(|d| d.dirty) {
+                } else if { self.note_changes(); self.docs.iter().any(|d| d.unsaved()) } {
                     self.prompt = Some(Prompt::Quit);
                 } else {
                     self.allow_close = true;
@@ -2809,11 +2968,29 @@ impl App {
                     }
                 });
                 ui.separator();
-                if item(ui, "Save", "Ctrl+S") {
-                    actions.push(Action::Save);
-                }
-                if item(ui, "Save as...", "Ctrl+Shift+S") {
-                    actions.push(Action::SaveAs);
+                if self.settings.layout == Layout::Cam && self.docs.get(self.active).is_some_and(|d| d.posting_job().is_some()) {
+                    if item(ui, "Save job", "Ctrl+S") {
+                        actions.push(Action::SaveJob);
+                    }
+                    if item(ui, "Save job as...", "Ctrl+Shift+S") {
+                        actions.push(Action::SaveJobAs);
+                    }
+                    let program = self.docs.get(self.active).is_some_and(|d| !d.text.trim().is_empty());
+                    ui.add_enabled_ui(program, |ui| {
+                        if item(ui, "Save NC", "") {
+                            actions.push(Action::SaveProgram);
+                        }
+                        if item(ui, "Save NC as...", "") {
+                            actions.push(Action::SaveProgramAs);
+                        }
+                    });
+                } else {
+                    if item(ui, "Save", "Ctrl+S") {
+                        actions.push(Action::Save);
+                    }
+                    if item(ui, "Save as...", "Ctrl+Shift+S") {
+                        actions.push(Action::SaveAs);
+                    }
                 }
                 ui.menu_button("Unsaved work", |ui| {
                     ui.checkbox(&mut self.settings.autosave, "Keep unsaved work against a crash")
@@ -3229,7 +3406,7 @@ impl App {
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, d) in self.docs.iter().enumerate() {
-                    let label = format!("{}{}", d.name(), if d.dirty { " *" } else { "" });
+                    let label = d.tab_name(self.settings.layout);
                     let r = ui
                         .scope(|ui| {
                             // (the tab in front is a shade lighter than the strip, not a block of colour)
@@ -3242,9 +3419,15 @@ impl App {
                         let under = r.rect.bottom() + 1.0;
                         ui.painter().hline(r.rect.x_range(), under, egui::Stroke::new(2.0_f32, accent));
                     }
-                    let r = match &d.path {
-                        Some(p) => r.on_hover_text(p.display().to_string()),
-                        None => r,
+                    let job = d.posting_job().filter(|_| self.settings.layout == Layout::Cam);
+                    let r = match (job, &d.path) {
+                        (Some(c), _) if d.job_unsaved() => r.on_hover_text(match &c.job_path {
+                            Some(p) => format!("{}\nThe job has changes that are not saved: Save job, or Ctrl+S", p.display()),
+                            None => "The job has not been saved: Save job, or Ctrl+S. (Save NC saves its program only)".to_string(),
+                        }),
+                        (Some(c), _) if c.job_path.is_some() => r.on_hover_text(c.job_path.as_ref().map_or(String::new(), |p| p.display().to_string())),
+                        (_, Some(p)) => r.on_hover_text(p.display().to_string()),
+                        _ => r,
                     };
                     if r.clicked() {
                         self.active = i;
@@ -4246,23 +4429,26 @@ impl App {
         // unsaved changes
         if let Some(prompt) = self.prompt.clone() {
             let names: Vec<String> = match &prompt {
-                Prompt::CloseTab(i) => self.docs.get(*i).map(|d| d.name()).into_iter().collect(),
-                Prompt::Quit => self.docs.iter().filter(|d| d.dirty).map(|d| d.name()).collect(),
+                Prompt::CloseTab(i) => self.docs.get(*i).map(|d| d.would_lose()).unwrap_or_default(),
+                Prompt::Quit => self.docs.iter().flat_map(|d| d.would_lose()).collect(),
             };
             egui::Window::new("Unsaved changes")
                 .collapsible(false)
                 .resizable(scalable_known(ctx.clone(), "unsaved_changes")).id(scalable_id(ctx.clone(), "unsaved_changes")).default_size(scalable_size(ctx.clone(), "unsaved_changes"))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| { scalable(ui, "unsaved_changes", |ui| {
-                    ui.label(format!("Save changes to {}?", names.join(", ")));
+                    ui.label("Not saved, and lost if you close without saving:");
+                    for name in &names {
+                        ui.strong(name);
+                    }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
                             let ok = match &prompt {
-                                Prompt::CloseTab(i) => self.save_doc(*i, false),
+                                Prompt::CloseTab(i) => self.save_all_of(*i),
                                 Prompt::Quit => {
-                                    let dirty: Vec<usize> = (0..self.docs.len()).filter(|i| self.docs[*i].dirty).collect();
-                                    dirty.into_iter().all(|i| self.save_doc(i, false))
+                                    let unsaved: Vec<usize> = (0..self.docs.len()).filter(|i| self.docs[*i].unsaved()).collect();
+                                    unsaved.into_iter().all(|i| self.save_all_of(i))
                                 }
                             };
                             self.prompt = None;
@@ -4307,6 +4493,7 @@ impl App {
                 for (k, what) in [
                     ("Ctrl+N / O / S", "New / open / save"),
                     ("Ctrl+Shift+S", "Save as"),
+                    ("Ctrl+S, CAM layout", "Save the job (Save NC saves its program)"),
                     ("Ctrl+W", "Close tab"),
                     ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
                     ("Ctrl+F / Ctrl+H", "Find / replace"),
@@ -6363,6 +6550,46 @@ impl App {
         }
     }
 
+    /// Save the job to a file as its window would, once that has given the name.
+    pub(crate) fn walk_save_job_to(&mut self, path: &Path) -> bool {
+        self.put_job(self.active, path.to_path_buf())
+    }
+
+    /// What the tab in front is called, star and all; and what closing it would lose.
+    pub(crate) fn walk_tab(&self) -> (String, Vec<String>) {
+        self.docs.get(self.active).map_or_else(Default::default, |d| (d.tab_name(self.settings.layout), d.would_lose()))
+    }
+
+    /// The file the job in front is saved in.
+    pub(crate) fn walk_job_path(&self) -> Option<PathBuf> {
+        self.docs.get(self.active).and_then(|d| d.cam.as_ref()).and_then(|c| c.job_path.clone())
+    }
+
+    /// The error on show, taken away.
+    pub(crate) fn walk_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    /// The solid cut as far as the simulation has got: the rapids and the holders that went into it, and how
+    /// much has been taken off, cm3.
+    pub(crate) fn walk_solid(&self) -> Option<(usize, usize, f64)> {
+        self.docs.get(self.active).and_then(|d| d.preview.solid_says())
+    }
+
+    /// Change the program by hand.
+    pub(crate) fn walk_edit_text(&mut self, from: &str, to: &str) {
+        let i = self.active;
+        assert!(self.docs[i].text.contains(from), "no {from} in the program");
+        self.docs[i].text = self.docs[i].text.replacen(from, to, 1);
+        self.docs[i].touch();
+    }
+
+    /// Show the solid in the viewer.
+    pub(crate) fn walk_show_solid(&mut self) {
+        let i = self.active;
+        self.docs[i].preview.solid = true;
+    }
+
     /// Where in the window the viewer's picture was last drawn.
     pub(crate) fn walk_view_rect(&self) -> Option<egui::Rect> {
         self.docs.get(self.active).map(|d| d.preview.drawn_in)
@@ -6539,9 +6766,12 @@ impl App {
             self.error = Some("A program is being sent to the machine. Stop it before quitting.".into());
         }
         // window close with unsaved work
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.docs.iter().any(|d| d.dirty) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.prompt = Some(Prompt::Quit);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            self.note_changes();
+            if self.docs.iter().any(|d| d.unsaved()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.prompt = Some(Prompt::Quit);
+            }
         }
         // dropped files
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
@@ -7135,8 +7365,11 @@ impl App {
             self.docs[i].preview.props.clear();
             self.docs[i].preview.swiss = None;
             self.docs[i].preview.machine = None;
-            self.docs[i].preview.stock_box = None;
-            self.docs[i].preview.stock_round = None;
+            // a program posted from a mill job is cut out of the stock the job has, not one guessed from its moves
+            let stock = self.docs[i].posting_job().map(|c| &c.job).filter(|j| j.turn.is_none() && j.wire.is_none() && j.torch.is_none() && !j.ops.is_empty());
+            let (stock_box, stock_round) = stock.map_or((None, None), |j| (j.stock_box, j.round_stock()));
+            self.docs[i].preview.stock_box = stock_box;
+            self.docs[i].preview.stock_round = stock_round;
             self.docs[i].preview.clamps.clear();
             self.docs[i].preview.fixtures.clear();
         egui::CentralPanel::default()
@@ -7212,7 +7445,7 @@ impl App {
         }
 
         let d = &self.docs[self.active.min(self.docs.len() - 1)];
-        let title = format!("{}{} - BiCAM", d.name(), if d.dirty { " *" } else { "" });
+        let title = format!("{} - BiCAM", d.tab_name(self.settings.layout));
         if title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
@@ -7430,6 +7663,7 @@ impl App {
         cam.notes.extend(posted.notes);
         cam.summary = posted.summary;
         cam.feed_gain = posted.gain;
+        cam.posted_text = hash_str(&posted.text);
         if posted.text != doc.text {
             doc.text = posted.text;
             doc.touch();
@@ -8524,7 +8758,7 @@ impl App {
                             }
                         }); }
                     let n_clamps = state.job.clamps.len();
-                    { let branch_says: String = if n_clamps == 0 { "none".to_string() } else { format!("{}", n_clamps) }; let branch_title: &str = "Holding devices"; tree_branch(ui, "cam_clamps", 22.0, Glyph::Clamp, branch_title, &branch_says, "What holds the stock: clamps and vises. A cutter that would hit one is lifted over it, or with Avoid collisions unticked its toolpath is left out of the program. A holder or a spindle head that would hit one is only reported, as a collision: the program still has those moves in it, so put it right before you run it.", |ui| {
+                    { let branch_says: String = if n_clamps == 0 { "none".to_string() } else { format!("{}", n_clamps) }; let branch_title: &str = "Holding devices"; tree_branch(ui, "cam_clamps", 22.0, Glyph::Clamp, branch_title, &branch_says, "What holds the stock: clamps and vises. A cutter that would hit one is lifted over it, or with Avoid collisions unticked its toolpath is left out of the program. A holder or a spindle head is not steered round them: if it would hit one that is a collision, and Save NC and Send hold the program back.", |ui| {
                             // ---- how far the tool keeps away from all of them ----
                             ui.horizontal(|ui| {
                                 param_label(ui, "Tools stay away by");
@@ -12151,6 +12385,7 @@ impl App {
         let has_job = doc.cam.is_some();
         let has_program = !doc.text.trim().is_empty();
         let dirty = doc.dirty;
+        let job_unsaved = doc.job_unsaved();
         let roomy = ui.available_width() > 1050.0;
         let btn = |ui: &mut egui::Ui, on: bool, icon: Icon, label: &str, tip: &str, color: Option<egui::Color32>| -> bool {
             ui.add_enabled(on, IconButton::new(icon, label).named(roomy).colour(color)).on_hover_text(tip).on_disabled_hover_text(tip).clicked()
@@ -12170,7 +12405,7 @@ impl App {
             if btn(ui, true, Icon::Open, "Open job", "Open a job saved from here (.bicam)", None) {
                 actions.push(Action::OpenJob);
             }
-            if btn(ui, has_job, Icon::Save, "Save job", "Save the drawing and its toolpaths, to carry on later", None) {
+            if btn(ui, has_job, Icon::Save, "Save job", "Save the job: the drawing, its setup and its toolpaths, to carry on later (Ctrl+S). File > Save job as... gives it another name", if job_unsaved { Some(ui.visuals().strong_text_color()) } else { None }) {
                 actions.push(Action::SaveJob);
             }
             ui.separator();
@@ -12344,8 +12579,8 @@ impl App {
             ui.separator();
             // ---- the program ----------------------------------------------------------
             let save_color = if dirty && has_program { Some(ui.visuals().strong_text_color()) } else { None };
-            if btn(ui, has_program, Icon::Program, "Save NC", "Save the posted program as an NC file (Ctrl+S)", save_color) {
-                actions.push(Action::Save);
+            if btn(ui, has_program, Icon::Program, "Save NC", "Save the posted program as an NC file, for the machine. It does not save the job it is posted from: Save job does", save_color) {
+                actions.push(Action::SaveProgram);
             }
             if btn(ui, has_program, Icon::Send, "Send", "Send the posted program to the machine...", None) {
                 actions.push(Action::SendWindow);
@@ -13793,3 +14028,6 @@ mod draw_tests {
         assert!(g.holes.iter().any(|h| h.at[0].abs() < 1e-9 && (h.at[1] - 20.0).abs() < 1e-9 && h.diameter == 5.0) && g.holes.len() == 6);
     }
 }
+
+/// Said in place of saving or sending a program whose job has collisions.
+const HELD: &str = "This job has {}, so its program is held back.\n\nOpen Collisions in the toolpaths list to see what runs into what and put it right. To save or send it all the same, untick \"Hold the program back\" there.";

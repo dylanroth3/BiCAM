@@ -1853,6 +1853,12 @@ impl Preview {
         (self.cube_faces.clone(), self.yaw, self.elev)
     }
 
+    /// The rapids and the holders that went into the solid, and the cm3 taken off it, as far as it is cut: for
+    /// the walk-through's tests.
+    pub fn solid_says(&self) -> Option<(usize, usize, f64)> {
+        self.stock.as_ref().map(|s| (s.rapid_hits, s.holder_hits, s.removed_volume() / 1000.0))
+    }
+
     /// Where the simulated tool is on the screen, as last drawn: for the walk-through's tests.
     #[allow(dead_code)]
     pub fn tool_on_screen(&self) -> Option<Pos2> {
@@ -2320,10 +2326,14 @@ impl Preview {
         // starts from in this picture: the machine really comes from above, so
         // the approach before the first cut is not a crash
         let first_cut = if self.cad_grid { segs.iter().position(|s| s.kind != MoveKind::Rapid).unwrap_or(segs.len()) } else { 0 };
+        // (and where the program is gone through with the stock of the job it is posted from: until it has said a
+        // height, where the tool is up and down is not known. The move that says it is looked at where it ends)
+        let height_said = (!self.cad_grid && self.stock_box.is_some()).then(|| segs.iter().position(|s| s.kind != MoveKind::Rapid || (s.to[2] - s.from[2]).abs() > 1e-9).unwrap_or(segs.len()));
         while self.applied < desired {
             let sg = &segs[self.applied];
             let shown = !matches!(self.wcs_filter, Some(w) if sg.wcs != w) && !matches!(self.pallet_filter, Some(p) if sg.pallet != p);
-            let from_unknown = sg.kind == MoveKind::Rapid && self.applied < first_cut;
+            let from_unknown = sg.kind == MoveKind::Rapid && self.applied < first_cut.max(height_said.unwrap_or(0));
+            let from = if height_said == Some(self.applied) && sg.kind == MoveKind::Rapid { sg.to } else { sg.from };
             if let Some(kerf) = self.wire_kerf {
                 // a wire cuts from top to bottom wherever it is fed; between cuts it is not there at all.
                 // The slot is drawn at least a cell and a half wide, or it would not show
@@ -2336,10 +2346,10 @@ impl Preview {
             } else if sg.kind != MoveKind::Extrude && shown && !from_unknown {
                 let tool = tool_lookup(&self.tools, &self.tool_hints, sg.tool);
                 st.paint = paint_of(sg.tool);
-                st.cut(sg.from, sg.to, tool, sg.kind == MoveKind::Rapid);
+                st.cut(from, sg.to, tool, sg.kind == MoveKind::Rapid);
                 let body = self.bodies.get(&sg.tool).copied().unwrap_or_else(|| ToolBody::guess(tool));
                 let before_holder = st.holder_hits;
-                st.cut_body(sg.from, sg.to, &body);
+                st.cut_body(from, sg.to, &body);
                 if st.holder_hits > before_holder {
                     if self.holder_hit_line == Some(sg.line) {
                         st.holder_hits = before_holder;
@@ -2634,6 +2644,8 @@ impl Preview {
                             ui.label("Allowance");
                             ui.add(egui::DragValue::new(&mut self.vox_allowance).range(0.0..=100.0).speed(0.05).max_decimals(2).suffix(" mm"))
                                 .on_hover_text("Material left outside the deepest cutting moves. The program does not say how big the stock is, so set this to match");
+                        } else if self.stock_box.is_some() && !self.cad_grid {
+                            ui.weak("The stock of the CAM job").on_hover_text("This program is posted from a CAM job, so it is cut out of the stock the job has. Change it under Stock in the CAM layout");
                         } else {
                             ui.label("Top at Z");
                             ui.add(egui::DragValue::new(&mut self.stock_top).speed(0.1).max_decimals(3).suffix(" mm"))

@@ -149,19 +149,65 @@ pub fn meets(pts: &[[f64; 2]], closed: bool, zones: &[(String, [f64; 2], [f64; 2
     zones.iter().find(|z| outside(pts, closed, &[(z.1, z.2)]).is_some()).map(|z| z.0.clone())
 }
 
+/// What a toolpath leaves uncut to keep clear of a holding device.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Kept {
+    /// The device.
+    pub with: String,
+    /// How many places its paths are parted in.
+    pub places: usize,
+    /// The holes that are left out.
+    pub holes: Vec<[f64; 2]>,
+}
+
+impl Kept {
+    /// What is left uncut, said of a toolpath by its name and its place in the list. Each begins "Not cut: "
+    /// and has "to keep clear of" in it, which is how it is known for a warning.
+    /// Places are given as they would be in the program: in inches if it is.
+    pub fn says(&self, op: &super::Op, index: usize, inch: bool) -> Vec<String> {
+        let (who, mut out) = (format!("Not cut: {} ({})", op.name, index + 1), Vec::new());
+        if self.places > 0 {
+            out.push(format!("{}: lifts over {} in {} place{}, to keep clear of it: the stock there is left uncut. Move the holding device, or cut the rest in another setup", who, self.with, self.places, if self.places == 1 { "" } else { "s" }));
+        }
+        let n = self.holes.len();
+        if n > 0 {
+            let done = match op.cycle {
+                _ if op.tool_kind == super::ToolKind::Tap => "tapped",
+                super::HoleCycle::Ream => "reamed",
+                super::HoleCycle::Bore => "bored",
+                _ => "drilled",
+            };
+            let tidy = |v: f64| super::num(if inch { v / 25.4 } else { v }).trim_end_matches('.').to_string();
+            let mut at: Vec<String> = self.holes.iter().take(4).map(|h| format!("X{} Y{}", tidy(h[0]), tidy(h[1]))).collect();
+            if n > 4 {
+                at.push(format!("{} more", n - 4));
+            }
+            out.push(format!("{}: {} hole{} not {}, at {}, to keep clear of {}. Move the holding device, or do {} in another setup", who, n, if n == 1 { " is" } else { "s are" }, done, at.join(", "), self.with, if n == 1 { "it" } else { "them" }));
+        }
+        out
+    }
+}
+
 /// Change a milling toolpath so that its cutter keeps clear of every holding device: where a path would
 /// pass through one, the path is parted there, and the tool lifts and travels over at the clearance
 /// height before it goes on. Holes under a device are not drilled. Says which devices were kept clear
-/// of, and in how many places each.
-pub fn avoid(plan: &mut super::Plan, op: &super::Op, job: &Job) -> Vec<(String, usize)> {
+/// of, and what is left uncut for it.
+pub fn avoid(plan: &mut super::Plan, op: &super::Op, job: &Job) -> Vec<Kept> {
     let zones = keep_out(job, op.diameter / 2.0);
     if zones.is_empty() {
         return Vec::new();
     }
-    let mut met: Vec<(String, usize)> = Vec::new();
-    let mut note = |name: &str, n: usize| match met.iter_mut().find(|m| m.0 == name) {
-        Some(m) => m.1 += n,
-        None => met.push((name.to_string(), n)),
+    let mut met: Vec<Kept> = Vec::new();
+    // (a hole left out, or with none a path parted)
+    let mut note = |name: &str, hole: Option<[f64; 2]>| {
+        let at = met.iter().position(|m| m.with == name).unwrap_or_else(|| {
+            met.push(Kept { with: name.to_string(), ..Default::default() });
+            met.len() - 1
+        });
+        match hole {
+            Some(h) => met[at].holes.push(h),
+            None => met[at].places += 1,
+        }
     };
     // which device a place on a path lies in, to say so
     let whose = |p: [f64; 2], z: f64| zones.iter().find(|b| z < b.3 && p[0] > b.1[0] - 1e-6 && p[0] < b.2[0] + 1e-6 && p[1] > b.1[1] - 1e-6 && p[1] < b.2[1] + 1e-6).map(|b| b.0.as_str());
@@ -193,7 +239,7 @@ pub fn avoid(plan: &mut super::Plan, op: &super::Op, job: &Job) -> Vec<(String, 
                         }
                     }
                     for name in here {
-                        note(name, 1);
+                        note(name, None);
                     }
                     for piece in pieces {
                         paths.push(super::Path2 { pts: piece, closed: false });
@@ -204,20 +250,13 @@ pub fn avoid(plan: &mut super::Plan, op: &super::Op, job: &Job) -> Vec<(String, 
             }
         }
         (plan.paths, plan.leads, plan.comp_leads) = (paths, leads, comps);
-        let before = plan.holes.len();
-        let mut under: Vec<&str> = Vec::new();
         plan.holes.retain(|h| match whose(*h, lowest) {
             Some(name) => {
-                under.push(name);
+                note(name, Some(*h));
                 false
             }
             None => true,
         });
-        if plan.holes.len() < before {
-            for name in under {
-                note(name, 1);
-            }
-        }
     }
     // ---- paths that rise and fall: only where they are lower than the device stands ----
     let tall: Vec<([f64; 2], [f64; 2], f64)> = zones.iter().map(|b| (b.1, b.2, b.3)).collect();
@@ -239,7 +278,7 @@ pub fn avoid(plan: &mut super::Plan, op: &super::Op, job: &Job) -> Vec<(String, 
                     }
                 }
                 for name in here {
-                    note(name, 1);
+                    note(name, None);
                 }
                 for piece in pieces {
                     paths3.push(piece);
@@ -346,6 +385,25 @@ pub struct Scan {
     pub skipped: Vec<String>,
     /// Collisions that were avoided: what was changed, in the post's own words.
     pub avoided: Vec<String>,
+}
+
+/// Whether what the machine's own check says (`rest`, a note without its "Machine: ") is among the hits: as it
+/// is, or as the same tool or holder running into the same thing, found by following the moves.
+pub fn machine_told(rest: &str, hits: &[Hit]) -> bool {
+    hits.iter().any(|h| match h.kind {
+        HitKind::Machine => h.with == rest,
+        _ => found_by_moves(rest, h),
+    })
+}
+
+fn found_by_moves(rest: &str, h: &Hit) -> bool {
+    let (part, what) = match h.kind {
+        HitKind::HolderInHolding => ("tool holder", h.with.as_str()),
+        HitKind::ToolInHolding => ("tool", h.with.as_str()),
+        HitKind::HolderInStock => ("tool holder", "the stock"),
+        _ => return false,
+    };
+    h.at.is_some() && rest.starts_with(&format!("with T{} ", h.tool)) && rest.contains(&format!(" the {} runs into {} on ", part, what))
 }
 
 /// The stock that is left, as heights seen from above.
@@ -715,6 +773,9 @@ pub fn scan_station(job: &Job, posted: &Posted, station: Option<(u8, u8)>) -> Sc
     if job.ops.iter().any(|o| o.enabled && o.flute_len <= 0.0) {
         scan.skipped.push("The shank, on toolpaths that do not give the tool's cutting length".into());
     }
+    // (one hit found by both checks is one hit: the one with its toolpath and its line is kept)
+    let moves: Vec<Hit> = scan.hits.iter().filter(|h| h.at.is_some()).cloned().collect();
+    scan.hits.retain(|h| h.kind != HitKind::Machine || !moves.iter().any(|m| found_by_moves(&h.with, m)));
     scan
 }
 
@@ -1917,6 +1978,63 @@ mod tests {
         assert_eq!(cuts(&with_subs.text).len(), once.len() * 3);
     }
 
+    /// A holder that runs into a clamp, with the machine's own check on as well: one hit, not two. What only
+    /// the machine's check can find is still found.
+    #[test]
+    fn a_holder_in_a_clamp_is_counted_once() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/samples/plate.dxf");
+        let (geometry, top) = crate::cam::read_file("dxf", &std::fs::read(file).unwrap()).unwrap();
+        let mut j = Job { geometry, top, ..Default::default() };
+        j.place();
+        j.ops = vec![Op { stickout: 25.0, holder_dia: 50.0, holder_len: 65.0, ..Op::new(OpKind::Contour) }];
+        j.clamps.push(Clamp { name: "Clamp 1".into(), at: [110.0, 14.2], size: [36.6, 18.8], height: 35.0, ..Default::default() });
+        j.machine.on = true;
+        j.machine.head_on = true;
+        let posted = post(&j);
+        let note = posted.notes.iter().find_map(|n| n.strip_prefix("Machine: ")).expect("the machine's check finds it too");
+        let found = scan(&j, &posted);
+        assert_eq!(found.hits.iter().map(|h| h.kind).collect::<Vec<_>>(), vec![HitKind::HolderInHolding], "{:?}", found.hits);
+        assert!(found.hits[0].toolpath == "Contour" && found.hits[0].line.is_some() && machine_told(note, &found.hits));
+        assert!(!machine_told(&note.replace("T1 ", "T11 "), &found.hits) && !machine_told(&note.replace("Clamp 1", "Clamp 12"), &found.hits));
+        // sticking out far enough it clears
+        j.ops[0].stickout = 45.0;
+        assert!(scan(&j, &post(&j)).hits.is_empty());
+        // a clamp so tall that the spindle nose meets it as well: that is another thing, and is counted
+        j.ops[0].stickout = 25.0;
+        j.clamps[0].height = 110.0;
+        let found = scan(&j, &post(&j));
+        assert!(found.hits.iter().any(|h| h.kind == HitKind::Machine && h.with.contains("the spindle nose runs into Clamp 1")), "{:?}", found.hits);
+        assert_eq!(found.hits.iter().filter(|h| h.says().contains("holder")).count(), 1, "{:?}", found.hits);
+    }
+
+    /// The sample plate with a clamp over its right-hand edge and just over the hole at X88 Y12.
+    #[test]
+    fn what_a_clamp_leaves_uncut_is_said_hole_by_hole() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/samples/plate.dxf");
+        let (geometry, top) = crate::cam::read_file("dxf", &std::fs::read(file).unwrap()).unwrap();
+        let mut j = Job { geometry, top, ..Default::default() };
+        j.place();
+        j.ops = vec![Op::new(OpKind::Contour), Op { tool: 2, diameter: 6.0, ..Op::new(OpKind::Drill) }];
+        assert!(post(&j).notes.is_empty(), "{:?}", post(&j).notes);
+        j.clamps.push(Clamp { name: "Clamp 1".into(), at: [79.936, 14.198], size: [36.602, 18.779], height: 20.0, ..Default::default() });
+        let posted = post(&j);
+        assert_eq!(posted.notes, vec![
+            "Not cut: Contour (1): lifts over Clamp 1 in 1 place, to keep clear of it: the stock there is left uncut. Move the holding device, or cut the rest in another setup".to_string(),
+            "Not cut: Drill (2): 1 hole is not drilled, at X88 Y12, to keep clear of Clamp 1. Move the holding device, or do it in another setup".to_string(),
+        ]);
+        assert!(!posted.text.contains("X88. Y12.") && posted.text.contains("X88. Y48."), "{}", posted.text);
+        assert_eq!(scan(&j, &posted).avoided.len(), 2);
+        // in inches the place is too; and every hole under one big clamp is counted, tapped ones as tapped
+        j.post.inch = true;
+        assert!(post(&j).notes[1].contains("at X3.4646 Y0.4724,"), "{:?}", post(&j).notes);
+        j.post.inch = false;
+        j.clamps[0] = Clamp { name: "Lid".into(), at: [5.0, 5.0], size: [90.0, 50.0], height: 20.0, ..Default::default() };
+        j.ops[1].tool_kind = crate::stock::ToolKind::Tap;
+        let posted = post(&j);
+        assert!(posted.notes.iter().any(|n| n.starts_with("Not cut: Drill (2): 4 holes are not tapped, at X12 Y12, ") && n.ends_with("or do them in another setup")), "{:?}", posted.notes);
+        assert!(posted.summary[1].is_none());
+    }
+
     #[test]
     fn what_is_in_the_way_at_one_station_stops_the_toolpath_at_all_of_them() {
         let (mut j, k) = on_three_nests();
@@ -1924,7 +2042,7 @@ mod tests {
         j.clamps.push(Clamp { name: "Strap".into(), at: [190.0, 20.0], size: [12.0, 20.0], height: 15.0, ..Default::default() });
         // with collisions avoided the cutter lifts over it, at every station alike: the parts stay the same
         let posted = post(&j);
-        assert!(posted.notes.iter().any(|n| n.starts_with("Contour: lifts over Strap (as it stands at station 2) in 1 place")), "{:#?}", posted.notes);
+        assert!(posted.notes.iter().any(|n| n.starts_with("Not cut: Contour (1): lifts over Strap (as it stands at station 2) in 1 place")), "{:#?}", posted.notes);
         assert_eq!(posted.text.matches("( CONTOUR )").count(), 3);
         assert!(!scan(&j, &posted).hits.iter().any(|h| h.kind == HitKind::ToolInHolding), "{:#?}", scan(&j, &posted).hits.iter().map(|h| h.says()).collect::<Vec<_>>());
         // not avoided, the toolpath is left out

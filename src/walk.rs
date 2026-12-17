@@ -1681,6 +1681,105 @@ mod tests {
         assert_eq!(says(&seen, "Drawing: ") + says(&seen, "Tools: "), 0, "{:?}", seen.said);
     }
 
+    /// With every button over the view that a mill job can have, the row goes on to a second line where it does not
+    /// fit: before 2026-12-16 it ran on behind the list of toolpaths and took the view with it, its key, its cube
+    /// and the timeline.
+    #[test]
+    fn the_view_stays_clear_of_the_list_of_toolpaths() {
+        use bicam::cam::{Clamp, Op, OpKind};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        for width in [2000.0, 1600.0, 1400.0, 1200.0, 1000.0] {
+            let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+            stage.width = width;
+            stage.app.walk_add_toolpath(Op { stickout: 45.0, holder_dia: 50.0, holder_len: 65.0, ..Op::new(OpKind::Contour) });
+            stage.app.walk_add_toolpath(Op { tool: 2, diameter: 6.0, tool_name: "6 mm drill".into(), ..Op::new(OpKind::Drill) });
+            stage.app.walk_change_job(|j| {
+                j.clamps = vec![Clamp { name: "Clamp 1".into(), at: [110.0, 14.2], size: [36.6, 18.8], height: 35.0, ..Default::default() }];
+                j.machine.on = true;
+                j.machine.head_on = true;
+            });
+            stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new("cam_op_win"), false));
+            let mut seen = stage.settle().unwrap();
+            if !seen.controls.iter().any(|c| c.name == "Tool colours") {
+                seen = click(&mut stage, &seen, "Solid");
+            }
+            let list = egui::containers::panel::PanelState::load(&stage.ctx, egui::Id::new("cam")).expect("the list of toolpaths").rect;
+            for name in ["Machine", "Tool colours", "Stock", "Tools (2)", "Follow Tool"] {
+                let c = seen.controls.iter().find(|c| c.name == name && c.rect.top() > 60.0).unwrap_or_else(|| panic!("{name} at {width}: {:?}", names(&seen)));
+                assert!(c.rect.right() <= list.left() + 0.5, "{name} at {width} wide: {:?}, and the list begins at {}", c.rect, list.left());
+            }
+            let view = stage.app.walk_view_rect().expect("the view");
+            assert!(view.right() <= list.left() + 0.5 && view.width() > 200.0, "the view at {width} wide: {view:?}, and the list begins at {}", list.left());
+            // ---- and with what opens over it: the solid model's settings, and the list of tools ----
+            seen = click(&mut stage, &seen, "Stock");
+            let view = stage.app.walk_view_rect().expect("the view");
+            assert!(view.right() <= list.left() + 0.5, "the view with Stock open at {width} wide: {view:?}, and the list begins at {}", list.left());
+            if !stage.app.walk_tools_open() {
+                click(&mut stage, &seen, "Tools (2)");
+            }
+            let view = stage.app.walk_view_rect().expect("the view");
+            assert!(stage.app.walk_tools_open() && view.right() <= list.left() + 0.5, "the view with the tools open at {width} wide: {view:?}, and the list begins at {}", list.left());
+        }
+        // ---- a lathe, with what kind of program it is at the end of the row ----
+        for width in [2000.0, 1400.0, 1000.0] {
+            let (mut stage, _) = started(Layout::Cam, &samples.join("citizen_m32_pin.nc"));
+            stage.width = width;
+            let seen = stage.settle().unwrap();
+            let list = egui::containers::panel::PanelState::load(&stage.ctx, egui::Id::new("cam")).expect("the list of toolpaths").rect;
+            let view = stage.app.walk_view_rect().expect("the view");
+            assert!(view.right() <= list.left() + 0.5, "the lathe's view at {width} wide: {view:?}, and the list begins at {}", list.left());
+            assert!(seen.said.iter().any(|t| t.starts_with("Lathe") || t.starts_with("Mill-turn")), "{:?}", seen.said);
+        }
+    }
+
+    /// A tool holder that runs into a clamp, found by the machine's check and by following the moves: one error on
+    /// the toolbar and in the report, and no note beside it saying the same.
+    #[test]
+    fn one_crash_is_one_error() {
+        use bicam::cam::{Clamp, Op, OpKind};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let says = |seen: &Seen, what: &str| seen.said.iter().filter(|t| t.contains(what)).count();
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_add_toolpath(Op { stickout: 25.0, holder_dia: 50.0, holder_len: 65.0, ..Op::new(OpKind::Contour) });
+        stage.app.walk_change_job(|j| {
+            j.clamps = vec![Clamp { name: "Clamp 1".into(), at: [110.0, 14.2], size: [36.6, 18.8], height: 35.0, ..Default::default() }];
+            j.machine.on = true;
+            j.machine.head_on = true;
+        });
+        let seen = stage.settle().unwrap();
+        assert!(seen.said.iter().any(|t| t == "1 error") && seen.said.iter().any(|t| t == "1 error, 0 warnings"), "{:?}", seen.said);
+        stage.app.walk_change_job(|j| j.ops[0].stickout = 45.0);
+        let seen = stage.settle().unwrap();
+        assert!(says(&seen, "No problems") >= 1, "{:?}", seen.said);
+    }
+
+    /// A clamp over the plate's edge and one of its holes: what is left uncut is said on each toolpath's own row
+    /// and counted on the toolbar, and goes when the clamp does. Only the toolpath it is so of is marked, though
+    /// another has the same name.
+    #[test]
+    fn what_a_clamp_leaves_uncut_is_a_warning() {
+        use bicam::cam::{Clamp, Op, OpKind};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let says = |seen: &Seen, what: &str| seen.said.iter().filter(|t| t.contains(what)).count();
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_add_toolpath(Op::new(OpKind::Contour));
+        stage.app.walk_add_toolpath(Op { tool: 2, diameter: 6.0, tool_name: "6 mm drill".into(), ..Op::new(OpKind::Drill) });
+        let (first, at) = { let j = stage.app.walk_job().unwrap(); let h = j.geometry.holes.iter().find(|h| h.at[0] < 50.0).unwrap(); (h.chain.unwrap(), h.at) };
+        assert!(at[0] < 50.0);
+        stage.app.walk_add_toolpath(Op { tool: 2, diameter: 6.0, tool_name: "6 mm drill".into(), chains: vec![first], ..Op::new(OpKind::Drill) });
+        let seen = stage.settle().unwrap();
+        assert!(says(&seen, "No problems") >= 1 && says(&seen, "Not cut: ") == 0, "{:?}", seen.said);
+        stage.app.walk_change_job(|j| j.clamps = vec![Clamp { name: "Clamp 1".into(), at: [79.936, 14.198], size: [36.602, 18.779], height: 20.0, ..Default::default() }]);
+        let seen = stage.settle().unwrap();
+        assert_eq!(says(&seen, "Not cut: Drill (2): 1 hole is not drilled, at X88 Y12, to keep clear of Clamp 1."), 1, "{:?}", seen.said);
+        assert_eq!(stage.app.walk_left_uncut(), vec![Some("STOCK LEFT UNCUT".to_string()), Some("1 HOLE IS NOT DRILLED".to_string()), None]);
+        assert!(says(&seen, "2 warnings") >= 1 && says(&seen, "No problems") == 0, "{:?}", seen.said);
+        stage.app.walk_change_job(|j| j.clamps.clear());
+        let seen = stage.settle().unwrap();
+        assert!(says(&seen, "No problems") >= 1 && says(&seen, "Not cut: ") == 0, "{:?}", seen.said);
+        assert_eq!(stage.app.walk_left_uncut(), vec![None, None, None]);
+    }
+
     /// In the CAM layout the viewer's list of tools is the job's: a size typed there goes to every toolpath with
     /// that tool number, to the program and to the picture, and a size changed in a toolpath shows there. In the
     /// Machinist layout it is the viewer's own, and changes nothing but the picture.

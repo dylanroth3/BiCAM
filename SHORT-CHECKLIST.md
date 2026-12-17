@@ -80,16 +80,23 @@ Skip 6 if you have no probe, and 7 if you have no tool setter.
       holes, went unsaid; BiCAM now warns of both. A drill typed
       in as 6 mm was still called 5 MM DRILL in the program; its name now
       follows its size.*
-- [ ] **10. Set the zero by clicking.** **Placement > Click a face or
+- [x] **10. Set the zero by clicking.** **Placement > Click a face or
       feature**, then click a hole. The zero mark moves to its centre.
-- [ ] **11. It stops a crash.** In **Holding devices**, add a clamp and drag
+      *Found 2026-12-16: the zero landed 0.0024 mm off the hole's centre in
+      X; it is now exactly on it.*
+- [x] **11. It stops a crash.** In **Holding devices**, add a clamp and drag
       it on to the contour's path. The clamp is avoided, or the toolpath is
       reported. The tool never goes through it in the program.
-- [ ] **12. The holder is watched.** Open **Machine** and tick **Check the
+      *Found 2026-12-16: with "Tools stay away by" at 0, the cutter
+      passes 0.05 mm from the clamp. The hole
+      beside the clamp is left undrilled, which BiCAM now warns of.*
+- [x] **12. The holder is watched.** Open **Machine** and tick **Check the
       job against this machine** and **Spindle head**. On the Contour set
       **Sticks out** 25, **Holder diameter** 50 and **Holder length** 65, and
       put a 35 mm high clamp close beside the path. A warning names the
       holder. Press **Play**: the head turns red there.
+      *Found 2026-12-16: the one hit was counted as two errors; it is now
+      one.*
 - [ ] **13. Your own part.** Do a real part of yours from drawing to
       **Save NC**. Read the program through. Would you run it?
 

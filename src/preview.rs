@@ -238,6 +238,8 @@ pub struct Preview {
     /// `PreviewResponse::tool_change`), so that the job, the program and the picture cannot disagree. `None`
     /// where the program is all there is to go by: the sizes set in the list are then the viewer's own.
     pub job_tools: Option<HashMap<u32, JobTool>>,
+    /// Where in the window the picture was last drawn.
+    pub(crate) drawn_in: Rect,
     /// The viewer's own sizes, bodies and library names, put aside while a job's tools are shown.
     own_tools: Option<(HashMap<u32, ToolShape>, HashMap<u32, ToolBody>, HashMap<u32, String>)>,
     /// Draw the tool itself at the simulated position.
@@ -424,6 +426,7 @@ impl Default for Preview {
             lib_pick: HashMap::new(),
             matched_rev: u64::MAX,
             job_tools: None,
+            drawn_in: Rect::NOTHING,
             own_tools: None,
             hide_playback: false,
             cad_grid: false,
@@ -2485,7 +2488,9 @@ impl Preview {
         if !self.cad_grid {
             self.viewer_bar(ui, a, rotary);
         } else {
-        ui.horizontal(|ui| {
+        // (on to a second line where it does not fit: a row that is too long would push the whole view out with it,
+        // in behind the panel beside it)
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (m, label, tip) in [
                 (ViewMode::Iso, "3D", "Rotatable 3D view"),
@@ -2554,6 +2559,10 @@ impl Preview {
                 }
             }
             if self.solid && (!a.stats.lathe || a.stats.live_tooling) {
+                // (the slider stays beside its name)
+                if ui.available_width() < 210.0 {
+                    ui.end_row();
+                }
                 ui.label("Smooth");
                 smooth_slider(ui, &mut self.smooth);
             }
@@ -2567,19 +2576,25 @@ impl Preview {
                 panel_button(ui, Panel::Rotary, "Rotary".into(), "How moves with rotary axes are drawn");
             }
             // what kind of program this is, at the far end
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let axes: Vec<&str> = ["A", "B", "C"].into_iter().zip(a.stats.rotary_used).filter(|(_, u)| *u).map(|(n, _)| n).collect();
-                let kind = if a.stats.lathe && a.stats.live_tooling {
-                    if a.stats.y_axis { "Mill-turn, C and Y".to_string() } else { "Mill-turn, C axis".to_string() }
-                } else if a.stats.lathe {
-                    if a.stats.sliding { "Lathe, sliding headstock (Z+ feeds the bar out)".to_string() } else { "Lathe".to_string() }
-                } else if rotary {
-                    format!("{}-axis ({}){}", 3 + axes.len(), axes.join(" "), if a.stats.tcp { ", TCP" } else { "" })
-                } else {
-                    String::new()
-                };
-                ui.weak(kind);
-            });
+            let axes: Vec<&str> = ["A", "B", "C"].into_iter().zip(a.stats.rotary_used).filter(|(_, u)| *u).map(|(n, _)| n).collect();
+            let kind = if a.stats.lathe && a.stats.live_tooling {
+                if a.stats.y_axis { "Mill-turn, C and Y".to_string() } else { "Mill-turn, C axis".to_string() }
+            } else if a.stats.lathe {
+                if a.stats.sliding { "Lathe, sliding headstock (Z+ feeds the bar out)".to_string() } else { "Lathe".to_string() }
+            } else if rotary {
+                format!("{}-axis ({}){}", 3 + axes.len(), axes.join(" "), if a.stats.tcp { ", TCP" } else { "" })
+            } else {
+                String::new()
+            };
+            if !kind.is_empty() {
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let wide = ui.fonts(|f| f.layout_no_wrap(kind.clone(), font, egui::Color32::WHITE).size().x);
+                // (no room for it at the end of this line: it has the next)
+                if ui.available_width() < wide + 8.0 {
+                    ui.end_row();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.weak(kind));
+            }
         });
         }
 
@@ -2657,9 +2672,9 @@ impl Preview {
                             }
                         });
                     });
-                    // room for the heading and nine tools before the table scrolls
+                    // room for the heading and nine tools before the table scrolls (and sideways where it is wider than the view)
                     let row_h = ui.spacing().interact_size.y + 4.0;
-                    egui::ScrollArea::vertical().max_height(row_h * 10.6).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::ScrollArea::both().max_height(row_h * 10.6).auto_shrink([false, true]).show(ui, |ui| {
                         egui::Grid::new("tools_panel").num_columns(11).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                             for head in ["Tool", "Description", "Library tool", "Size", "Type", "Tip angle", "Flute", "Stick-out", "In use", "", ""] {
                                 ui.weak(head);
@@ -3167,6 +3182,7 @@ impl Preview {
 
         // ---- canvas ----------------------------------------------------------
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        self.drawn_in = response.rect;
         let rect = response.rect;
         painter.rect_filled(rect, 4.0, col.bg);
         let painter = painter.with_clip_rect(rect);

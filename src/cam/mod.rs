@@ -544,6 +544,18 @@ impl Geometry {
         bounds_of(self.chains.iter().flat_map(|c| c.pts.iter().copied()).chain(self.holes.iter().map(|h| h.at)))
     }
 
+    /// The box round an outline. A circle's is the circle's own, about its true centre: the points it is drawn
+    /// with lie on it, but not one at each of its four sides, so a box round them is a few microns out.
+    pub fn box_round(&self, chain: usize) -> Option<([f64; 2], [f64; 2])> {
+        match self.holes.iter().find(|h| h.chain == Some(chain) && h.diameter > 0.0) {
+            Some(h) => {
+                let r = h.diameter / 2.0;
+                Some(([h.at[0] - r, h.at[1] - r], [h.at[0] + r, h.at[1] + r]))
+            }
+            None => self.chains.get(chain)?.bounds(),
+        }
+    }
+
     /// Whether an outline belongs to the part the setup in hand works on: any does, in a drawing of one
     /// part; in a drawing of several (see `Placement::only`), those whose middle is inside the part's box.
     pub fn owns(&self, chain: usize) -> bool {
@@ -6526,8 +6538,8 @@ pub fn post(job: &Job) -> Posted {
         let mut plan = plan_oriented(op, job, cut_so_far.as_ref());
         // ---- collisions avoided: where the cutter would meet what holds the stock, it lifts over it ----
         if job.collide.on && job.collide.avoid {
-            for (name, places) in collide::avoid(&mut plan, op, held) {
-                notes.push(format!("{}: lifts over {} in {} place{}, to keep clear of it: the stock there is left uncut", op.name, name, places, if places == 1 { "" } else { "s" }));
+            for kept in collide::avoid(&mut plan, op, held) {
+                notes.extend(kept.says(op, *index, job.post.inch));
             }
         }
         // what this toolpath cuts is gone for the ones after it
@@ -7609,6 +7621,36 @@ mod tests {
 }
 
 #[cfg(test)]
+mod zero_tests {
+    use super::*;
+
+    /// The zero put on the middle of a hole of the sample plate: its drilling is at X0 Y0 to the last figure.
+    #[test]
+    fn a_zero_on_a_hole_is_at_its_very_centre() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/samples/plate.dxf");
+        let (geometry, top) = read_file("dxf", &std::fs::read(file).unwrap()).unwrap();
+        for k in 0..geometry.holes.len() {
+            let mut j = Job { geometry: geometry.clone(), top, ..Default::default() };
+            j.place();
+            let (at, chain) = (j.geometry.holes[k].at, j.geometry.holes[k].chain.unwrap());
+            let (lo, hi) = j.geometry.box_round(chain).unwrap();
+            assert!((hi[0] - lo[0] - 6.0).abs() < 1e-9 && (hi[1] - lo[1] - 6.0).abs() < 1e-9, "{lo:?} {hi:?}");
+            let middle = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, j.top];
+            assert!((middle[0] - at[0]).abs() < 1e-9 && (middle[1] - at[1]).abs() < 1e-9);
+            j.zero_at(middle, true, false);
+            j.place();
+            j.ops = vec![Op { diameter: 6.0, ..Op::new(OpKind::Drill) }];
+            let text = post(&j).text;
+            assert!(text.lines().any(|l| l.contains("X0. Y0.")) && !text.contains("0.0024"), "{text}");
+        }
+        // an outline that is no circle has the box round its points
+        let mut g = Geometry::default();
+        let r = g.add_rect([1.0, 2.0], [30.0, 10.0], 0.0);
+        assert_eq!(g.box_round(r), Some(([1.0, 2.0], [31.0, 12.0])));
+    }
+}
+
+#[cfg(test)]
 mod tool_tests {
     use super::*;
     use crate::stock::{LibraryTool, ToolKind};
@@ -7969,7 +8011,7 @@ mod setup_tests {
         j.clamps[0].at = [60.0, 30.0];
         let lifted = post(&j);
         assert_eq!(lifted.notes.len(), 1, "{:?}", lifted.notes);
-        assert!(lifted.notes[0].starts_with("Contour: lifts over Back clamp in 1 place, to keep clear of it"), "{}", lifted.notes[0]);
+        assert!(lifted.notes[0].starts_with("Not cut: Contour (1): lifts over Back clamp in 1 place, to keep clear of it"), "{}", lifted.notes[0]);
         assert!(lifted.text.contains("( CONTOUR )") && lifted.summary[0].is_some_and(|s| s.0 > 50.0), "{:?}", lifted.summary);
         // (no cutting move passes within the cutter's radius of the clamp, and no move at all passes through it below its top)
         let lines = crate::gcode::parse::parse_program(&lifted.text);

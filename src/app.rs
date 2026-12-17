@@ -428,6 +428,19 @@ fn change_job_tool(job: &mut bicam::cam::Job, t: u32, change: &crate::preview::T
     }
 }
 
+/// What the post says a toolpath leaves uncut to keep clear of a holding device, in short for its row: the
+/// toolpath by its name and its place in the list.
+fn left_uncut(notes: &[String], name: &str, k: usize) -> Option<String> {
+    notes.iter().filter(|n| n.contains("to keep clear of")).find_map(|n| {
+        // (a lathe, a wire or a torch says it in its own words)
+        if n.starts_with(&format!("{}: ", name)) {
+            return Some("PART LEFT UNCUT".to_string());
+        }
+        let rest = n.strip_prefix(&format!("Not cut: {} ({}): ", name, k + 1))?;
+        Some(if rest.starts_with("lifts over") { "STOCK LEFT UNCUT".to_string() } else { rest.split(", at ").next().unwrap_or(rest).to_uppercase() })
+    })
+}
+
 /// What of a job's toolpaths does not agree with the drawing, or with each other's tools, as notes for the job.
 fn against_drawing(job: &bicam::cam::Job) -> impl Iterator<Item = String> {
     let tools = bicam::cam::drawing::shared_numbers(job).into_iter().map(|n| format!("Tools: {}", n));
@@ -789,21 +802,25 @@ impl Doc {
         }
         // ---- what the CAM job has to say goes into the same report as what the checker found in the program:
         // collisions as errors, toolpaths in the wrong order as warnings, the rest as notes ----
-        const FROM_JOB: [&str; 5] = ["Collision: ", "Order: ", "Drawing: ", "Tools: ", "Job: "];
+        const FROM_JOB: [&str; 6] = ["Collision: ", "Order: ", "Not cut: ", "Drawing: ", "Tools: ", "Job: "];
         let said: Vec<bicam::gcode::Diagnostic> = match &self.cam {
             Some(c) => {
                 let mut out = Vec::new();
                 for h in &c.scan.hits {
                     out.push(bicam::gcode::Diagnostic { line: h.line.unwrap_or(0), start: 0, end: if h.line.is_some() { usize::MAX } else { 0 }, severity: Severity::Error, message: format!("Collision: {}", h.says()) });
                 }
-                for n in &c.notes {
+                // (what the machine's check found and is an error above is not said again as a note)
+                for n in c.notes.iter().filter(|n| !n.strip_prefix("Machine: ").is_some_and(|rest| bicam::cam::collide::machine_told(rest, &c.scan.hits))) {
                     let (severity, message) = if n.starts_with("Order: ") {
                         // (a tool fetched twice is a saving to be had, not a fault)
                         (if n.contains("save the tool changes") { Severity::Info } else { Severity::Warning }, n.clone())
                     } else if n.starts_with("Drawing: ") || n.starts_with("Tools: ") {
                         // (a toolpath that does not cut what is drawn, or one tool number for two tools)
                         (Severity::Warning, n.clone())
-                    } else if n.contains("left out") || n.contains("would hit") || n.contains("cannot") || n.contains("not in the program") {
+                    } else if n.starts_with("Not cut: ") {
+                        // (a hole or some stock left for a holding device that is in the way)
+                        (Severity::Warning, n.clone())
+                    } else if n.contains("to keep clear of") || n.contains("left out") || n.contains("would hit") || n.contains("cannot") || n.contains("not in the program") {
                         (Severity::Warning, format!("Job: {}", n))
                     } else {
                         (Severity::Info, format!("Job: {}", n))
@@ -6346,6 +6363,24 @@ impl App {
         }
     }
 
+    /// Where in the window the viewer's picture was last drawn.
+    pub(crate) fn walk_view_rect(&self) -> Option<egui::Rect> {
+        self.docs.get(self.active).map(|d| d.preview.drawn_in)
+    }
+
+    /// What each toolpath's row says is left uncut.
+    pub(crate) fn walk_left_uncut(&self) -> Vec<Option<String>> {
+        let Some(c) = self.docs.get(self.active).and_then(|d| d.cam.as_ref()) else { return Vec::new() };
+        c.job.ops.iter().enumerate().map(|(k, o)| left_uncut(&c.notes, &o.name, k)).collect()
+    }
+
+    /// Change the job as its windows would.
+    pub(crate) fn walk_change_job(&mut self, change: impl FnOnce(&mut bicam::cam::Job)) {
+        if let Some(c) = self.docs.get_mut(self.active).and_then(|d| d.cam.as_mut()) {
+            change(&mut c.job);
+        }
+    }
+
     /// The size and kind the viewer draws and cuts with for a tool number.
     pub(crate) fn walk_drawn_tool(&self, t: u32) -> Option<bicam::stock::ToolShape> {
         self.docs.get(self.active).map(|d| d.preview.tool_for(t))
@@ -6987,16 +7022,7 @@ impl App {
                             let edge = m.outline_of(&tris).into_iter().map(|l| l.into_iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect()).collect();
                             m.bounds_of(&tris).map(|b| (b, true, edge))
                         }
-                        _ => r.clicked_wire.and_then(|k| c.job.geometry.chains.get(k)).and_then(|ch| {
-                            let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-                            for p in &ch.pts {
-                                for k in 0..2 {
-                                    lo[k] = lo[k].min(p[k]);
-                                    hi[k] = hi[k].max(p[k]);
-                                }
-                            }
-                            (lo[0] <= hi[0]).then_some((([lo[0], lo[1], c.job.top], [hi[0], hi[1], c.job.top]), false, Vec::new()))
-                        }),
+                        _ => r.clicked_wire.and_then(|k| c.job.geometry.box_round(k)).map(|(lo, hi)| (([lo[0], lo[1], c.job.top], [hi[0], hi[1], c.job.top]), false, Vec::new())),
                     };
                     if let Some(((lo, hi), face, edge)) = hit {
                         let (xy, z) = (c.zero_sets != 2, c.zero_sets != 1);
@@ -8498,11 +8524,11 @@ impl App {
                             }
                         }); }
                     let n_clamps = state.job.clamps.len();
-                    { let branch_says: String = if n_clamps == 0 { "none".to_string() } else { format!("{}", n_clamps) }; let branch_title: &str = "Holding devices"; tree_branch(ui, "cam_clamps", 22.0, Glyph::Clamp, branch_title, &branch_says, "What holds the stock: clamps and vises. The tool is never sent into one: a toolpath that would hit a holding device is left out of the program until it is put right.", |ui| {
+                    { let branch_says: String = if n_clamps == 0 { "none".to_string() } else { format!("{}", n_clamps) }; let branch_title: &str = "Holding devices"; tree_branch(ui, "cam_clamps", 22.0, Glyph::Clamp, branch_title, &branch_says, "What holds the stock: clamps and vises. A cutter that would hit one is lifted over it, or with Avoid collisions unticked its toolpath is left out of the program. A holder or a spindle head that would hit one is only reported, as a collision: the program still has those moves in it, so put it right before you run it.", |ui| {
                             // ---- how far the tool keeps away from all of them ----
                             ui.horizontal(|ui| {
                                 param_label(ui, "Tools stay away by");
-                                ui.add(egui::DragValue::new(&mut state.job.hold_clear).range(0.0..=100.0).speed(0.1).max_decimals(2).suffix(" mm")).on_hover_text("How far the cutter keeps from every holding device, to the side and above. A toolpath that would come nearer than this is left out of the program. 0: it may pass as close as you like, but not touch. A fixture plate the stock sits on is the one exception from above: a cut right through the stock may come down to its surface");
+                                ui.add(egui::DragValue::new(&mut state.job.hold_clear).range(0.0..=100.0).speed(0.1).max_decimals(2).suffix(" mm")).on_hover_text("How far the cutter keeps from every holding device, to the side and above. A cutter that would come nearer than this is lifted over, or with Avoid collisions unticked its toolpath is left out of the program. 0: it may pass as close as you like, but not touch. A fixture plate the stock sits on is the one exception from above: a cut right through the stock may come down to its surface");
                             });
                             ui.add_space(4.0);
                             // ---- the three kinds of holding device, each on a tab of its own ----
@@ -8901,12 +8927,15 @@ impl App {
                             let blocked: Option<String> = state.notes.iter().find_map(|n| n.strip_prefix(&format!("{}: left out of the program, because the tool would ", op.name)).map(|rest| { let what = rest.split(". Move").next().unwrap_or(""); what.strip_prefix("run into ").or_else(|| what.split_once(" mm of ").map(|w| w.1)).unwrap_or(what).to_string() }));
                             // (a toolpath that is posted but has a collision in it: red, with how many)
                             let collides = state.scan.hits.iter().filter(|h| h.toolpath == op.name && h.at.is_some()).count();
+                            // (something of it left uncut, to keep clear of what holds the part)
+                            let uncut = left_uncut(&state.notes, &op.name, k);
                             let (dot, toolpath) = match summary {
                                 Some(_) if collides > 0 => (egui::Color32::from_rgb(232, 72, 72), format!("{} COLLISION{}: see Collisions", collides, if collides == 1 { "" } else { "S" })),
                                 // (its tool's number is also another tool's: the machine would cut with the wrong one)
                                 Some(_) if state.notes.iter().any(|n| n.starts_with(&format!("Tools: T{} is ", op.tool)) && n.contains(&format!("{} ({})", op.name, k + 1))) => (ui.visuals().warn_fg_color, format!("T{} IS TWO TOOLS: see below the list", op.tool)),
                                 // (posted, but not cutting what is drawn: amber, with the reason under the list)
                                 Some(_) if state.notes.iter().any(|n| n.strip_prefix("Drawing: ").is_some_and(|n| n.starts_with(&format!("{} ({}) ", op.name, k + 1)))) => (ui.visuals().warn_fg_color, "NOT AS DRAWN: see below the list".to_string()),
+                                _ if op.enabled && uncut.is_some() => (ui.visuals().warn_fg_color, format!("{}: see below the list", uncut.unwrap_or_default())),
                                 Some((mm, lines)) if mm >= 1000.0 => (TREE_GOOD, format!("{:.2} m of cut, {} lines", mm / 1000.0, lines)),
                                 Some((mm, lines)) => (TREE_GOOD, format!("{:.0} mm of cut, {} lines", mm, lines)),
                                 None if !op.enabled => (weak, "left out of the program".to_string()),
@@ -12100,7 +12129,7 @@ fn tree_help(ui: &mut egui::Ui) {
             step(ui, "4", &|p, r| {
                 p.circle_filled(r.center() - egui::vec2(5.0, 0.0), 3.5, TREE_GOOD);
                 p.circle_filled(r.center() + egui::vec2(5.0, 0.0), 3.5, ui_warn());
-            }, "Green dot: it cuts. Amber: nothing to cut yet. Grey: left out. Red: it would hit a holding device, so it is not in the program.");
+            }, "Green dot: it cuts. Amber: nothing to cut yet, or not all as it should be: its row says what. Grey: left out. Red: it would hit a holding device, so it is not in the program.");
         });
     }
     if shown != before {

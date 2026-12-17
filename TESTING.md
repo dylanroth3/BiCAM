@@ -735,6 +735,7 @@ through before running one: the changes of station above all.
 - [ ] **The tool's name follows its size:** type 6 as the Drill's Diameter instead of choosing a tool. The tool should now be called 6 mm drill, on its row and in the program's tool list. A name of your own with no size in it should stay as it is.
 - [ ] **One number, two tools:** with a Contour and a Pocket both on T1, type 8 as the Contour's Diameter. Both rows should turn amber with "T1 IS TWO TOOLS", and a line beginning "Tools: T1 is 2 different tools" should name both. Give the Contour T3: it goes.
 - [ ] **The list of tools over the view is the job's:** in the CAM layout, click Tools over the view and type 8 as T1's Size. Every toolpath on T1 should become 8 mm, with the name following, and the Solid picture should agree. Undo takes it back, in the list too. Choose a Library tool there: every toolpath on that number takes it.
+- [ ] **What a clamp leaves uncut:** in the same job, add a clamp under Holding devices and drag it over the edge and one of the holes. The Contour's row should say STOCK LEFT UNCUT and the Drill's 1 HOLE IS NOT DRILLED, both amber; lines beginning "Not cut:" under the list should say where the hole is; and the toolbar should count 2 warnings. Drag the clamp away: they go.
 - [ ] **No false alarms:** open some jobs of your own. Note any toolpath that is right and is still said not to be as drawn.
 
 ## 0j. The recreated job's box, made shorter (new 2026-12-15)

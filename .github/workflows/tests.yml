@@ -1,0 +1,50 @@
+# Runs BiCAM's tests on GitHub whenever something is pushed, a pull request is opened or changed, or the
+# button on the Actions page is pressed. A release's tag (v0.2.0) is tested too: see "Making a release" in
+# packaging/README.md. It only tests: it builds no package and publishes nothing.
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# (a newer push to the same branch takes the place of a run still going)
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Newest stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      # (what was built last time, so that only what has changed is built again)
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+
+      - name: Tests
+        run: cargo test --release --locked
+
+      # every control in the window found and clicked, with no window (src/walk.rs)
+      - name: Walk-through of the window
+        run: cargo test --release --locked --features walk --bin bicam walk

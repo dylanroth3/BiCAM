@@ -57,19 +57,31 @@ BiCAM looks for its newest release on GitHub and replaces itself with it (see
 1. Put the new version number in `Cargo.toml` (`version = "0.2.0"`). A copy
    only takes a release whose number is higher than its own.
 2. Build both packages, as above.
-3. Tag the commit `v0.2.0` and publish a GitHub release for that tag, with
-   these files from `dist/` attached under the names they were built with:
+3. Commit, tag the commit `v0.2.0`, and push both. GitHub then runs the tests
+   on the tag (`.github/workflows/tests.yml`).
+
+   ```bash
+   git tag v0.2.0
+   git push origin main v0.2.0
+   ```
+
+4. Wait for a green tick beside **v0.2.0** on the repository's Actions page. If
+   the tests fail, do not publish: fix it and use the next version number.
+   Nothing stops a release being published with the tests failing, so this
+   step is yours to keep.
+5. Publish a GitHub release for that tag, with these files from `dist/`
+   attached under the names they were built with:
    - `BiCAM-0.2.0-x86_64.AppImage` (taken by copies running as an AppImage)
    - `bicam-0.2.0-windows-x86_64.exe` (taken by copies running on Windows)
    - `BiCAM-0.2.0-windows-x86_64.zip` (for people; no copy fetches it)
 
    ```bash
-   gh release create v0.2.0 dist/BiCAM-0.2.0-x86_64.AppImage dist/bicam-0.2.0-windows-x86_64.exe dist/BiCAM-0.2.0-windows-x86_64.zip --title "BiCAM 0.2.0" --notes "What changed"
+   gh release create v0.2.0 --verify-tag dist/BiCAM-0.2.0-x86_64.AppImage dist/bicam-0.2.0-windows-x86_64.exe dist/BiCAM-0.2.0-windows-x86_64.zip --title "BiCAM 0.2.0" --notes "What changed"
    ```
 
    The notes are shown in Help > Check for updates. Drafts and pre-releases
    are not offered to anyone.
-4. Try it from a copy of the release before: `--as-version` makes a copy look
+6. Try it from a copy of the release before: `--as-version` makes a copy look
    as if it were an older one.
 
    ```bash
@@ -79,4 +91,5 @@ BiCAM looks for its newest release on GitHub and replaces itself with it (see
 
 Every copy that is set to install updates by itself takes the release the next
 time it starts, so what is published reaches people's machines without their
-doing anything: build it from a clean tree and run the tests first.
+doing anything: build it from a clean tree, and only publish what the tests
+have passed.

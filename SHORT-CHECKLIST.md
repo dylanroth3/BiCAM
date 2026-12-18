@@ -110,13 +110,25 @@ Skip 6 if you have no probe, and 7 if you have no tool setter.
 - [x] **14. Open the sample.** `samples/citizen_m32_pin.nc`. The toolbar says
       **No problems**, there are 14 toolpaths, and the view shows a stepped
       pin 80 mm long.
-- [x] **15. Post it again.** Press **Post from the job**. The program still
+      *Rechecked 2026-12-17: still right. Found: the status bar named how
+      the text is read ("Fanuc / Haas lathe") where the job's post belongs,
+      and the playback left the three dwells out of its time (23.9 s
+      against 25.4 s). Both are fixed.*
+- [x] **15. Post it again.** Press **Post from the job** (over the list of
+      toolpaths, or at the head of the Machine window). The program still
       has `$1`, `$2` and `$3`, and the hand-over to the back spindle is still
       in it.
-- [ ] **16. Put a code right.** Under **Machine**, open **The words of this
-      post** and change a code you found wrong in part A. The program changes
-      to match. Leave **Checked against the machine's manual** unticked until
+- [x] **16. Put a code right.** After check 15 (the program only follows
+      the job once **Post from the job** is pressed), under **Machine**, open
+      **The words of this post** and change a code you found wrong in part A.
+      The program changes to match. Leave **Checked against the machine's manual** unticked until
       all of part A is done.
+      *Tried 2026-12-17 before pressing Post from the job: the program kept
+      the old code and nothing said why. BiCAM now says so in the Recreated
+      box and in the Machine window, which has a Post from the job button
+      of its own, the other one being under that window and not found.
+      Tried again with that button: the program became the job's own (260
+      lines) and had `M51` wherever it had `M52`. Passed.*
 - [ ] **17. A program of yours.** Open one that runs on the Citizen in the
       Machinist layout, with **Solid** on. The part looks right, the right
       way round, and any warning it gives is true. Note every false one.

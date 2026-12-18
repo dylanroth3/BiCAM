@@ -434,6 +434,15 @@ fn change_job_tool(job: &mut bicam::cam::Job, t: u32, change: &crate::preview::T
 
 /// What the post says a toolpath leaves uncut to keep clear of a holding device, in short for its row: the
 /// toolpath by its name and its place in the list.
+/// (Before it: the post a job's program is written by, by name; none for a machine that has no choice of one.)
+fn post_named(job: &bicam::cam::Job) -> Option<String> {
+    match (&job.turn, &job.wire, &job.torch) {
+        (Some(t), _, _) => Some(bicam::cam::turn::Wording::MAKES[t.wording.make()].to_string()),
+        (None, None, None) => Some(job.post.control.name().to_string()),
+        _ => None,
+    }
+}
+
 fn left_uncut(notes: &[String], name: &str, k: usize) -> Option<String> {
     notes.iter().filter(|n| n.contains("to keep clear of")).find_map(|n| {
         // (a lathe, a wire or a torch says it in its own words)
@@ -575,6 +584,15 @@ impl Default for DrawState {
 }
 
 impl CamState {
+    /// A job made again from a program that was opened, and changed since: the program in the tab is no
+    /// longer what the job would post, and stays as it was opened until Post from the job is pressed.
+    fn changed_since(&self) -> bool {
+        match (self.from_program, self.opened.get(self.job.active).copied().flatten(), self.posted) {
+            (true, Some(opened), Some(now)) => opened != now,
+            _ => false,
+        }
+    }
+
     /// Turns the job into one for another machine, putting away what was set up for the one it is leaving and
     /// bringing back what was set up for the one it is going to, if it has been on it before. Says whether
     /// anything changed (the machine it is on already changes nothing).
@@ -3531,7 +3549,13 @@ impl App {
                 }
             }
             dot(ui);
-            ui.label(self.settings.dialect.name());
+            // In the CAM layout what matters is the post the job's program is written by. The name of how the
+            // text is read, which is a setting of the window, would pass for it there: "Fanuc / Haas lathe"
+            // under a job posted for a Citizen.
+            match doc.cam.as_deref().filter(|_| self.settings.layout == Layout::Cam).and_then(|c| post_named(&c.job)) {
+                Some(post) => ui.label(format!("Post: {post}")).on_hover_text("The post this job's program is written by: Post in the list of toolpaths, or Machine on a lathe"),
+                None => ui.label(self.settings.dialect.name()),
+            };
             if let Some(units) = &units {
                 dot(ui);
                 // amber when the program does not say, or says one thing and looks like the other
@@ -6543,6 +6567,30 @@ impl App {
         self.docs[self.active].preview.tool_on_screen()
     }
 
+    /// The program in front, worked out from its moves and not from the viewer: how long it runs, when each of
+    /// its waits (a dwell) begins and how long it lasts, and when its longest move begins and how long that takes.
+    pub(crate) fn walk_timeline(&self) -> (f64, Vec<(f64, f64)>, (f64, f64)) {
+        let Some(doc) = self.docs.get(self.active) else { return Default::default() };
+        let a = &doc.analysis;
+        let (mut t, mut waits, mut longest) = (0.0, Vec::new(), (0.0, 0.0));
+        for (k, s) in a.segments.iter().enumerate() {
+            for w in a.stats.waits.iter().filter(|w| w.0 == k) {
+                waits.push((t, w.1));
+                t += w.1;
+            }
+            if s.time > longest.1 {
+                longest = (t, s.time);
+            }
+            t += s.time;
+        }
+        // (and those after the last move)
+        for w in a.stats.waits.iter().filter(|w| w.0 >= a.segments.len()) {
+            waits.push((t, w.1));
+            t += w.1;
+        }
+        (a.stats.time, waits, longest)
+    }
+
     /// The simulation of the program in front moved to this many seconds in.
     pub(crate) fn walk_sim_to(&mut self, seconds: f64) {
         if let Some(doc) = self.docs.get_mut(self.active) {
@@ -7559,15 +7607,21 @@ impl App {
                 }
             }
             // (what the job is now: its toolpaths in their order, and what holds the stock)
+            // (and the words its program would be written in: a code changed is a job changed, though no
+            // toolpath is. Before 2026-12-17 it was not, and nothing said why the program kept the old code)
             let key = hash_str(&format!(
-                "{}|{}|{}|{:?}",
+                "{}|{}|{}|{:?}|{}",
                 active,
                 match &cam.job.turn {
                     Some(t) => serde_json::to_string(&t.ops).unwrap_or_default(),
                     None => serde_json::to_string(&cam.job.ops).unwrap_or_default(),
                 },
                 format!("{:?}", cam.job.clamps),
-                (cam.job.hold_clear, cam.job.collide, cam.job.stations_by, cam.job.stations_order)
+                (cam.job.hold_clear, cam.job.collide, cam.job.stations_by, cam.job.stations_order),
+                match &cam.job.turn {
+                    Some(t) => format!("{:?}", t.wording),
+                    None => format!("{:?}{:?}", cam.job.post, cam.job.post_edit),
+                }
             ));
             if cam.posted == Some(key) || ctx.input(|i| i.pointer.any_down()) {
                 return;
@@ -7910,9 +7964,13 @@ impl App {
                 format!("{}, {} outline{}, {} hole{}", size, closed, if closed == 1 { "" } else { "s" }, g.holes.len(), if g.holes.len() == 1 { "" } else { "s" })
             };
             let ctx = ui.ctx().clone();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("cam_waits_for_post"), state.from_program));
+            // (the same button at the head of the window the post is chosen in, pressed last time round)
+            let post_now = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("cam_post_now"))).unwrap_or(false);
             if state.from_program {
                 // (Some(true): post from the job from here on; Some(false): let the job go)
-                match recreated_box(ui, &state.recreate_notes, state.job.ops.len(), "model") {
+                let pressed = recreated_box(ui, &state.recreate_notes, state.job.ops.len(), "model", state.changed_since());
+                match if post_now { Some(true) } else { pressed } {
                     Some(true) => {
                         state.from_program = false;
                         state.posted = None;
@@ -12016,6 +12074,18 @@ fn tree_branch(ui: &mut egui::Ui, key: &'static str, indent: f32, glyph: Glyph, 
             ui.horizontal_wrapped(|ui| {
                 ui.weak(help);
             });
+            // (where the words of the program are chosen, of a job made again from a program: said at the head of
+            // the window, which stays put, since the codes are a long way down it)
+            if matches!(key, "cam_post" | "turn_lathe" | "turn_support") && ctx.data(|d| d.get_temp::<bool>(egui::Id::new("cam_waits_for_post")).unwrap_or(false)) {
+                // (with the button for it beside the words: the one over the list of toolpaths is under this window
+                // as often as not. Before 2026-12-17 it was the only one, and was not found)
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(RichText::new(WAITS_WORDS).small().color(TREE_WARN)).wrap());
+                    if ui.small_button("Post from the job").on_hover_text("Write the program afresh from this job, in place of the one that was opened, and keep it up to date as you change the job. Save the original under another name first if you want to keep it").clicked() {
+                        ctx.data_mut(|d| d.insert_temp(egui::Id::new("cam_post_now"), true));
+                    }
+                });
+            }
             ui.separator();
             let high = ui.available_height();
             egui::ScrollArea::both().auto_shrink(false).max_height(high).show(ui, body);
@@ -12285,7 +12355,12 @@ fn offset_band(ui: &mut egui::Ui, wcs: u32, says: &str, tip: &str) {
 /// whatever there is to set or was not made again, and what can be done with the job. How the program was
 /// read (the stock, the machine, what stands for what) is behind Notes, shut to begin with. Gives back what
 /// was pressed: Some(true) for Post from the job, Some(false) for Forget this job.
-fn recreated_box(ui: &mut egui::Ui, notes: &[String], count: usize, shape: &str) -> Option<bool> {
+/// (Before it: what is said of a recreated job that is no longer what its program says, and what is said where
+/// the words of the program are chosen, since choosing them there changes nothing in the program as it stands.)
+const WAITS_CHANGED: &str = "The job has been changed since. The program is still as it was opened: press Post from the job to have it written from the job.";
+const WAITS_WORDS: &str = "The program in this tab is still the one that was opened. Nothing changed here is written into it until you press Post from the job.";
+
+fn recreated_box(ui: &mut egui::Ui, notes: &[String], count: usize, shape: &str, changed: bool) -> Option<bool> {
     let id = egui::Id::new("cam_recreated_notes");
     let mut shown = ui.ctx().data_mut(|d| d.get_persisted::<bool>(id).unwrap_or(false));
     let before = shown;
@@ -12304,6 +12379,10 @@ fn recreated_box(ui: &mut egui::Ui, notes: &[String], count: usize, shape: &str)
             }
         });
         ui.add(egui::Label::new(format!("{} toolpath{} and the {} were made from this program. The program itself is unchanged.", count, if count == 1 { "" } else { "s" }, if shape == "profile" { "part's profile" } else { shape })).wrap());
+        // (a job changed since is not what the program says: said here, where the button for it is)
+        if changed {
+            ui.add(egui::Label::new(RichText::new(WAITS_CHANGED).small().color(TREE_WARN)).wrap());
+        }
         // (what there is to set, or what was not made again, is always in view)
         for note in &look {
             ui.add(egui::Label::new(RichText::new(format!("- {}", note)).small().color(TREE_WARN)).wrap());
@@ -12659,6 +12738,10 @@ impl App {
         Self::file_row(ui, state);
         let model_info = state.model_info.clone();
         let has_model = state.job.source.as_ref().unwrap_or(&state.job.geometry).model.is_some();
+        let changed_since = state.changed_since();
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("cam_waits_for_post"), state.from_program));
+        // (the same button at the head of the Machine window, pressed last time round)
+        let post_now = ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new("cam_post_now"))).unwrap_or(false);
         let Some(t) = state.job.turn.as_mut() else { return };
         state.sel = state.sel.min(t.ops.len().saturating_sub(1));
         let (sel, count) = (state.sel, t.ops.len());
@@ -12714,7 +12797,8 @@ impl App {
             ui.spacing_mut().item_spacing.y = 3.0;
             if state.from_program {
                 // (Some(true): post from the job from here on; Some(false): let the job go)
-                match recreated_box(ui, &state.recreate_notes, count, "profile") {
+                let pressed = recreated_box(ui, &state.recreate_notes, count, "profile", changed_since);
+                match if post_now { Some(true) } else { pressed } {
                     Some(true) => {
                         state.from_program = false;
                         state.posted = None;

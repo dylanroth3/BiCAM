@@ -695,13 +695,17 @@ mod tests {
 
     /// Turn the wheel until the control with this name is on screen, then click it.
     fn find_and_click(stage: &mut Stage, seen: Seen, name: &str) -> Seen {
-        let mut seen = seen;
+        let (mut seen, mut was) = (seen, f32::NAN);
         for _ in 0..60 {
             let Some(c) = seen.controls.iter().filter(|c| c.name == name).max_by(|a, b| a.rect.top().total_cmp(&b.rect.top())) else { panic!("no “{name}” in the window") };
             let y = c.rect.center().y;
-            if (150.0..880.0).contains(&y) {
+            // (the head of a branch's window, which does not scroll, comes as far down as 380 when it has a line
+            // to say that the program waits to be posted: a thing higher than that may be under the head, where
+            // it cannot be clicked, unless it is as far down as it will come and so at the top of what scrolls)
+            if (400.0..880.0).contains(&y) || (y == was && y > 30.0) {
                 return click(stage, &seen, name);
             }
+            was = y;
             // (over whatever it is in: the tree, or the window a branch of it opens)
             let over = egui::pos2(c.rect.center().x, 500.0);
             stage.frame(vec![egui::Event::PointerMoved(over)]).unwrap();
@@ -780,7 +784,7 @@ mod tests {
             let (mut seen, mut was) = (seen, f32::NAN);
             for _ in 0..60 {
                 let at = seen.controls.iter().find(|c| c.name == "Post for" && c.role == accesskit::Role::ComboBox).map(|c| c.rect.center()).expect("the list of posts");
-                if (150.0..880.0).contains(&at.y) || (at.y == was && at.y > 30.0) {
+                if (400.0..880.0).contains(&at.y) || (at.y == was && at.y > 30.0) {
                     return press(stage, at);
                 }
                 was = at.y;
@@ -2350,5 +2354,183 @@ mod tests {
         stage.settle().unwrap();
         let back = job(&stage).stations();
         assert!(back.len() == 4 && (0..4).all(|n| near(back[n], across[n])), "{:?}", back);
+    }
+
+    /// The playback under the viewer runs for as long as the program does: the times it stands still (a dwell) are
+    /// on its timeline, and the tool stands where it is through each. Before 2026-12-17 it counted the moves alone,
+    /// and a program with three half-second dwells read 25.4 s on the toolbar and 23.9 s under the view. And the
+    /// status bar of the CAM layout names the post the job's program is written by, not how the text is read.
+    #[test]
+    fn the_playback_counts_the_waits_and_the_status_bar_names_the_job_s_post() {
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let says = |seen: &Seen, what: &str| seen.said.iter().any(|t| t == what);
+        let mut stage = Stage::new(Layout::Cam, &samples.join("citizen_m32_pin.nc"));
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        // ---- the post, by name: the one Machine in the list gives ----
+        assert!(says(&seen, "Post: Citizen Cincom M32 (type V)") && !says(&seen, "Fanuc / Haas lathe"), "{:?}", seen.said);
+        // ---- one time, on the toolbar and under the view ----
+        let (total, waits, longest) = stage.app.walk_timeline();
+        assert!(waits.len() == 3 && waits.iter().all(|w| (w.1 - 0.5).abs() < 1e-9) && (total - 25.4).abs() < 0.06, "{total} {waits:?}");
+        assert!(says(&seen, "25.4s") && says(&seen, "0.0s / 25.4s"), "{:?}", seen.said);
+        // ---- through a wait the tool stands still; through a move it moves ----
+        let mut tool_at = |seconds: f64| {
+            stage.app.walk_sim_to(seconds);
+            stage.frame(Vec::new()).unwrap();
+            stage.frame(Vec::new()).unwrap();
+            stage.app.walk_tool_on_screen().expect("a run under way")
+        };
+        for (begins, lasts) in &waits {
+            let (a, b) = (tool_at(begins + lasts * 0.1), tool_at(begins + lasts * 0.9));
+            assert!((a - b).length() < 0.01, "the tool moved through the wait at {begins}: {a:?} {b:?}");
+        }
+        let (a, b) = (tool_at(longest.0 + longest.1 * 0.2), tool_at(longest.0 + longest.1 * 0.8));
+        assert!((a - b).length() > 2.0, "the tool stood still through a move {longest:?}: {a:?} {b:?}");
+        // (and the last moment of the program is the end of the timeline)
+        let _ = tool_at(total - 0.01);
+
+        // ---- the Machinist layout has no job to post: there the bar says how the text is read ----
+        let mut stage = Stage::new(Layout::Machinist, &samples.join("citizen_m32_pin.nc"));
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        assert!(says(&seen, "Fanuc / Haas lathe") && !seen.said.iter().any(|t| t.starts_with("Post: ")), "{:?}", seen.said);
+        // ---- and a mill job says its control ----
+        let mut stage = Stage::new(Layout::Cam, &samples.join("avoid_example.bicam"));
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        assert!(says(&seen, "Post: Fanuc / Haas"), "{:?}", seen.said);
+    }
+
+    /// A job made again from a program leaves the program as it was opened until Post from the job is pressed, and
+    /// says so where it is changed: in the box the button is in, once the job is no longer what the program says, and
+    /// where the words of the post are chosen. Before 2026-12-17 a code changed there changed nothing to be seen and
+    /// nothing said why: the note of it was among the checks, and a changed code did not count as a change at all.
+    #[test]
+    fn a_recreated_job_says_that_its_program_waits_to_be_posted() {
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let says = |seen: &Seen, what: &str| seen.said.iter().any(|t| t.starts_with(what));
+        let count = |stage: &Stage, word: &str| stage.app.walk_text().matches(word).count();
+        let (changed, words) = ("The job has been changed since. The program is still as it was opened", "The program in this tab is still the one that was opened.");
+        let mut stage = Stage::new(Layout::Cam, &samples.join("citizen_m32_pin.nc"));
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        assert!(!says(&seen, changed), "as it was opened, nothing has changed: {:?}", seen.said);
+        assert_eq!((count(&stage, "M52"), count(&stage, "M51")), (10, 0));
+        // ---- a code changed: the program is as it was, and the box says what to press ----
+        stage.app.walk_change_job(|j| j.turn.as_mut().unwrap().wording.coolant[0] = "M51".into());
+        for _ in 0..6 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        assert!(says(&seen, changed), "{:?}", seen.said);
+        assert_eq!((count(&stage, "M52"), count(&stage, "M51")), (10, 0), "the program that was opened is kept");
+        // ---- where the words are chosen says so too ----
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "turn_lathe")), true));
+        for _ in 0..4 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        assert!(says(&seen, words), "{:?}", seen.said);
+        // ---- changed back, it is as it was opened again ----
+        stage.app.walk_change_job(|j| j.turn.as_mut().unwrap().wording.coolant[0] = "M52".into());
+        for _ in 0..6 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        assert!(!says(&seen, changed) && says(&seen, words), "{:?}", seen.said);
+        // ---- posted from the job, the program is the job's: neither is said, and a code changed is changed in it ----
+        click(&mut stage, &seen, "Post from the job");
+        for _ in 0..6 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        assert!(!says(&seen, changed) && !says(&seen, words), "{:?}", seen.said);
+        let had = count(&stage, "M52");
+        assert!(had > 0 && count(&stage, "M51") == 0);
+        stage.app.walk_change_job(|j| j.turn.as_mut().unwrap().wording.coolant[0] = "M51".into());
+        for _ in 0..6 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        stage.settle().unwrap();
+        assert_eq!((count(&stage, "M52"), count(&stage, "M51")), (0, had));
+    }
+
+    /// A code typed into the words of the post, as it is typed in the window: before Post from the job the program
+    /// that was opened is kept and the job has the new code; pressed after, the program is written with it. And
+    /// typed after Post from the job, the program follows at once.
+    #[test]
+    fn a_code_typed_into_the_words_of_the_post_reaches_the_program() {
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let count = |stage: &Stage, word: &str| stage.app.walk_text().matches(word).count();
+        let job_says = |stage: &Stage| stage.app.walk_job().and_then(|j| j.turn.as_ref()).map(|t| t.wording.coolant[0].clone()).expect("a lathe job");
+        let field = |seen: &Seen| seen.controls.iter().find(|c| c.name == "Coolant on" && c.role == accesskit::Role::TextInput).map(|c| c.rect).expect("the field for the coolant's code");
+        // (the field is brought clear of the head of the window, clicked at its end, and a figure typed after M52)
+        let type_a_9 = |stage: &mut Stage| -> Seen {
+            stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "turn_lathe")), true));
+            for _ in 0..4 {
+                stage.frame(Vec::new()).unwrap();
+            }
+            let seen = stage.settle().unwrap();
+            let mut seen = find_and_click(stage, seen, "The words of this post");
+            for _ in 0..40 {
+                let at = field(&seen).center();
+                if (420.0..860.0).contains(&at.y) {
+                    break;
+                }
+                stage.frame(vec![egui::Event::PointerMoved(egui::pos2(at.x, 600.0))]).unwrap();
+                stage.frame(vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, (600.0 - at.y).clamp(-200.0, 200.0)), modifiers: egui::Modifiers::default() }]).unwrap();
+                seen = stage.settle().unwrap();
+            }
+            press(stage, field(&seen).right_center() - egui::vec2(8.0, 0.0));
+            stage.frame(vec![egui::Event::Text("9".into())]).unwrap();
+            for _ in 0..6 {
+                stage.frame(Vec::new()).unwrap();
+            }
+            stage.settle().unwrap()
+        };
+        let open = || {
+            let mut stage = Stage::new(Layout::Cam, &samples.join("citizen_m32_pin.nc"));
+            for _ in 0..8 {
+                stage.frame(Vec::new()).unwrap();
+            }
+            let seen = stage.settle().unwrap();
+            (stage, seen)
+        };
+        // ---- typed first, posted after ----
+        let (mut stage, _) = open();
+        let seen = type_a_9(&mut stage);
+        assert_eq!((job_says(&stage).as_str(), count(&stage, "M52"), count(&stage, "M529")), ("M529", 10, 0), "the job has it, the program that was opened is kept");
+        // (the button for it is at the head of the window the code was typed in, as well as over the toolpaths,
+        // where that window may be lying over it: this is the one pressed)
+        // (the list of toolpaths is down the right of the screen, from 1150 across; the window is to the left of it)
+        let buttons: Vec<egui::Pos2> = seen.controls.iter().filter(|c| c.name == "Post from the job").map(|c| c.rect.center()).collect();
+        assert!(buttons.len() == 2 && buttons.iter().filter(|b| b.x < 1150.0).count() == 1, "{buttons:?}");
+        let at = *buttons.iter().find(|b| b.x < 1150.0).unwrap();
+        press(&mut stage, at);
+        for _ in 0..6 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        assert!(count(&stage, "M529") > 0 && count(&stage, "M529") == count(&stage, "M52"), "posted, every one is the code typed: {} of {}", count(&stage, "M529"), count(&stage, "M52"));
+        assert!(!seen.controls.iter().any(|c| c.name == "Post from the job"), "and both buttons are gone, with the box and the line");
+        // ---- posted first, typed after ----
+        let (mut stage, seen) = open();
+        click(&mut stage, &seen, "Post from the job");
+        for _ in 0..6 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        stage.settle().unwrap();
+        let had = count(&stage, "M52");
+        assert!(had > 0 && count(&stage, "M529") == 0);
+        type_a_9(&mut stage);
+        assert_eq!((job_says(&stage).as_str(), count(&stage, "M529")), ("M529", had), "the program follows the job at once");
     }
 }

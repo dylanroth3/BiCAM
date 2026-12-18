@@ -751,6 +751,9 @@ impl<'a> Lathe<'a> {
             self.time += secs;
             self.out.stats.time += secs;
             self.out.stats.dwell_time += secs;
+            if secs > 0.0 {
+                self.out.stats.waits.push((self.out.segments.len(), secs));
+            }
             return;
         }
         if g(28.0) || g(30.0) || g(53.0) {

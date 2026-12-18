@@ -153,6 +153,10 @@ pub struct Preview {
     /// Cumulative segment weights, rebuilt when the analysis changes.
     cum: Vec<f64>,
     cum_rev: u64,
+    /// For each move: when it begins, and how long the move itself takes (a wait after it is not in this).
+    moving: Vec<(f64, f64)>,
+    /// For each move of the program, the piece of the drawn path it begins at (see `build_display`).
+    disp_at: Vec<usize>,
     /// Stretches of the timeline cut by one tool: (tool, start, end) in seconds.
     tool_spans: Vec<(u32, f64, f64)>,
     /// 0..1, how fine the solid model is.
@@ -378,6 +382,8 @@ impl Default for Preview {
             follow: true,
             cum: Vec::new(),
             cum_rev: u64::MAX,
+            moving: Vec::new(),
+            disp_at: Vec::new(),
             tool_spans: Vec::new(),
             smooth: 0.15,
             sim_pos: None,
@@ -1911,27 +1917,58 @@ impl Preview {
         self.fit_zoom = self.zoom;
     }
 
-    fn rebuild_cum(&mut self, segs: &[Segment], rev: u64) {
+    /// The program's timeline: when each move begins and how long it takes, and when it and whatever wait
+    /// follows it are over. `waits` are the times the program stands still (a dwell, a pallet exchange): how
+    /// many moves had been made when each began, and for how long. They are part of the run time, so they
+    /// are part of the timeline: the tool stands where it is until one is over.
+    fn rebuild_cum(&mut self, segs: &[Segment], rev: u64, waits: &[(usize, f64)]) {
         if self.cum_rev == rev && self.cum.len() == segs.len() {
             return;
         }
         self.cum_rev = rev;
         self.cum.clear();
         self.cum.reserve(segs.len());
+        self.moving.clear();
+        self.moving.reserve(segs.len());
         self.tool_spans.clear();
         self.pallet_marks.clear();
         let mut t = 0.0;
-        for s in segs {
+        let mut next_wait = 0;
+        for (k, s) in segs.iter().enumerate() {
+            // (a wait before this move is the end of the one before it: before the first, the start of it)
+            let mut held = 0.0;
+            while next_wait < waits.len() && waits[next_wait].0 <= k {
+                held += waits[next_wait].1.max(0.0);
+                next_wait += 1;
+            }
+            if let Some(end) = self.cum.last_mut() {
+                *end += held;
+            }
+            if let Some(span) = self.tool_spans.last_mut().filter(|_| k > 0) {
+                span.2 += held;
+            }
+            t += held;
             let start = t;
             if self.pallet_marks.last().map_or(true, |m| m.1 != s.pallet) {
                 self.pallet_marks.push((start, s.pallet));
             }
             // moves with no usable feed still need to take *some* time to animate
-            t += if s.time > 0.0 { s.time } else { s.length() / 1000.0 * 60.0 + 1e-6 };
+            let takes = if s.time > 0.0 { s.time } else { s.length() / 1000.0 * 60.0 + 1e-6 };
+            t += takes;
+            self.moving.push((start, takes));
             self.cum.push(t);
             match self.tool_spans.last_mut() {
                 Some(span) if span.0 == s.tool => span.2 = t,
                 _ => self.tool_spans.push((s.tool, start, t)),
+            }
+        }
+        // (and those after the last move)
+        let after: f64 = waits[next_wait..].iter().map(|w| w.1.max(0.0)).sum();
+        if let (Some(end), true) = (self.cum.last_mut(), after > 0.0) {
+            *end += after;
+            t += after;
+            if let Some(span) = self.tool_spans.last_mut() {
+                span.2 = t;
             }
         }
         self.sim_t = self.sim_t.min(t);
@@ -1951,12 +1988,14 @@ impl Preview {
         }
         self.disp_key = key;
         self.disp.clear();
+        self.disp_at.clear();
         let pv = self.pivot;
         let carry = |p: V3, r: [f64; 3]| -> V3 {
             let q = rot_apply(r, [p[0] - pv[0], p[1] - pv[1], p[2] - pv[2]]);
             [q[0] + pv[0], q[1] + pv[1], q[2] + pv[2]]
         };
         for s in &a.segments {
+            self.disp_at.push(self.disp.len());
             let (r0, r1) = (s.rot_from.map(f64::from), s.rot_to.map(f64::from));
             let swing = (0..3).map(|i| (r1[i] - r0[i]).abs()).fold(0.0, f64::max);
             let n = ((swing / 3.0).ceil() as usize).clamp(1, 240);
@@ -2429,7 +2468,10 @@ impl Preview {
                 [0.0, 0.0, 1.0]
             }
         };
-        self.rebuild_cum(segs, rev);
+        // (a program carried onto a turning part is drawn in more pieces than it has moves: each wait is put
+        // where the piece its move begins at is)
+        let waits: Vec<(usize, f64)> = if wrap { a.stats.waits.iter().map(|w| (self.disp_at.get(w.0).copied().unwrap_or(disp.len()), w.1)).collect() } else { a.stats.waits.clone() };
+        self.rebuild_cum(segs, rev, &waits);
         let mut resp = PreviewResponse { tool_change: None, clicked_line: None, clicked_wire: None, hover_at: None, clicked_at: None, clicked_face: None, clicked_point: None, clicked_fixture: None, clamp_drag: None, clicked_edge: None, sim_line: None, open_library: false, restate_pallets: None };
         // tools the program describes that are in the library take their measurements from it
         self.take_job_tools(library);
@@ -3175,9 +3217,9 @@ impl Preview {
         // index of the segment being executed, and progress within it
         let (sim_idx, sim_frac) = if sim_active {
             let i = self.cum.partition_point(|c| *c < self.sim_t).min(segs.len() - 1);
-            let start = if i == 0 { 0.0 } else { self.cum[i - 1] };
-            let span = (self.cum[i] - start).max(1e-12);
-            (i, ((self.sim_t - start) / span).clamp(0.0, 1.0))
+            // (through a wait the tool stands at the end of the move before it)
+            let (start, takes) = self.moving.get(i).copied().unwrap_or((if i == 0 { 0.0 } else { self.cum[i - 1] }, 1e-12));
+            (i, ((self.sim_t - start) / takes.max(1e-12)).clamp(0.0, 1.0))
         } else {
             (segs.len(), 0.0)
         };

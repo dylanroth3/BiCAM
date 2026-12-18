@@ -107,6 +107,9 @@ pub struct Stats {
     pub feed_len: f64,
     pub time: f64,
     pub dwell_time: f64,
+    /// Every wait the program makes with nothing moving (a dwell, a pallet exchange): how many moves had
+    /// been made when it began, and how long it lasts in seconds.
+    pub waits: Vec<(usize, f64)>,
     pub tools: Vec<u32>,
     pub tool_changes: usize,
     pub feed_range: Option<(f64, f64)>,
@@ -385,6 +388,9 @@ impl<'a> Machine<'a> {
         self.time += secs;
         self.out.stats.time += secs;
         self.out.stats.dwell_time += secs;
+        if secs > 0.0 {
+            self.out.stats.waits.push((self.out.segments.len(), secs));
+        }
     }
 
     fn check_feed_move(&mut self) {
@@ -845,6 +851,7 @@ impl<'a> Machine<'a> {
             self.time += PALLET_CHANGE_SECS;
             self.out.stats.time += PALLET_CHANGE_SECS;
             self.out.stats.dwell_time += PALLET_CHANGE_SECS;
+            self.out.stats.waits.push((self.out.segments.len(), PALLET_CHANGE_SECS));
         }
         if m(2.0) || (m(30.0) && !printer) {
             self.ended = true;

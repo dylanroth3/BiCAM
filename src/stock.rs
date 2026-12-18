@@ -832,6 +832,10 @@ pub struct VoxelStock {
     /// swept again when a cut goes deeper.
     turned_outer: Vec<f32>,
     turned_inner: Vec<f32>,
+    /// For a bar along X whose part has been handed to the sub-spindle: the first slice that is there, and
+    /// whether that has happened (see [`LatheStock::first`]).
+    first: usize,
+    handed: bool,
 }
 
 /// Never part of the stock (outside a round bar, for instance).
@@ -867,7 +871,7 @@ impl VoxelStock {
                 }
             }
         }
-        Self { n, cell, origin: min, by: vec![0; v.len()], paint: 0, v, rapid_hits: 0, holder_hits: 0, removed: 0, turned_outer: vec![f32::MAX; n[0]], turned_inner: vec![0.0; n[0]] }
+        Self { n, cell, origin: min, by: vec![0; v.len()], paint: 0, v, rapid_hits: 0, holder_hits: 0, removed: 0, turned_outer: vec![f32::MAX; n[0]], turned_inner: vec![0.0; n[0]], first: 0, handed: false }
     }
 
     pub fn at(&self, i: usize, j: usize, k: usize) -> u8 {
@@ -967,6 +971,51 @@ impl VoxelStock {
     /// work spins, so the tool clears a whole ring. `from` and `to` are the
     /// tool tip as (radius, x).
     pub fn turn(&mut self, from: (f64, f64), to: (f64, f64), how: LatheCut, rapid: bool) {
+        self.turn_at(from, to, how, rapid, None)
+    }
+
+    /// The part goes to the sub-spindle with its back face at this X (see [`LatheStock::hand_over`]): the
+    /// bar behind the cut that parted them, or behind the back face, is no longer there.
+    pub fn hand_over(&mut self, back_face: f64) {
+        if self.handed {
+            return;
+        }
+        self.handed = true;
+        let (nx, ny, nz) = (self.n[0], self.n[1], self.n[2]);
+        let slice = |x: f64| ((x - self.origin[0]) / self.cell).floor();
+        let (lo, hi) = (slice(back_face - PARTED_NEAR), slice(back_face + PARTED_NEAR));
+        if hi < 0.0 || lo >= nx as f64 {
+            return;
+        }
+        let (lo, hi) = (lo.max(0.0) as usize, (hi as usize).min(nx - 1));
+        let parted = (lo..=hi).rev().find(|&i| self.turned_outer[i] <= self.turned_inner[i].max(PARTED_WITHIN));
+        let first = match parted {
+            Some(i) => i + 1,
+            None => slice(back_face + 1e-9).clamp(0.0, nx as f64) as usize,
+        };
+        self.first = first.max(self.first).min(nx);
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..self.first {
+                    let idx = (k * ny + j) * nx + i;
+                    // (what was cut there is no longer counted either: it is not part of what is left)
+                    if self.v[idx] == CUT {
+                        self.removed -= 1;
+                    }
+                    self.v[idx] = EMPTY;
+                }
+            }
+        }
+    }
+
+    /// A turning cut, saying where the part is: `back` is the X of its back face when it is at the
+    /// sub-spindle, where the tool comes from behind it (see [`LatheStock::cut_at`]).
+    pub fn turn_at(&mut self, from: (f64, f64), to: (f64, f64), how: LatheCut, rapid: bool, back: Option<f64>) {
+        if let Some(back_face) = back {
+            self.hand_over(back_face);
+        }
+        let behind = back.is_some();
+        let first = self.first;
         let dist = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
         let steps = ((dist / (self.cell * 0.5)).ceil() as usize).clamp(1, 20_000);
         let (nx, ny, nz) = (self.n[0], self.n[1], self.n[2]);
@@ -976,23 +1025,24 @@ impl VoxelStock {
             let r = (from.0 + (to.0 - from.0) * t).abs();
             let x = from.1 + (to.1 - from.1) * t;
             // which slices this cut reaches, and whether it clears outside or inside the radius
+            let reaching = |reach: f64| if behind { (x - reach, x - 1e-9) } else { (x, x + reach) };
             let (x_a, x_b, radius, outside) = match how {
-                LatheCut::Outside { reach } => (x, x + reach, r, true),
-                LatheCut::Inside { reach } => (x, x + reach, r, false),
+                LatheCut::Outside { reach } => (reaching(reach).0, reaching(reach).1, r, true),
+                LatheCut::Inside { reach } => (reaching(reach).0, reaching(reach).1, r, false),
                 LatheCut::Hole { radius } => {
                     if r >= radius * 0.5 {
                         continue; // off centre a drill is only being positioned
                     }
-                    (x, self.origin[0] + nx as f64 * self.cell, radius, false)
+                    if behind { (self.origin[0], x - 1e-9, radius, false) } else { (x, self.origin[0] + nx as f64 * self.cell, radius, false) }
                 }
             };
             let lo = ((x_a - self.origin[0]) / self.cell).floor();
             let hi = ((x_b - self.origin[0]) / self.cell).floor();
-            if hi < 0.0 || lo >= nx as f64 {
+            if hi < first as f64 || lo >= nx as f64 {
                 continue;
             }
             let r2 = radius * radius;
-            for i in lo.max(0.0) as usize..=(hi as usize).min(nx - 1) {
+            for i in (lo.max(0.0) as usize).max(first)..=(hi as usize).min(nx - 1) {
                 let deeper = if outside { (radius as f32) < self.turned_outer[i] - 1e-6 } else { (radius as f32) > self.turned_inner[i] + 1e-6 };
                 if !deeper {
                     continue;
@@ -1123,7 +1173,17 @@ pub struct LatheStock {
     /// The mark written by the cuts that follow.
     pub paint: u8,
     pub rapid_hits: usize,
+    /// The first disc that is there. All of them, until the part is cut off and handed to the sub-spindle:
+    /// from then on the bar behind the part is somewhere else, and only the part is left to cut or to hit.
+    pub first: usize,
+    /// Whether the part has been handed over.
+    pub handed: bool,
 }
+
+/// How near the centre line a bar has to be turned for it to count as cut through, mm of radius.
+const PARTED_WITHIN: f32 = 1.0;
+/// How far from the back face the cut that parted the bar is looked for, mm.
+const PARTED_NEAR: f64 = 12.0;
 
 impl LatheStock {
     pub fn new(z_min: f64, z_max: f64, radius: f64, resolution: usize) -> Self {
@@ -1140,6 +1200,8 @@ impl LatheStock {
             paint: 0,
             inner: vec![0.0; nz],
             rapid_hits: 0,
+            first: 0,
+            handed: false,
         }
     }
 
@@ -1156,7 +1218,8 @@ impl LatheStock {
     /// Material removed so far, mm^3.
     pub fn removed_volume(&self) -> f64 {
         let full = std::f64::consts::PI * self.radius * self.radius * self.cell;
-        (0..self.nz)
+        // (of the discs that are there: the bar a part was handed over from is not cut away, it is elsewhere)
+        (self.first..self.nz)
             .map(|i| {
                 let (ro, ri) = (self.outer[i] as f64, (self.inner[i] as f64).min(self.outer[i] as f64));
                 full - std::f64::consts::PI * (ro * ro - ri * ri) * self.cell
@@ -1164,26 +1227,72 @@ impl LatheStock {
             .sum()
     }
 
-    /// Sweep the tool tip from `from` to `to`, each given as (radius, z).
+    /// The part goes to the sub-spindle, held by its front, with its back face at this Z: the bar it was
+    /// cut from stays where it was, which is no longer in front of the tools. Everything behind the cut that
+    /// parted them is taken away, without counting as cut; where no such cut is found near the back face,
+    /// everything behind the back face.
+    pub fn hand_over(&mut self, back_face: f64) {
+        if self.handed {
+            return;
+        }
+        self.handed = true;
+        let disc = |z: f64| ((z - self.z0) / self.cell).floor();
+        let (lo, hi) = (disc(back_face - PARTED_NEAR), disc(back_face + PARTED_NEAR));
+        if hi < 0.0 || lo >= self.nz as f64 {
+            return;
+        }
+        let (lo, hi) = (lo.max(0.0) as usize, (hi as usize).min(self.nz - 1));
+        let parted = (lo..=hi).rev().find(|&i| self.outer[i] <= self.inner[i].max(PARTED_WITHIN));
+        let first = match parted {
+            Some(i) => i + 1,
+            None => disc(back_face + 1e-9).clamp(0.0, self.nz as f64) as usize,
+        };
+        self.first = first.max(self.first).min(self.nz);
+        for i in 0..self.first {
+            self.outer[i] = 0.0;
+            self.inner[i] = 0.0;
+        }
+    }
+
+    /// Sweep the tool tip from `from` to `to`, each given as (radius, z), at the main spindle.
     pub fn cut(&mut self, from: (f64, f64), to: (f64, f64), how: LatheCut, rapid: bool) {
+        self.cut_at(from, to, how, rapid, None)
+    }
+
+    /// The same, saying where the part is: `back` is the Z of its back face when it is at the sub-spindle,
+    /// held by its front, with the tool working on its back. There the tool comes from behind the part: a
+    /// turning tool's body lies behind its tip and not in front of it, and a drill opens its hole from the
+    /// back face inwards and not from the front face. Before 2026-12-17 every move was cut as at the main
+    /// spindle: a drill in the back of a part bored it through to the front, and the tools drawing back
+    /// behind the part were counted as rapid moves through the bar it had been cut from.
+    pub fn cut_at(&mut self, from: (f64, f64), to: (f64, f64), how: LatheCut, rapid: bool, back: Option<f64>) {
+        if let Some(back_face) = back {
+            self.hand_over(back_face);
+        }
+        let behind = back.is_some();
         let dist = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
         let steps = ((dist / (self.cell * 0.5)).ceil() as usize).clamp(1, 20_000);
         let mut hit = false;
-        let cells = |z_a: f64, z_b: f64, nz: usize, z0: f64, cell: f64| -> Option<(usize, usize)> {
+        let first = self.first;
+        // (the discs from one Z to another, of those that are there)
+        let cells = move |z_a: f64, z_b: f64, nz: usize, z0: f64, cell: f64| -> Option<(usize, usize)> {
             let lo = ((z_a - z0) / cell).floor();
             let hi = ((z_b - z0) / cell).floor();
-            if hi < 0.0 || lo >= nz as f64 {
+            if hi < first as f64 || lo >= nz as f64 {
                 return None;
             }
-            Some((lo.max(0.0) as usize, (hi as usize).min(nz - 1)))
+            Some(((lo.max(0.0) as usize).max(first), (hi as usize).min(nz - 1)))
         };
+        // (which side of its tip a tool reaches to: in front of it, or behind it at the sub-spindle)
+        let reaching = |z: f64, reach: f64| if behind { (z - reach, z - 1e-9) } else { (z, z + reach) };
         for s in 0..=steps {
             let t = s as f64 / steps as f64;
             let r = (from.0 + (to.0 - from.0) * t).abs();
             let z = from.1 + (to.1 - from.1) * t;
             match how {
                 LatheCut::Outside { reach } => {
-                    if let Some((a, b)) = cells(z, z + reach, self.nz, self.z0, self.cell) {
+                    let (z_a, z_b) = reaching(z, reach);
+                    if let Some((a, b)) = cells(z_a, z_b, self.nz, self.z0, self.cell) {
                         for i in a..=b {
                             if (r as f32) < self.outer[i] - 1e-6 {
                                 // only counts if there was material there to take
@@ -1195,7 +1304,8 @@ impl LatheStock {
                     }
                 }
                 LatheCut::Inside { reach } => {
-                    if let Some((a, b)) = cells(z, z + reach, self.nz, self.z0, self.cell) {
+                    let (z_a, z_b) = reaching(z, reach);
+                    if let Some((a, b)) = cells(z_a, z_b, self.nz, self.z0, self.cell) {
                         for i in a..=b {
                             if (r as f32) > self.inner[i] + 1e-6 {
                                 hit |= self.outer[i] > self.inner[i];
@@ -1208,7 +1318,9 @@ impl LatheStock {
                 LatheCut::Hole { radius } => {
                     // off the centre line a drill is only being positioned
                     if r < radius * 0.5 {
-                        if let Some((a, b)) = cells(z, self.z0 + self.nz as f64 * self.cell, self.nz, self.z0, self.cell) {
+                        // (from the face it went in at, as far as its point: the front face, or the back)
+                        let (z_a, z_b) = if behind { (self.z0, z - 1e-9) } else { (z, self.z0 + self.nz as f64 * self.cell) };
+                        if let Some((a, b)) = cells(z_a, z_b, self.nz, self.z0, self.cell) {
                             for i in a..=b {
                                 if (radius as f32) > self.inner[i] + 1e-6 {
                                     hit |= self.outer[i] > self.inner[i];
@@ -1802,6 +1914,38 @@ pub fn resized_name(name: &str, old: f64, new: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A part at the sub-spindle is cut from behind: a drill opens its hole from the back face, the bar the part
+    /// was cut from is no longer there to run into, and a rapid move into the part itself is still a crash.
+    #[test]
+    fn a_part_at_the_sub_spindle_is_cut_from_behind() {
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4;
+        let mut s = LatheStock::new(-100.0, 0.0, 10.0, 1000);
+        // (cut off 60 along with a blade 3 wide, which leaves the back face at -60.05)
+        s.cut((12.0, -63.05), (0.0, -63.05), LatheCut::Outside { reach: 3.0 }, false);
+        let before = s.removed_volume();
+        let back = Some(-60.05);
+        // ---- a 4 mm drill 6 deep in the back ----
+        s.cut_at((0.0, -62.0), (0.0, -54.05), LatheCut::Hole { radius: 2.0 }, false, back);
+        assert!(s.handed && s.rapid_hits == 0);
+        assert!(near(s.at(-57.0), (10.0, 2.0)) && near(s.at(-53.0), (10.0, 0.0)) && near(s.at(-10.0), (10.0, 0.0)), "{:?} {:?} {:?}", s.at(-57.0), s.at(-53.0), s.at(-10.0));
+        // (the bar behind the part is gone, and is not counted as cut away: only the hole is new)
+        assert!(near(s.at(-70.0), (0.0, 0.0)) && near(s.at(-95.0), (0.0, 0.0)));
+        let hole = std::f64::consts::PI * 4.0 * 6.0;
+        let slot = std::f64::consts::PI * 100.0 * 3.0;
+        assert!((before - slot).abs() < 40.0 && (s.removed_volume() - hole).abs() < 3.0, "{before} {}", s.removed_volume());
+        // ---- a tool drawn back behind the part runs into nothing; one sent into the part does ----
+        s.cut_at((3.0, -60.5), (3.0, -75.0), LatheCut::Outside { reach: 3.0 }, true, back);
+        assert_eq!(s.rapid_hits, 0);
+        s.cut_at((3.0, -61.0), (3.0, -58.0), LatheCut::Outside { reach: 3.0 }, true, back);
+        assert_eq!(s.rapid_hits, 1);
+        // (and it cut what is behind its tip, not what is in front of it)
+        assert!(near(s.at(-59.0), (3.0, 2.0)) && near(s.at(-57.5), (10.0, 2.0)), "{:?} {:?}", s.at(-59.0), s.at(-57.5));
+        // ---- at the main spindle the same drill goes in from the front face, as it always did ----
+        let mut f = LatheStock::new(-100.0, 0.0, 10.0, 1000);
+        f.cut((0.0, 1.0), (0.0, -6.05), LatheCut::Hole { radius: 2.0 }, false);
+        assert!(!f.handed && near(f.at(-3.0), (10.0, 2.0)) && near(f.at(-50.0), (10.0, 0.0)) && near(f.at(-99.0), (10.0, 0.0)));
+    }
 
     #[test]
     fn a_tools_name_follows_its_size() {

@@ -2533,4 +2533,25 @@ mod tests {
         type_a_9(&mut stage);
         assert_eq!((job_says(&stage).as_str(), count(&stage, "M529")), ("M529", had), "the program follows the job at once");
     }
+
+    /// The solid of a program that hands its part to the back spindle says nothing of rapid moves cutting into
+    /// the bar: the tools at the back draw away behind the part, where there is nothing. Before 2026-12-17 it
+    /// said three did, on the Citizen sample, as opened and as posted from its job.
+    #[test]
+    fn the_solid_of_a_part_handed_over_has_no_rapid_moves_in_the_bar() {
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let mut stage = Stage::new(Layout::Machinist, &samples.join("citizen_m32_pin.nc"));
+        for _ in 0..8 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        stage.app.walk_show_solid();
+        for _ in 0..400 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        let (rapids, _, removed) = stage.app.walk_solid().expect("a solid of the bar");
+        assert_eq!(rapids, 0, "{:?}", seen.said.iter().filter(|t| t.contains("rapid")).collect::<Vec<_>>());
+        // (what is cut off the 80 mm of the part, the 4 mm hole 12 deep in its back with it: about 2.5 cm3)
+        assert!((2.0..3.2).contains(&removed), "{removed} cm3");
+    }
 }

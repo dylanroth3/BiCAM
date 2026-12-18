@@ -118,6 +118,9 @@ Skip 6 if you have no probe, and 7 if you have no tool setter.
       toolpaths, or at the head of the Machine window). The program still
       has `$1`, `$2` and `$3`, and the hand-over to the back spindle is still
       in it.
+      *Rechecked 2026-12-17: still right. `$2` is at line 199 and `$3` at
+      204, and the pick up and take over are there with their waits
+      (`!3L1` to `!3L3` in `$1`, `!1L1` to `!1L3` in `$3`).*
 - [x] **16. Put a code right.** After check 15 (the program only follows
       the job once **Post from the job** is pressed), under **Machine**, open
       **The words of this post** and change a code you found wrong in part A.
@@ -132,6 +135,11 @@ Skip 6 if you have no probe, and 7 if you have no tool setter.
 - [ ] **17. A program of yours.** Open one that runs on the Citizen in the
       Machinist layout, with **Solid** on. The part looks right, the right
       way round, and any warning it gives is true. Note every false one.
+      *Found 2026-12-17 on the sample, before a program of your own was
+      tried: Solid said "3 rapid moves cut into the bar" and drew the 4 mm
+      hole in the back through to the front. Both false, and fixed: the
+      solid now cuts back-spindle work from the back of the part. Still to
+      be tried on a program of your own.*
 
 ## E. Not losing work (about 10 minutes)
 

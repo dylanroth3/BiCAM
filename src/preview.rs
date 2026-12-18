@@ -712,12 +712,16 @@ fn draw_solid_smooth(painter: &egui::Painter, st: &Stock, project: impl Fn(V3) -
 /// Cut one move into the voxel stock in the way its mode calls for: a ring
 /// for turning, or the body of a rotating tool along its axis.
 #[allow(clippy::too_many_arguments)]
-fn cut_voxels(vx: &mut VoxelStock, from: V3, to: V3, axis_from: V3, axis_to: V3, mode: u8, tool: ToolShape, body: &ToolBody, rapid: bool) {
+fn cut_voxels(vx: &mut VoxelStock, from: V3, to: V3, axis_from: V3, axis_to: V3, mode: u8, tool: ToolShape, body: &ToolBody, rapid: bool, back: Option<f64>) {
+    // (a part at the sub-spindle has left the bar it was cut from behind, whatever kind of tool works on it)
+    if let Some(back_face) = back {
+        vx.hand_over(back_face);
+    }
     match mode {
         MODE_TURN => {
             // the bar lies along X; how far out the tool is does not depend on the spindle angle
             let rad = |p: V3| (p[1] * p[1] + p[2] * p[2]).sqrt();
-            vx.turn((rad(from), from[0]), (rad(to), to[0]), LatheCut::for_tool(tool), rapid);
+            vx.turn_at((rad(from), from[0]), (rad(to), to[0]), LatheCut::for_tool(tool), rapid, back);
         }
         MODE_LIVE_AXIAL => {
             // a driven tool lying along the spindle axis, working on the end of the part
@@ -1862,7 +1866,8 @@ impl Preview {
     /// The rapids and the holders that went into the solid, and the cm3 taken off it, as far as it is cut: for
     /// the walk-through's tests.
     pub fn solid_says(&self) -> Option<(usize, usize, f64)> {
-        self.stock.as_ref().map(|s| (s.rapid_hits, s.holder_hits, s.removed_volume() / 1000.0))
+        // (a turned bar has a solid of its own, which has no holder to run into anything)
+        self.stock.as_ref().map(|s| (s.rapid_hits, s.holder_hits, s.removed_volume() / 1000.0)).or_else(|| self.lathe.as_ref().filter(|_| self.solid).map(|s| (s.rapid_hits, 0, s.removed_volume() / 1000.0)))
     }
 
     /// Where the simulated tool is on the screen, as last drawn: for the walk-through's tests.
@@ -2026,7 +2031,7 @@ impl Preview {
 
     /// Bring the turned bar up to `desired` segments cut, within a time budget.
     /// Returns false while there is still cutting to do.
-    fn update_lathe(&mut self, segs: &[Segment], rev: u64, desired: usize) -> bool {
+    fn update_lathe(&mut self, segs: &[Segment], rev: u64, desired: usize, back_face: Option<f64>) -> bool {
         use std::hash::{Hash, Hasher};
         let mut hsh = std::collections::hash_map::DefaultHasher::new();
         rev.hash(&mut hsh);
@@ -2073,7 +2078,8 @@ impl Preview {
             if !from_unknown {
                 let how = LatheCut::for_tool(tool_lookup(&self.tools, &self.tool_hints, sg.tool));
                 st.paint = paint_of(sg.tool);
-                st.cut((sg.from[2], sg.from[0]), (sg.to[2], sg.to[0]), how, sg.kind == MoveKind::Rapid);
+                // (a move made with the part at the sub-spindle is cut from behind the part)
+                st.cut_at((sg.from[2], sg.from[0]), (sg.to[2], sg.to[0]), how, sg.kind == MoveKind::Rapid, back_face.filter(|_| sg.back));
             }
             self.lathe_applied += 1;
             if self.lathe_applied % 32 == 0 && started.elapsed().as_millis() > 12 {
@@ -2085,7 +2091,7 @@ impl Preview {
 
     /// Bring the voxel stock up to `desired` display segments cut, within a
     /// time budget. Returns false while there is still cutting to do.
-    fn update_voxels(&mut self, segs: &[Segment], rev: u64, desired: usize, axis_of: impl Fn([f32; 3]) -> V3, lathe: bool) -> bool {
+    fn update_voxels(&mut self, segs: &[Segment], rev: u64, desired: usize, axis_of: impl Fn([f32; 3]) -> V3, lathe: bool, back_face: Option<f64>) -> bool {
         use std::hash::{Hash, Hasher};
         let mut hsh = std::collections::hash_map::DefaultHasher::new();
         rev.hash(&mut hsh);
@@ -2223,7 +2229,7 @@ impl Preview {
                 let body = self.bodies.get(&sg.tool).copied().unwrap_or_else(|| ToolBody::guess(tool));
                 let (before, before_holder) = (vx.rapid_hits, vx.holder_hits);
                 vx.paint = paint_of(sg.tool);
-                cut_voxels(vx, sg.from, sg.to, axis_of(sg.rot_from), axis_of(sg.rot_to), sg.mode, tool, &body, sg.kind == MoveKind::Rapid);
+                cut_voxels(vx, sg.from, sg.to, axis_of(sg.rot_from), axis_of(sg.rot_to), sg.mode, tool, &body, sg.kind == MoveKind::Rapid, back_face.filter(|_| sg.back));
                 // a move drawn in many pieces is one collision, not many
                 if vx.holder_hits > before_holder {
                     if self.holder_hit_line == Some(sg.line) {
@@ -3551,14 +3557,14 @@ impl Preview {
             let live = a.stats.lathe && a.stats.live_tooling;
             if a.stats.lathe && !live && !segs.is_empty() {
                 let desired = if sim_active { sim_idx } else { segs.len() };
-                let caught_up = self.update_lathe(segs, rev, desired);
+                let caught_up = self.update_lathe(segs, rev, desired, a.stats.back_face);
                 if let Some(st) = &mut self.lathe {
                     if caught_up && sim_active {
                         if let Some(p) = self.sim_pos {
                             let sg = &segs[sim_idx];
                             let how = LatheCut::for_tool(tool_lookup(&self.tools, &self.tool_hints, sg.tool));
                             st.paint = paint_of(sg.tool);
-                            st.cut((sg.from[2], sg.from[0]), (p[2], p[0]), how, false);
+                            st.cut_at((sg.from[2], sg.from[0]), (p[2], p[0]), how, false, a.stats.back_face.filter(|_| sg.back));
                         }
                     }
                     let w = [
@@ -3582,7 +3588,7 @@ impl Preview {
                 solid_note = Some(("The solid needs the path on the part: set the rotary view to \"On the part\"".into(), false));
             } else if (rotary || live || undercut) && !segs.is_empty() {
                 let desired = if sim_active { sim_idx } else { segs.len() };
-                let caught_up = self.update_voxels(segs, rev, desired, axis_of, a.stats.lathe);
+                let caught_up = self.update_voxels(segs, rev, desired, axis_of, a.stats.lathe, a.stats.back_face);
                 if let Some(vx) = &mut self.vox {
                     if caught_up && sim_active {
                         if let Some(p) = self.sim_pos {
@@ -3593,7 +3599,7 @@ impl Preview {
                                 let body = self.bodies.get(&sg.tool).copied().unwrap_or_else(|| ToolBody::guess(tool));
                                 let held = vx.holder_hits;
                                 vx.paint = paint_of(sg.tool);
-                                cut_voxels(vx, sg.from, p, axis_of(sg.rot_from), axis_of(now), sg.mode, tool, &body, false);
+                                cut_voxels(vx, sg.from, p, axis_of(sg.rot_from), axis_of(now), sg.mode, tool, &body, false, a.stats.back_face.filter(|_| sg.back));
                                 // the finished move is counted when it is applied for good
                                 vx.holder_hits = held;
                             }

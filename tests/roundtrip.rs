@@ -580,3 +580,44 @@ fn a_sliding_headstock_program_comes_back_as_one() {
     assert!((far(&t.opened) - far(&t.again)).abs() < 0.01, "{} {}", far(&t.opened), far(&t.again));
     assert!(text.contains("( ROUGH TURN )\nT0101\nG50 S3000\nG96 S200 M3\nG0 Z19. M8\n") && text.contains("( FINISH TURN )\nT0202\nG50 S3000\nG96 S250 M3\nG0 Z39.8 M8\n"), "{text}");
 }
+
+/// The solid of a program that hands its part over is cut from behind once it has: the hole in the back of the
+/// part is as deep as it is drilled and no deeper, and the tools drawing back behind the part run into nothing,
+/// the bar the part was cut from being somewhere else by then. Before 2026-12-17 the solid cut every move as at
+/// the main spindle: the drill bored the pin through to its front face, and three rapid moves behind the part
+/// were counted as cutting into the bar.
+#[test]
+fn the_solid_of_a_handed_over_part_is_cut_from_its_back() {
+    use bicam::stock::{guess_lathe_tools, paint_of, LatheCut, LatheStock};
+    let near = |a: f64, b: f64| (a - b).abs() < 0.06;
+    for name in ["citizen_m32_pin.nc", "swiss_two_channels.nc"] {
+        let t = handed_over(name);
+        for (which, text) in [("as opened", sample(name)), ("posted from the job", t.posted.text.clone())] {
+            let a = check(&text, true);
+            let back = a.stats.back_face.expect("a back face");
+            assert!(near(back, -80.0), "{name} {which}: {back}");
+            assert!(a.segments.iter().any(|s| s.back) && a.segments.iter().any(|s| !s.back), "{name} {which}");
+            // (cut as the viewer cuts it: each move with its own tool, the approach before the first cut left out)
+            let tools = guess_lathe_tools(&a.lines, &text);
+            let mut stock = LatheStock::new(-100.0, 0.5, 5.0, 2010);
+            let first = a.segments.iter().position(|s| s.kind != MoveKind::Rapid).unwrap();
+            for (k, s) in a.segments.iter().enumerate() {
+                if s.kind == MoveKind::Rapid && k < first {
+                    continue;
+                }
+                let before = stock.rapid_hits;
+                stock.paint = paint_of(s.tool);
+                stock.cut_at((s.from[2], s.from[0]), (s.to[2], s.to[0]), LatheCut::for_tool(tools.get(&s.tool).copied().unwrap_or_default()), s.kind == MoveKind::Rapid, Some(back).filter(|_| s.back));
+                assert_eq!(stock.rapid_hits, before, "{name} {which}, line {} T{}: {:?} -> {:?}", s.line + 1, s.tool, s.from, s.to);
+            }
+            assert!(stock.handed, "{name} {which}");
+            // ---- the hole: 4 mm, from the back face 12 deep, and nowhere else ----
+            let (outer, bore) = (|z: f64| stock.at(z).0, |z: f64| stock.at(z).1);
+            assert!(near(bore(-79.0), 2.0) && near(bore(-68.5), 2.0), "{name} {which}: {} {}", bore(-79.0), bore(-68.5));
+            assert!(near(bore(-67.0), 0.0) && near(bore(-40.0), 0.0) && near(bore(-1.0), 0.0), "{name} {which}: {} {} {}", bore(-67.0), bore(-40.0), bore(-1.0));
+            // ---- the part: all of it there, to its back face; and none of the bar behind it ----
+            assert!(near(outer(-5.0), 3.0) && near(outer(-50.0), 4.0) && near(outer(-79.5), 5.0), "{name} {which}: {} {} {}", outer(-5.0), outer(-50.0), outer(-79.5));
+            assert!(near(outer(-81.0), 0.0) && near(outer(-86.0), 0.0) && near(outer(-95.0), 0.0), "{name} {which}: {} {} {}", outer(-81.0), outer(-86.0), outer(-95.0));
+        }
+    }
+}

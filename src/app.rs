@@ -1207,6 +1207,10 @@ pub struct App {
     last_problem_count: Option<usize>,
     lib_selected: usize,
     lib_search: String,
+    /// Which of the library's tools its table shows, and in what order.
+    lib_filter: bicam::stock::ToolFilter,
+    /// What the last import into the library brought: said in the library's window until it is dismissed.
+    lib_imported: Option<Imported>,
     /// The last tool deleted from the library and where it was, for one undo.
     lib_deleted: Option<(usize, bicam::stock::LibraryTool)>,
     shortcuts: bool,
@@ -1259,6 +1263,15 @@ struct UpdateUi {
 enum UpdateMsg {
     Found(Result<bicam::update::Found, String>),
     Installed(Result<bicam::update::Installed, String>),
+}
+
+/// What an import into the tool library brought, to say in its window and to take out again.
+struct Imported {
+    /// How many tools, and from where.
+    said: String,
+    /// What else is worth knowing: what was left out, and what to check.
+    notes: Vec<String>,
+    tools: Vec<bicam::stock::LibraryTool>,
 }
 
 /// A picture of the window, asked for with `--shot`: the program opens, draws itself, saves the picture and
@@ -1894,6 +1907,8 @@ impl App {
             last_problem_count: None,
             lib_selected: 0,
             lib_search: String::new(),
+            lib_filter: Default::default(),
+            lib_imported: None,
             lib_deleted: None,
             shortcuts: false,
             guide_open: false,
@@ -2185,19 +2200,40 @@ impl App {
                 self.write_doc(idx, path);
             }
             Picked::ImportLibrary(path) => {
-                match std::fs::read_to_string(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|t| serde_json::from_str::<Vec<bicam::stock::LibraryTool>>(&t).map_err(|e| e.to_string()))
-                {
-                    Ok(tools) => {
-                        let mut added = 0;
+                // BiCAM's own library is a list written as text; a Mastercam one (.tooldb) is a database, told by
+                // how the file begins, whatever it is called. (Before 2026-12-17 only BiCAM's own could be read.)
+                // (nothing of either kind comes near this size: a file that does is not read into memory)
+                let small = std::fs::metadata(&path).map_err(|e| e.to_string()).and_then(|m| if m.len() > 512 * 1024 * 1024 { Err("The file is too big to be a tool library.".to_string()) } else { Ok(()) });
+                let read = small.and_then(|_| std::fs::read(&path).map_err(|e| e.to_string())).and_then(|bytes| {
+                    if bicam::mastercam::is_database(&bytes) {
+                        bicam::mastercam::tools(&bytes).map(|got| (got.notes(), got.tools, "Mastercam library "))
+                    } else {
+                        let text = String::from_utf8(bytes).map_err(|_| "It is neither a BiCAM tool library (.json) nor a Mastercam one (.tooldb).".to_string())?;
+                        serde_json::from_str::<Vec<bicam::stock::LibraryTool>>(&text).map(|tools| (Vec::new(), tools, "")).map_err(|e| e.to_string())
+                    }
+                });
+                match read {
+                    Ok((notes, tools, whose)) => {
+                        let (found, mut added) = (tools.len(), Vec::new());
                         for t in tools {
                             if !self.settings.library.contains(&t) {
-                                self.settings.library.push(t);
-                                added += 1;
+                                self.settings.library.push(t.clone());
+                                added.push(t);
                             }
                         }
-                        self.status = Some((format!("Added {} tool{} from {}", added, if added == 1 { "" } else { "s" }, path.display()), 0.0));
+                        let s = |n: usize| if n == 1 { "" } else { "s" };
+                        let mut said = format!("Added {} tool{} from {}{}", added.len(), s(added.len()), whose, path.display());
+                        if added.len() < found {
+                            said.push_str(&format!(" ({} already in the library)", found - added.len()));
+                        }
+                        if !added.is_empty() {
+                            // the first of them chosen, and nothing held back, so that they are there to see
+                            self.lib_selected = self.settings.library.len() - added.len();
+                            self.lib_filter.reset();
+                            self.lib_search.clear();
+                        }
+                        self.status = Some((said.clone(), 0.0));
+                        self.lib_imported = (!added.is_empty() || !notes.is_empty()).then_some(Imported { said, notes, tools: added });
                     }
                     Err(e) => self.error = Some(format!("Could not read {} as a tool library:\n{}", path.display(), e)),
                 }
@@ -5437,10 +5473,12 @@ impl App {
         if !self.library_open {
             return;
         }
-        use bicam::stock::{LibraryTool, ToolKind};
+        use bicam::stock::{LibraryTool, ToolColumn, ToolKind};
         let pal = Palette::new(self.settings.dark);
         let mut open = true;
         let mut message: Option<String> = None;
+        // (how many of the library's tools the table shows, for the foot of the window)
+        let mut shown = 0;
         if self.lib_selected >= self.settings.library.len() {
             self.lib_selected = self.settings.library.len().saturating_sub(1);
         }
@@ -5448,17 +5486,133 @@ impl App {
             .open(&mut open)
             .collapsible(true)
             .resizable(true)
-            .default_width(760.0)
-            .default_height(460.0)
-            .min_width(620.0)
-            .show(ctx, |ui| { scale_to(ui, [760.0, 460.0]);
-                // ---- the list --------------------------------------------------
-                egui::SidePanel::left("library_list").resizable(true).default_width(270.0).min_width(200.0).show_inside(ui, |ui| {
+            // (a name of its own, so that it opens at the size the table wants and not the one remembered for the
+            // list it was; and over the panels at the sides, where the screen is no wider than it needs)
+            .id(egui::Id::new("tool_library_table"))
+            .constrain_to(ctx.screen_rect())
+            .default_width(1100.0)
+            .default_height(600.0)
+            .min_width(760.0)
+            .show(ctx, |ui| { scale_to(ui, [1100.0, 600.0]);
+                // ---- what the table shows: the types let through, by a picture of each, and the sizes and ends.
+                // (Before 2026-12-17 the library was a list of names with a line under each, found only by typing.)
+                let (steel, gold) = (egui::Color32::from_rgb(170, 174, 184), egui::Color32::from_rgb(226, 190, 88));
+                let mut have: std::collections::HashMap<ToolKind, usize> = std::collections::HashMap::new();
+                for t in &self.settings.library {
+                    *have.entry(t.shape.kind).or_default() += 1;
+                }
+                egui::TopBottomPanel::top("library_filter").show_inside(ui, |ui| {
+                    ui.add_space(2.0);
+                    let side = (ui.text_style_height(&egui::TextStyle::Body) * 2.1).round();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                        let mut group = "";
+                        for k in ToolKind::ALL.into_iter().chain(ToolKind::LATHE) {
+                            if k.group() != group {
+                                if !group.is_empty() {
+                                    ui.add_space(side * 0.3);
+                                }
+                                group = k.group();
+                            }
+                            let on = !self.lib_filter.off.contains(&k);
+                            let n = have.get(&k).copied().unwrap_or(0);
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+                            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, format!("Type: {}", k.name())));
+                            if ui.is_rect_visible(rect) {
+                                let v = ui.visuals();
+                                let fill = if on { v.selection.bg_fill.gamma_multiply(if resp.hovered() { 0.6 } else { 0.4 }) } else if resp.hovered() { v.widgets.hovered.weak_bg_fill } else { v.extreme_bg_color };
+                                ui.painter().rect(rect, 4.0, fill, egui::Stroke::new(1.0_f32, if on { v.selection.bg_fill } else { v.widgets.noninteractive.bg_stroke.color }));
+                                // (a type the library has none of is drawn faint: there is nothing of it to show or hide)
+                                let fade = if n == 0 { 0.35 } else if on { 1.0 } else { 0.6 };
+                                tool_glyph(ui.painter(), rect.shrink(side * 0.14), k, steel.gamma_multiply(fade), gold.gamma_multiply(fade));
+                            }
+                            let says = format!("{}{}: {} in the library. Click to {} tools of this type", k.name()[..1].to_uppercase(), &k.name()[1..], n, if on { "hide" } else { "show" });
+                            if resp.on_hover_text(says).clicked() {
+                                if on {
+                                    self.lib_filter.off.push(k);
+                                } else {
+                                    self.lib_filter.off.retain(|x| *x != k);
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("All").on_hover_text("Show tools of every type").clicked() {
+                            self.lib_filter.off.clear();
+                        }
+                        if ui.button("None").on_hover_text("Hide every type, to then click the ones wanted").clicked() {
+                            self.lib_filter.off = ToolKind::ALL.into_iter().chain(ToolKind::LATHE).collect();
+                        }
+                        ui.separator();
+                        ui.label("Diameter");
+                        const HOW: [&str; 4] = ["any", "equal to", "less than", "greater than"];
+                        egui::ComboBox::from_id_salt("lib_dia_how").selected_text(HOW[self.lib_filter.dia_how.min(3) as usize]).width(96.0).show_ui(ui, |ui| {
+                            for (n, name) in HOW.iter().enumerate() {
+                                ui.selectable_value(&mut self.lib_filter.dia_how, n as u8, *name);
+                            }
+                        }).response.on_hover_text("Show only tools of a diameter: equal to the size beside this, less than it, or greater");
+                        ui.add_enabled(self.lib_filter.dia_how != 0, egui::DragValue::new(&mut self.lib_filter.dia).range(0.0..=1000.0).speed(0.1).max_decimals(3).suffix(" mm"));
+                        ui.separator();
+                        ui.checkbox(&mut self.lib_filter.radius[0], "No radius").on_hover_text("Tools with a square or pointed end: end mills, drills, chamfer mills and the like");
+                        ui.checkbox(&mut self.lib_filter.radius[1], "Corner radius").on_hover_text("Tools with a radius on the corner: bull nose, high feed, turning inserts");
+                        ui.checkbox(&mut self.lib_filter.radius[2], "Full radius").on_hover_text("Tools with a ball end");
+                        ui.separator();
+                        const WHOSE: [&str; 3] = ["Mill and lathe", "Mill", "Lathe"];
+                        egui::ComboBox::from_id_salt("lib_machine").selected_text(WHOSE[self.lib_filter.machine.min(2) as usize]).width(110.0).show_ui(ui, |ui| {
+                            for (n, name) in WHOSE.iter().enumerate() {
+                                ui.selectable_value(&mut self.lib_filter.machine, n as u8, *name);
+                            }
+                        }).response.on_hover_text("Show a mill's tools, a lathe's, or both");
+                        ui.separator();
+                        if ui.add_enabled(!self.lib_filter.shows_all() || !self.lib_search.is_empty(), egui::Button::new("Reset all")).on_hover_text("Show every tool again").clicked() {
+                            self.lib_filter.reset();
+                            self.lib_search.clear();
+                        }
+                    });
+                    ui.add_space(4.0);
+                });
+
+                // ---- what the last import brought, until it is dismissed ----------------
+                if let Some(imported) = &self.lib_imported {
+                    let mut then = None;
+                    egui::TopBottomPanel::top("library_imported").show_inside(ui, |ui| {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.strong(&imported.said);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Dismiss").on_hover_text("Put this message away").clicked() {
+                                    then = Some(false);
+                                }
+                                if !imported.tools.is_empty() && ui.small_button("Take them out again").on_hover_text("Remove the tools this import added, leaving the library as it was before").clicked() {
+                                    then = Some(true);
+                                }
+                            });
+                        });
+                        for note in &imported.notes {
+                            ui.add(egui::Label::new(RichText::new(note).small().weak()).wrap());
+                        }
+                        ui.add_space(4.0);
+                    });
+                    if let Some(remove) = then {
+                        if let Some(imported) = self.lib_imported.take().filter(|_| remove) {
+                            let before = self.settings.library.len();
+                            self.settings.library.retain(|t| !imported.tools.contains(t));
+                            let gone = before - self.settings.library.len();
+                            self.lib_selected = self.lib_selected.min(self.settings.library.len().saturating_sub(1));
+                            message = Some(format!("Took out {} tool{} that the import added", gone, if gone == 1 { "" } else { "s" }));
+                        }
+                    }
+                }
+
+                // ---- the table ---------------------------------------------------
+                let rows = self.lib_filter.view(&self.settings.library, &self.lib_search);
+                shown = rows.len();
+                egui::SidePanel::left("library_table").resizable(true).default_width(630.0).min_width(380.0).show_inside(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut self.lib_search).hint_text("Search name, type or size").desired_width(f32::INFINITY));
                     });
                     ui.add_space(2.0);
-                    let query = self.lib_search.trim().to_lowercase();
                     egui::TopBottomPanel::bottom("library_list_buttons").show_inside(ui, |ui| {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -5466,6 +5620,8 @@ impl App {
                                 self.settings.library.push(LibraryTool::new("New tool", 6.0, ToolKind::Flat));
                                 self.lib_selected = self.settings.library.len() - 1;
                                 self.lib_search.clear();
+                                // (so that the new tool is in the table, whatever was held back)
+                                self.lib_filter.reset();
                             }
                             if ui.button("Examples").on_hover_text("Add one tool of every type the library does not start with: bull nose, tapered, spot drill, countersink, T-slot, probe, turning inserts and the rest, each in an ordinary size to correct to your own. Those already in the library by name are not added again").clicked() {
                                 let mut added = 0;
@@ -5478,6 +5634,7 @@ impl App {
                                 if added > 0 {
                                     self.lib_selected = self.settings.library.len() - added;
                                     self.lib_search.clear();
+                                    self.lib_filter.reset();
                                 }
                             }
                             let any = !self.settings.library.is_empty();
@@ -5505,37 +5662,130 @@ impl App {
                             }
                         }
                     });
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        let mut shown = 0;
-                        for (i, t) in self.settings.library.iter().enumerate() {
-                            let summary = format!("{} mm {}", t.shape.diameter, t.shape.kind.name());
-                            if !query.is_empty() && !t.name.to_lowercase().contains(&query) && !summary.contains(&query) {
-                                continue;
+                    // (a column for the picture, the name in what room is left, and the rest as wide as their figures)
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let em = font.size;
+                    let high = (em * 1.75).round();
+                    let all = (ui.available_width() - ui.spacing().scroll.bar_width - ui.spacing().scroll.bar_inner_margin - 2.0).max(em * 20.0);
+                    let mut wide = [em * 2.1, 0.0, em * 8.2, em * 4.0, em * 4.4, em * 4.0, em * 5.2];
+                    wide[1] = (all - wide.iter().sum::<f32>()).max(em * 6.0);
+                    let pad = em * 0.45;
+                    const HEADS: [(&str, ToolColumn, &str); 6] = [
+                        ("Name", ToolColumn::Name, "The tool's name"),
+                        ("Type", ToolColumn::Type, "What kind of tool it is"),
+                        ("Dia", ToolColumn::Diameter, "Cutting diameter, mm (the blade's width for a groove tool)"),
+                        ("Radius", ToolColumn::Corner, "The radius on its end, mm: the corner radius, or half the diameter of a ball"),
+                        ("Flute", ToolColumn::Flute, "Length of the cutting part, mm"),
+                        ("Stick-out", ToolColumn::StickOut, "From the tip to the face of the holder, mm"),
+                    ];
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(wide[0]);
+                        for (n, (title, column, tip)) in HEADS.into_iter().enumerate() {
+                            let by = self.lib_filter.sort.filter(|s| s.0 == column).map(|s| s.1);
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(wide[n + 1], high), egui::Sense::click());
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, match by {
+                                Some(true) => format!("{title}, upwards"),
+                                Some(false) => format!("{title}, downwards"),
+                                None => title.to_string(),
+                            }));
+                            if ui.is_rect_visible(rect) {
+                                let ink = if by.is_some() || resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+                                let figures = n >= 2;
+                                let at = if figures { egui::pos2(rect.right() - pad - if by.is_some() { em * 0.8 } else { 0.0 }, rect.center().y) } else { egui::pos2(rect.left() + pad, rect.center().y) };
+                                let drawn = ui.painter().with_clip_rect(rect).text(at, if figures { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER }, title, font.clone(), ink);
+                                // (which way it is in order: a small arrow after the title)
+                                if let Some(up) = by {
+                                    let c = egui::pos2(drawn.right() + em * 0.5, rect.center().y);
+                                    let (h, w) = (em * 0.22 * if up { -1.0 } else { 1.0 }, em * 0.26);
+                                    ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(c.x - w, c.y - h), egui::pos2(c.x + w, c.y - h), egui::pos2(c.x, c.y + h)], ink, egui::Stroke::NONE));
+                                }
                             }
-                            shown += 1;
-                            let picked = i == self.lib_selected;
-                            // the name, with its type and size underneath when the name does not already say so
-                            let text = if t.name.eq_ignore_ascii_case(&summary) { t.name.clone() } else { format!("{}\n{}", t.name, summary) };
-                            let row = ui
-                                .with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| ui.selectable_label(picked, RichText::new(text).size(12.5)))
-                                .inner;
-                            if row.clicked() {
-                                self.lib_selected = i;
+                            if resp.on_hover_text(format!("{tip}. Click to put the table in order by it; again for the other way; a third time for the order the library is in")).clicked() {
+                                self.lib_filter.sort = match by {
+                                    None => Some((column, true)),
+                                    Some(true) => Some((column, false)),
+                                    Some(false) => None,
+                                };
                             }
-                        }
-                        if shown == 0 {
-                            ui.weak(if self.settings.library.is_empty() { "The library is empty. Press Add to start it." } else { "No tools match the search." });
                         }
                     });
+                    let line = ui.available_rect_before_wrap();
+                    ui.painter().hline(line.x_range(), line.top(), ui.visuals().widgets.noninteractive.bg_stroke);
+                    ui.add_space(1.0);
+                    let mut picked_now = None;
+                    // (a tool newly chosen is brought into view: one just added or imported is at the foot of a long table)
+                    let chosen_id = egui::Id::new("library_table_chosen");
+                    let reveal = ui.ctx().data(|d| d.get_temp::<usize>(chosen_id)) != Some(self.lib_selected);
+                    ui.ctx().data_mut(|d| d.insert_temp(chosen_id, self.lib_selected));
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (n, &i) in rows.iter().enumerate() {
+                            let t = &self.settings.library[i];
+                            let picked = i == self.lib_selected;
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(wide.iter().sum(), high), egui::Sense::click());
+                            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, picked, &t.name));
+                            if picked && reveal {
+                                resp.scroll_to_me(None);
+                            }
+                            if ui.is_rect_visible(rect) {
+                                let v = ui.visuals();
+                                if picked {
+                                    ui.painter().rect_filled(rect, 3.0, v.selection.bg_fill);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(rect, 3.0, v.widgets.hovered.weak_bg_fill);
+                                } else if n % 2 == 1 {
+                                    ui.painter().rect_filled(rect, 0.0, v.faint_bg_color);
+                                }
+                                let ink = if picked { v.selection.stroke.color } else { v.text_color() };
+                                let figure = |x: f64| {
+                                    let text = format!("{x:.3}");
+                                    text.trim_end_matches('0').trim_end_matches('.').to_string()
+                                };
+                                let cells = [
+                                    t.name.clone(),
+                                    t.shape.kind.name().to_string(),
+                                    figure(t.shape.diameter),
+                                    t.corner_radius().map_or("-".to_string(), figure),
+                                    figure(t.body.flute_len),
+                                    figure(t.body.stickout),
+                                ];
+                                let mut x = rect.left();
+                                tool_glyph(ui.painter(), egui::Rect::from_center_size(egui::pos2(x + wide[0] / 2.0, rect.center().y), egui::vec2(high * 0.74, high * 0.74)), t.shape.kind, steel, gold);
+                                x += wide[0];
+                                for (c, text) in cells.into_iter().enumerate() {
+                                    let cell = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + wide[c + 1], rect.bottom()));
+                                    let figures = c >= 2;
+                                    let at = if figures { egui::pos2(cell.right() - pad, cell.center().y) } else { egui::pos2(cell.left() + pad, cell.center().y) };
+                                    ui.painter().with_clip_rect(cell.shrink2(egui::vec2(2.0, 0.0)).intersect(ui.clip_rect())).text(at, if figures { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER }, text, font.clone(), if c == 1 && !picked { v.weak_text_color() } else { ink });
+                                    x += wide[c + 1];
+                                }
+                            }
+                            // (the whole of a name too long for its column: said only then, since the note lies over
+                            // the row below)
+                            let cut_short = resp.hovered() && ui.painter().layout_no_wrap(t.name.clone(), font.clone(), egui::Color32::WHITE).size().x > wide[1] - pad - 2.0;
+                            let resp = if cut_short { resp.on_hover_text(&t.name) } else { resp };
+                            if resp.clicked() {
+                                picked_now = Some(i);
+                            }
+                        }
+                        if rows.is_empty() {
+                            ui.add_space(6.0);
+                            ui.weak(if self.settings.library.is_empty() { "The library is empty. Press Add to start it." } else { "No tools match: press Reset all to see every tool." });
+                        }
+                    });
+                    if let Some(i) = picked_now {
+                        self.lib_selected = i;
+                    }
                 });
 
                 // ---- file actions along the bottom ---------------------------------
                 egui::TopBottomPanel::bottom("library_file_buttons").show_inside(ui, |ui| {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Import...").on_hover_text("Add the tools from a library file").clicked() {
+                        if ui.button("Import...").on_hover_text("Add the tools from a library file: one of BiCAM's own (.json), or a Mastercam tool library (.tooldb), whose mill tools are brought in").clicked() {
                             let ctx = ui.ctx().clone();
-                            self.pick(&ctx, || rfd::FileDialog::new().add_filter("Tool library", &["json"]).pick_file().map(Picked::ImportLibrary));
+                            self.pick(&ctx, || rfd::FileDialog::new().add_filter("Tool library (BiCAM .json, Mastercam .tooldb)", &["json", "tooldb", "TOOLDB"]).add_filter("All files", &["*"]).pick_file().map(Picked::ImportLibrary));
                         }
                         if ui.button("Export...").on_hover_text("Save the whole library to a file, to back it up or share it").clicked() {
                             let ctx = ui.ctx().clone();
@@ -5543,7 +5793,7 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let n = self.settings.library.len();
-                            ui.weak(format!("{} tool{}, kept between sessions", n, if n == 1 { "" } else { "s" }));
+                            ui.weak(if shown == n { format!("{} tool{}, kept between sessions", n, if n == 1 { "" } else { "s" }) } else { format!("{shown} of {n} tools shown, kept between sessions") });
                         });
                     });
                 });
@@ -5561,8 +5811,10 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut t.name).desired_width(f32::INFINITY));
                     });
                     ui.add_space(6.0);
-                    ui.columns(2, |cols| {
-                        let ui = &mut cols[0];
+                    // (the measurements in the width they need, and the drawing in what is left beside them)
+                    let whole = ui.available_rect_before_wrap();
+                    let split = whole.left() + (ui.text_style_height(&egui::TextStyle::Body) * 16.5).min(whole.width() * 0.66);
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(whole.min, egui::pos2(split, whole.max.y))), |ui| {
                         let mm = |ui: &mut egui::Ui, label: &str, v: &mut f64, lo: f64, tip: &str| {
                             ui.label(label);
                             ui.add(egui::DragValue::new(v).range(lo..=1000.0).speed(0.1).max_decimals(3).suffix(" mm")).on_hover_text(tip);
@@ -5646,8 +5898,9 @@ impl App {
                         ui.add_space(8.0);
                         ui.weak("These measurements are used to draw the tool and to check its shank and holder against the part.");
 
-                        // ---- a side view, to scale ---------------------------------
-                        let ui = &mut cols[1];
+                    });
+                    // ---- a side view, to scale ---------------------------------
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(egui::pos2(split + 8.0, whole.min.y), whole.max)), |ui| {
                         let (resp, painter) = ui.allocate_painter(egui::vec2(ui.available_width(), ui.available_height().max(240.0)), egui::Sense::hover());
                         let rect = resp.rect.shrink(10.0);
                         painter.rect_filled(resp.rect, 6.0, ui.visuals().extreme_bg_color);
@@ -5655,8 +5908,11 @@ impl App {
                         let widest = t.shape.diameter.max(t.body.shank_dia).max(t.body.holder_dia).max(1.0);
                         // the left of the picture is kept clear for the length marks
                         let margin = 92.0f32;
-                        let scale = ((rect.height() as f64 - 14.0) / total_h).min((rect.width() - margin).max(20.0) as f64 / widest);
-                        let base = egui::pos2(rect.left() + margin + (rect.width() - margin) / 2.0, rect.bottom() - 4.0);
+                        // (and a line at the foot for its diameter, under its tip: at the corner it lay over a small tool)
+                        let foot = 16.0f32;
+                        let scale = ((rect.height() - foot) as f64 - 14.0).max(20.0) / total_h;
+                        let scale = scale.min((rect.width() - margin).max(20.0) as f64 / widest);
+                        let base = egui::pos2(rect.left() + margin + (rect.width() - margin) / 2.0, rect.bottom() - 4.0 - foot);
                         // (height above the tip, half width) to the screen
                         let at = |h: f64, half: f64| egui::pos2(base.x + (half * scale) as f32, base.y - (h * scale) as f32);
                         let (gold, steel, dark_steel) = (egui::Color32::from_rgb(226, 190, 88), egui::Color32::from_rgb(170, 174, 184), egui::Color32::from_rgb(98, 102, 112));
@@ -5700,8 +5956,8 @@ impl App {
                             mark(t.body.stickout, format!("stick-out {:.1}", t.body.stickout));
                         }
                         painter.text(
-                            egui::pos2(rect.right(), rect.bottom()),
-                            egui::Align2::RIGHT_BOTTOM,
+                            egui::pos2(base.x, rect.bottom()),
+                            egui::Align2::CENTER_BOTTOM,
                             format!("Ø {} mm", t.shape.diameter),
                             egui::FontId::proportional(11.0),
                             pal.gutter_text,
@@ -6659,6 +6915,26 @@ impl App {
     /// The size and kind the viewer draws and cuts with for a tool number.
     pub(crate) fn walk_drawn_tool(&self, t: u32) -> Option<bicam::stock::ToolShape> {
         self.docs.get(self.active).map(|d| d.preview.tool_for(t))
+    }
+
+    /// Import a library file into the tool library, as if it had been picked in the file dialog.
+    pub(crate) fn walk_import_library(&mut self, path: &std::path::Path) {
+        self.picked(Picked::ImportLibrary(path.to_path_buf()));
+    }
+
+    /// Put these tools in place of the tool library's.
+    pub(crate) fn walk_set_library(&mut self, tools: Vec<bicam::stock::LibraryTool>) {
+        self.settings.library = tools;
+    }
+
+    /// The tool library, in its own order.
+    pub(crate) fn walk_library(&self) -> Vec<bicam::stock::LibraryTool> {
+        self.settings.library.clone()
+    }
+
+    /// The name of the tool chosen in the tool library's window.
+    pub(crate) fn walk_library_chosen(&self) -> Option<String> {
+        self.settings.library.get(self.lib_selected).map(|t| t.name.clone())
     }
 
     /// Whether the viewer's list of the program's tools is open.
@@ -11647,6 +11923,202 @@ static PARAM_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// The scale of the window now being drawn: a length at the size the window opens at, times this.
 fn ps() -> f32 {
     f32::from_bits(PARAM_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A small picture of a kind of tool, for the tool library's table and its filter: the shank and holder in
+/// `steel`, the cutting part in `gold`, the tip at the bottom of `rect`.
+fn tool_glyph(painter: &egui::Painter, rect: egui::Rect, kind: bicam::stock::ToolKind, steel: egui::Color32, gold: egui::Color32) {
+    use bicam::stock::ToolKind::*;
+    let (half, high) = (rect.width() / 2.0, rect.height());
+    // (across from -1 to 1 about the middle, down from 0 at the top to 1 at the tip)
+    let at = |u: f32, v: f32| egui::pos2(rect.center().x + u * half, rect.top() + v * high);
+    let poly = |pts: &[(f32, f32)], fill: egui::Color32| {
+        painter.add(egui::Shape::convex_polygon(pts.iter().map(|p| at(p.0, p.1)).collect(), fill, egui::Stroke::NONE));
+    };
+    let bar = |u0: f32, u1: f32, v0: f32, v1: f32, fill: egui::Color32| poly(&[(u0, v0), (u1, v0), (u1, v1), (u0, v1)], fill);
+    // (a round, by its middle and its radius across)
+    let ball = |u: f32, v: f32, r: f32, fill: egui::Color32| {
+        painter.circle_filled(at(u, v), r * half, fill);
+    };
+    // (how far up a round of that radius reaches, in the measure that runs down)
+    let up = |r: f32| r * half / high.max(1.0);
+    let score = |u0: f32, v0: f32, u1: f32, v1: f32| {
+        painter.line_segment([at(u0, v0), at(u1, v1)], egui::Stroke::new(1.0_f32, egui::Color32::from_black_alpha(110)));
+    };
+    let shank = |to: f32| bar(-0.3, 0.3, 0.0, to, steel);
+    match kind {
+        Flat | HighFeed | LiveRadial => {
+            shank(0.4);
+            bar(-0.45, 0.45, 0.4, 1.0, gold);
+        }
+        Roughing => {
+            shank(0.4);
+            bar(-0.45, 0.45, 0.4, 1.0, gold);
+            for v in [0.55, 0.7, 0.85] {
+                score(-0.45, v, 0.45, v);
+            }
+        }
+        Ball => {
+            shank(0.4);
+            bar(-0.45, 0.45, 0.4, 1.0 - up(0.45), gold);
+            ball(0.0, 1.0 - up(0.45), 0.45, gold);
+        }
+        BullNose => {
+            shank(0.4);
+            poly(&[(-0.45, 0.4), (0.45, 0.4), (0.45, 0.84), (0.3, 1.0), (-0.3, 1.0), (-0.45, 0.84)], gold);
+        }
+        Tapered => {
+            shank(0.4);
+            poly(&[(-0.45, 0.4), (0.45, 0.4), (0.2, 1.0), (-0.2, 1.0)], gold);
+        }
+        TaperedBall => {
+            shank(0.4);
+            poly(&[(-0.45, 0.4), (0.45, 0.4), (0.2, 1.0 - up(0.2)), (-0.2, 1.0 - up(0.2))], gold);
+            ball(0.0, 1.0 - up(0.2), 0.2, gold);
+        }
+        Drill | InsertDrill => {
+            shank(0.35);
+            bar(-0.36, 0.36, 0.35, 0.78, gold);
+            poly(&[(-0.36, 0.78), (0.36, 0.78), (0.0, 1.0)], gold);
+            if kind == Drill {
+                score(-0.36, 0.5, 0.36, 0.68);
+            }
+        }
+        SpotDrill => {
+            bar(-0.45, 0.45, 0.0, 0.55, steel);
+            poly(&[(-0.45, 0.55), (0.45, 0.55), (0.0, 1.0)], gold);
+        }
+        CentreDrill => {
+            bar(-0.45, 0.45, 0.0, 0.5, steel);
+            poly(&[(-0.45, 0.5), (0.45, 0.5), (0.16, 0.72), (-0.16, 0.72)], gold);
+            bar(-0.16, 0.16, 0.72, 0.88, gold);
+            poly(&[(-0.16, 0.88), (0.16, 0.88), (0.0, 1.0)], gold);
+        }
+        StepDrill => {
+            shank(0.3);
+            bar(-0.45, 0.45, 0.3, 0.55, gold);
+            poly(&[(-0.45, 0.55), (0.45, 0.55), (0.24, 0.66), (-0.24, 0.66)], gold);
+            bar(-0.24, 0.24, 0.66, 0.86, gold);
+            poly(&[(-0.24, 0.86), (0.24, 0.86), (0.0, 1.0)], gold);
+        }
+        Tap | FormTap => {
+            shank(0.4);
+            bar(-0.36, 0.36, 0.4, 0.92, gold);
+            poly(&[(-0.36, 0.92), (0.36, 0.92), (0.22, 1.0), (-0.22, 1.0)], gold);
+            for v in [0.48, 0.6, 0.72, 0.84] {
+                score(-0.36, v, 0.36, v + 0.06);
+            }
+        }
+        ThreadMill => {
+            bar(-0.2, 0.2, 0.0, 0.6, steel);
+            bar(-0.4, 0.4, 0.6, 1.0, gold);
+            for v in [0.68, 0.8, 0.92] {
+                score(-0.4, v, 0.4, v);
+            }
+        }
+        Reamer => {
+            shank(0.35);
+            bar(-0.32, 0.32, 0.35, 0.93, gold);
+            poly(&[(-0.32, 0.93), (0.32, 0.93), (0.22, 1.0), (-0.22, 1.0)], gold);
+            score(-0.1, 0.38, -0.1, 0.98);
+            score(0.12, 0.38, 0.12, 0.98);
+        }
+        ChamferMill => {
+            shank(0.45);
+            bar(-0.5, 0.5, 0.45, 0.6, gold);
+            poly(&[(-0.5, 0.6), (0.5, 0.6), (0.0, 1.0)], gold);
+        }
+        Countersink => {
+            shank(0.45);
+            bar(-0.5, 0.5, 0.45, 0.55, gold);
+            poly(&[(-0.5, 0.55), (0.5, 0.55), (0.12, 1.0), (-0.12, 1.0)], gold);
+        }
+        Engraver => {
+            shank(0.5);
+            poly(&[(-0.3, 0.5), (0.3, 0.5), (0.0, 1.0)], gold);
+        }
+        FaceMill => {
+            bar(-0.25, 0.25, 0.0, 0.5, steel);
+            poly(&[(-0.7, 0.5), (0.7, 0.5), (0.95, 0.82), (-0.95, 0.82)], steel);
+            bar(-0.95, -0.55, 0.82, 1.0, gold);
+            bar(0.55, 0.95, 0.82, 1.0, gold);
+        }
+        Counterbore => {
+            shank(0.4);
+            bar(-0.45, 0.45, 0.4, 0.82, gold);
+            bar(-0.18, 0.18, 0.82, 1.0, gold);
+        }
+        BoringBar | FineBore => {
+            bar(-0.3, 0.1, 0.0, 0.94, steel);
+            poly(&[(0.1, 0.68), (0.62, 0.86), (0.1, 0.98)], gold);
+        }
+        BackBore => {
+            bar(-0.3, 0.1, 0.0, 0.94, steel);
+            poly(&[(0.1, 0.6), (0.58, 0.92), (0.1, 0.92)], gold);
+        }
+        Lollipop => {
+            shank(0.3);
+            bar(-0.12, 0.12, 0.3, 0.8, steel);
+            ball(0.0, 1.0 - up(0.42), 0.42, gold);
+        }
+        TSlot | Keyseat => {
+            shank(0.35);
+            bar(-0.13, 0.13, 0.35, 0.8, steel);
+            bar(-0.72, 0.72, if kind == TSlot { 0.74 } else { 0.84 }, 1.0, gold);
+        }
+        Saw => {
+            bar(-0.14, 0.14, 0.0, 0.84, steel);
+            bar(-0.95, 0.95, 0.84, 0.96, gold);
+        }
+        Dovetail => {
+            shank(0.35);
+            bar(-0.13, 0.13, 0.35, 0.68, steel);
+            poly(&[(-0.28, 0.68), (0.28, 0.68), (0.62, 1.0), (-0.62, 1.0)], gold);
+        }
+        CornerRound => {
+            shank(0.4);
+            bar(-0.48, 0.48, 0.4, 0.72, gold);
+            bar(-0.2, 0.2, 0.72, 1.0, gold);
+            poly(&[(-0.48, 0.72), (-0.2, 0.72), (-0.2, 0.86)], gold);
+            poly(&[(0.2, 0.72), (0.48, 0.72), (0.2, 0.86)], gold);
+        }
+        Barrel => {
+            shank(0.4);
+            poly(&[(-0.3, 0.4), (0.3, 0.4), (0.48, 0.7), (0.3, 1.0), (-0.3, 1.0), (-0.48, 0.7)], gold);
+        }
+        // ---- a lathe's: the holder lies across, the insert at its end ----
+        TurnTool => {
+            bar(-0.95, 0.25, 0.08, 0.5, steel);
+            poly(&[(0.25, 0.3), (0.85, 0.62), (0.32, 1.0), (-0.2, 0.66)], gold);
+        }
+        Groove => {
+            bar(-0.95, 0.5, 0.08, 0.5, steel);
+            bar(0.12, 0.38, 0.5, 1.0, gold);
+        }
+        FaceGroove => {
+            bar(-0.95, 0.3, 0.25, 0.75, steel);
+            bar(0.3, 0.95, 0.42, 0.58, gold);
+        }
+        ThreadTool => {
+            bar(-0.95, 0.5, 0.08, 0.5, steel);
+            poly(&[(-0.1, 0.5), (0.5, 0.5), (0.2, 1.0)], gold);
+        }
+        Knurl => {
+            bar(-0.95, 0.2, 0.2, 0.6, steel);
+            ball(0.4, 0.62, 0.45, gold);
+            score(0.15, 0.5, 0.65, 0.74);
+            score(0.15, 0.74, 0.65, 0.5);
+        }
+        LiveAxial => {
+            bar(-0.95, -0.1, 0.38, 0.62, steel);
+            bar(-0.1, 0.95, 0.3, 0.7, gold);
+        }
+        Probe => {
+            bar(-0.4, 0.4, 0.0, 0.35, steel);
+            bar(-0.06, 0.06, 0.35, 0.8, steel);
+            ball(0.0, 1.0 - up(0.22), 0.22, egui::Color32::from_rgba_unmultiplied(222, 84, 96, gold.a()));
+        }
+    }
 }
 
 /// Scales the text and the spacing of what is drawn after this, in this window only.

@@ -761,6 +761,34 @@ through before running one: the changes of station above all.
 - [ ] **The same stock in both layouts:** open a milling job that shows no collisions, with Solid on, then switch to the Machinist layout. It should show the same block, with nothing in red over the picture.
 - [ ] **No false alarms:** open some jobs of your own. Note any toolpath that is right and is still said not to be as drawn.
 
+## 0m. The tool library as a table (new 2026-12-17)
+
+- [ ] **The table:** Machine, Tool library. Each tool should be one row: a small picture of its type, its name,
+  type, diameter, radius, flute length and stick-out. Click **Dia**: the smallest tool should come to the top, with
+  a small arrow by the heading. Click it again: the largest at the top. A third time: back to the order the tools
+  were added in.
+- [ ] **The filter:** click the picture of the end mill in the strip above the table: the end mills should go, and
+  the foot of the window should say how many of the tools are shown. **None** should empty the table; click the
+  drill's picture and only drills should show; **All** should bring every type back. Set Diameter to **greater
+  than** 8 mm: only bigger tools should show. Untick **No radius**: only tools with a corner or ball end should be
+  left. **Reset all** should show every tool again.
+- [ ] **Changing a tool:** click a row: its measurements and drawing should be on the right, as before. Change its
+  diameter: the row should change with it. **Add** should put a new tool in the table and choose it, whatever the
+  filter was holding back.
+
+## 0n. Tools from a Mastercam library (new 2026-12-17)
+
+- [ ] **A library of your own:** Machine, Tool library, **Import...**, and pick a Mastercam `.tooldb` file. The
+  window should say how many tools were added, with a line for anything left out (lathe tools) or matched to the
+  nearest type. The tools should be at the foot of the table, the first of them chosen.
+- [ ] **Against Mastercam:** pick three or four tools you know and compare the diameter, corner radius, flute
+  length and shank diameter with what Mastercam shows, in millimetres. For a drill, a chamfer mill and a taper
+  mill, check the angle too: these have not been proved against a real library. Send back any that differ.
+- [ ] **Twice, and out again:** import the same file again: it should add 0 tools and say they are already in the
+  library. Import into a library without them, then **Take them out again**: the library should be as it was.
+- [ ] **Not a library:** Import a file that is not one (pick All files, then any program): it should be refused
+  with a message, and the library left alone.
+
 ## 0j. The recreated job's box, made shorter (new 2026-12-15)
 
 - [ ] **Short to begin with:** open `samples/citizen_m32_pin.nc` in the CAM layout. The green RECREATED FROM THE PROGRAM box should hold one line ("14 toolpaths and the part's profile were made from this program. The program itself is unchanged."), a **Notes (7)** button in its corner, and Post from the job and Forget this job. No list of notes.

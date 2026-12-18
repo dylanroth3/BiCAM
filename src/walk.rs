@@ -1001,7 +1001,9 @@ mod tests {
             assert!(last < opens_at * 1.3, "{title} opens {opens_at} wide and has grown to {last}: {:?}", widths.iter().step_by(10).collect::<Vec<_>>());
             assert!((last - early).abs() < 1.0, "{title} is still changing its width: {:?}", widths.iter().step_by(10).collect::<Vec<_>>());
         };
-        for (menu, item, title, opens_at) in [("Machine", "Tool library...", "Tool library", 760.0), ("Machine", "Speeds and feeds...", "Speeds and feeds", 560.0), ("Help", "Quick start guide", "BiCAM quick start", 780.0)] {
+        // (each by the name its place and size are remembered under: its title, but for the tool library, which
+        // was given one of its own when it became a table)
+        for (menu, item, title, opens_at) in [("Machine", "Tool library...", "tool_library_table", 1100.0), ("Machine", "Speeds and feeds...", "Speeds and feeds", 560.0), ("Help", "Quick start guide", "BiCAM quick start", 780.0)] {
             let (mut stage, seen) = started(Layout::Machinist, &samples.join("mill.nc"));
             let seen = click(&mut stage, &seen, menu);
             assert!(seen.controls.iter().any(|c| c.name == item), "no {item} under {menu}: {:?}", names(&seen));
@@ -1011,6 +1013,143 @@ mod tests {
         let (mut stage, seen) = started(Layout::Cam, &samples.join("mill.nc"));
         click(&mut stage, &seen, "Draw");
         settles(&mut stage, "Draw", 330.0);
+    }
+
+    /// The tool library is a table of its tools: a heading puts it in order by that column, a picture of a type
+    /// hides the tools of that type, the diameter and the kind of end narrow it further, and Reset all shows every
+    /// tool again. Before 2026-12-17 it was a list of names, found only by typing.
+    #[test]
+    fn the_tool_library_is_a_table_that_is_put_in_order_and_filtered() {
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let (mut stage, seen) = started(Layout::Cam, &samples.join("mill.nc"));
+        let library = bicam::stock::LibraryTool::starter_set();
+        // the rows of the table, from the top down
+        let rows = |seen: &Seen| {
+            let mut rows: Vec<(f32, String)> = seen.controls.iter().filter(|c| c.toggled.is_some() && library.iter().any(|t| t.name == c.name)).map(|c| (c.rect.top(), c.name.clone())).collect();
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            rows.into_iter().map(|r| r.1).collect::<Vec<_>>()
+        };
+        let named = |kind: bicam::stock::ToolKind| library.iter().filter(|t| t.shape.kind == kind).map(|t| t.name.clone()).collect::<Vec<_>>();
+        let seen = click(&mut stage, &seen, "Machine");
+        let seen = click(&mut stage, &seen, "Tool library...");
+        let all: Vec<String> = library.iter().map(|t| t.name.clone()).collect();
+        assert_eq!(rows(&seen), all, "the table opens with every tool, in the library's order: {:?}", names(&seen));
+        assert!(seen.said.iter().any(|s| s == &format!("{} tools, kept between sessions", all.len())), "{:?}", seen.said);
+
+        // ---- a heading puts it in order: up, down, and back to the library's own ----
+        let by_size = |up: bool| {
+            let mut tools = library.clone();
+            tools.sort_by(|a, b| if up { a.shape.diameter.total_cmp(&b.shape.diameter) } else { b.shape.diameter.total_cmp(&a.shape.diameter) });
+            tools.into_iter().map(|t| t.name).collect::<Vec<_>>()
+        };
+        let seen = click(&mut stage, &seen, "Dia");
+        assert_eq!(rows(&seen), by_size(true), "{:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "Dia, upwards");
+        assert_eq!(rows(&seen), by_size(false));
+        let seen = click(&mut stage, &seen, "Dia, downwards");
+        assert_eq!(rows(&seen), all);
+        assert_eq!(stage.app.walk_library(), library, "the library itself stays in its own order");
+
+        // ---- a type's picture hides its tools; None hides all, and one clicked then shows only its own ----
+        let seen = click(&mut stage, &seen, "Type: end mill");
+        assert!(!rows(&seen).is_empty() && rows(&seen).iter().all(|n| !named(bicam::stock::ToolKind::Flat).contains(n)), "{:?}", rows(&seen));
+        assert!(seen.said.iter().any(|s| s == &format!("{} of {} tools shown, kept between sessions", all.len() - named(bicam::stock::ToolKind::Flat).len(), all.len())), "{:?}", seen.said);
+        // (the window's own All and None: the ones on the line that Reset all is on)
+        let beside = |seen: &Seen, name: &str| {
+            let line = seen.controls.iter().find(|c| c.name == "Reset all").expect("no Reset all").rect.center().y;
+            seen.controls.iter().find(|c| c.name == name && (c.rect.center().y - line).abs() < 6.0).unwrap_or_else(|| panic!("no {name} beside Reset all")).rect.center()
+        };
+        let at = beside(&seen, "None");
+        let seen = press(&mut stage, at);
+        assert!(rows(&seen).is_empty() && seen.said.iter().any(|s| s.starts_with("No tools match")), "{:?}", seen.said);
+        let seen = click(&mut stage, &seen, "Type: drill");
+        assert_eq!(rows(&seen), named(bicam::stock::ToolKind::Drill));
+        let at = beside(&seen, "All");
+        let seen = press(&mut stage, at);
+        assert_eq!(rows(&seen), all);
+
+        // ---- by the kind of end: without those that have no radius, only the ball mill is left ----
+        let seen = click(&mut stage, &seen, "No radius");
+        assert_eq!(rows(&seen), named(bicam::stock::ToolKind::Ball));
+        // ---- Reset all shows every tool again, and is there to press only when something is held back ----
+        let reset = |seen: &Seen| seen.controls.iter().find(|c| c.name == "Reset all").map(|c| c.enabled);
+        assert_eq!(reset(&seen), Some(true));
+        let seen = click(&mut stage, &seen, "Reset all");
+        assert_eq!(rows(&seen), all);
+        assert_eq!(reset(&seen), Some(false));
+
+        // ---- a row clicked is the tool whose measurements are beside the table, wherever the table has it ----
+        let seen = click(&mut stage, &seen, "Dia");
+        let seen = click(&mut stage, &seen, &by_size(true)[0]);
+        assert_eq!(stage.app.walk_library_chosen().as_deref(), Some(by_size(true)[0].as_str()), "{:?}", names(&seen));
+        // ---- and a tool added is in the table, whatever was held back ----
+        let seen = click(&mut stage, &seen, "Full radius");
+        let seen = click(&mut stage, &seen, "Add");
+        assert!(rows(&seen).len() == all.len() || seen.controls.iter().any(|c| c.name == "New tool"), "{:?}", names(&seen));
+        assert_eq!(stage.app.walk_library_chosen().as_deref(), Some("New tool"));
+        assert_eq!(reset(&seen), Some(false), "adding a tool lets every tool through again");
+    }
+
+    /// Import in the tool library takes a Mastercam tool library (.tooldb) as well as BiCAM's own: its mill tools
+    /// are in the table, what was left out is said in the window, a second import adds nothing twice, and the
+    /// tools can be taken out again. Before 2026-12-17 only BiCAM's own .json could be read.
+    #[test]
+    fn a_mastercam_tool_library_is_imported_into_the_tool_library() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut stage, seen) = started(Layout::Cam, &root.join("samples").join("mill.nc"));
+        let own = bicam::stock::LibraryTool::starter_set();
+        let seen = click(&mut stage, &seen, "Machine");
+        click(&mut stage, &seen, "Tool library...");
+        let file = root.join("tests/data/mastercam_layout.tooldb");
+        stage.app.walk_import_library(&file);
+        let seen = stage.settle().unwrap();
+        let said = |seen: &Seen, what: &str| seen.said.iter().any(|s| s.contains(what));
+        let has = |seen: &Seen, what: &str| seen.controls.iter().any(|c| c.name == what);
+
+        // ---- the tools are in the library after its own, the first of them chosen ----
+        let library = stage.app.walk_library();
+        assert_eq!(library.len(), own.len() + 147);
+        assert_eq!(library[..own.len()], own[..]);
+        assert_eq!(stage.app.walk_library_chosen().as_deref(), Some("CENTRE DRILL 3.15"));
+        // (and in view, though it is far down a table that was at its top)
+        let row = seen.controls.iter().find(|c| c.name == "CENTRE DRILL 3.15" && c.toggled == Some(true)).expect("the chosen row");
+        let foot = seen.controls.iter().find(|c| c.name == "Duplicate").expect("the buttons under the table").rect.top();
+        assert!(row.rect.bottom() <= foot + 1.0 && row.rect.top() > 0.0, "the chosen tool is out of view: {:?} with the table's foot at {foot}", row.rect);
+        let drill = library.iter().find(|t| t.name == "DRILL 6.8").expect("the drill");
+        assert_eq!((drill.shape.kind, drill.shape.diameter, drill.shape.point_angle, drill.body.flute_len), (bicam::stock::ToolKind::Drill, 6.8, 135.0, 40.0));
+        // ---- and the window says what came and what did not ----
+        assert!(said(&seen, "Added 147 tools from Mastercam library"), "{:?}", seen.said);
+        for what in ["2 lathe tools left out", "1 tool given in inches is now in millimetres", "Mastercam's slot mill came in as the nearest type here", "Stick-out and holder are not part of a Mastercam tool"] {
+            assert!(said(&seen, what), "no “{what}” in {:?}", seen.said);
+        }
+        assert!(said(&seen, &format!("{} tools, kept between sessions", own.len() + 147)), "{:?}", seen.said);
+        assert!(stage.app.walk_said().1.is_empty(), "nothing is said to have gone wrong: {:?}", stage.app.walk_said());
+
+        // ---- the same library again adds nothing twice ----
+        stage.app.walk_import_library(&file);
+        let seen = stage.settle().unwrap();
+        assert_eq!(stage.app.walk_library().len(), own.len() + 147);
+        assert!(said(&seen, "Added 0 tools from Mastercam library") && said(&seen, "(147 already in the library)"), "{:?}", seen.said);
+        assert!(!has(&seen, "Take them out again"), "there is nothing of this import to take out: {:?}", names(&seen));
+        let seen = click(&mut stage, &seen, "Dismiss");
+        assert!(!has(&seen, "Dismiss"));
+
+        // ---- taken out again, the library is as it was ----
+        let mut mine = stage.app.walk_library();
+        mine.truncate(own.len());
+        stage.app.walk_set_library(mine);
+        stage.app.walk_import_library(&file);
+        let seen = stage.settle().unwrap();
+        assert_eq!(stage.app.walk_library().len(), own.len() + 147);
+        let seen = click(&mut stage, &seen, "Take them out again");
+        assert_eq!(stage.app.walk_library(), own);
+        assert!(!has(&seen, "Take them out again") && stage.app.walk_said().0.contains("Took out 147 tools"), "{:?}", stage.app.walk_said());
+
+        // ---- a file that is neither kind of library is refused in words, and the library left alone ----
+        stage.app.walk_import_library(&root.join("samples").join("mill.nc"));
+        stage.settle().unwrap();
+        assert!(stage.app.walk_said().1.contains("Could not read") && stage.app.walk_said().1.contains("as a tool library"), "{:?}", stage.app.walk_said());
+        assert_eq!(stage.app.walk_library(), own);
     }
 
     /// A program that hands its part to the sub-spindle opens in the CAM layout with nothing found against it:

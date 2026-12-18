@@ -417,7 +417,120 @@ pub struct LibraryTool {
     pub body: ToolBody,
 }
 
+/// A column of the tool library's table, to put its tools in order by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolColumn {
+    Name,
+    Type,
+    Diameter,
+    Corner,
+    Flute,
+    StickOut,
+}
+
+/// Which tools of the library its table shows, and in what order: the library itself is left as it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolFilter {
+    /// The types that are not shown.
+    pub off: Vec<ToolKind>,
+    /// Diameters shown: 0 any, 1 equal to `dia`, 2 less than it, 3 greater.
+    pub dia_how: u8,
+    pub dia: f64,
+    /// Ends shown: with no radius, with a corner radius, with a full radius (a ball).
+    pub radius: [bool; 3],
+    /// Tools shown: 0 all, 1 a mill's, 2 a lathe's.
+    pub machine: u8,
+    /// The column the table is in order by, and whether upwards: none for the order the library is in.
+    pub sort: Option<(ToolColumn, bool)>,
+}
+
+impl Default for ToolFilter {
+    fn default() -> Self {
+        Self { off: Vec::new(), dia_how: 0, dia: 6.0, radius: [true; 3], machine: 0, sort: None }
+    }
+}
+
+impl ToolFilter {
+    /// Whether nothing is held back: every tool is shown (in whatever order).
+    pub fn shows_all(&self) -> bool {
+        self.off.is_empty() && self.dia_how == 0 && self.radius == [true; 3] && self.machine == 0
+    }
+
+    /// Show every tool again, in the order the table is in.
+    pub fn reset(&mut self) {
+        *self = Self { sort: self.sort, dia: self.dia, ..Self::default() };
+    }
+
+    /// Whether a tool is shown. `search` is what has been typed to find one by: part of its name, its type
+    /// or its size, in small letters.
+    pub fn shows(&self, t: &LibraryTool, search: &str) -> bool {
+        let kind = t.shape.kind;
+        if self.off.contains(&kind) || !self.radius[t.radius_type()] {
+            return false;
+        }
+        let lathe = ToolKind::LATHE.contains(&kind);
+        if (self.machine == 1 && lathe) || (self.machine == 2 && !lathe) {
+            return false;
+        }
+        let d = t.shape.diameter;
+        let sized = match self.dia_how {
+            1 => (d - self.dia).abs() < 5e-4,
+            2 => d < self.dia - 5e-4,
+            3 => d > self.dia + 5e-4,
+            _ => true,
+        };
+        sized && (search.is_empty() || t.name.to_lowercase().contains(search) || format!("{} mm {}", d, kind.name()).contains(search))
+    }
+
+    /// The tools shown, as their places in the library, in the order the table has them.
+    pub fn view(&self, library: &[LibraryTool], search: &str) -> Vec<usize> {
+        let search = search.trim().to_lowercase();
+        let mut rows: Vec<usize> = (0..library.len()).filter(|&i| self.shows(&library[i], &search)).collect();
+        if let Some((column, upwards)) = self.sort {
+            let number = |t: &LibraryTool| match column {
+                ToolColumn::Diameter => t.shape.diameter,
+                ToolColumn::Corner => t.corner_radius().unwrap_or(-1.0),
+                ToolColumn::Flute => t.body.flute_len,
+                _ => t.body.stickout,
+            };
+            // (tools that are alike in the column keep the order the library has them in)
+            rows.sort_by(|&a, &b| {
+                let (a, b) = (&library[a], &library[b]);
+                let order = match column {
+                    ToolColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    ToolColumn::Type => a.shape.kind.name().cmp(b.shape.kind.name()),
+                    _ => number(a).total_cmp(&number(b)),
+                };
+                if upwards { order } else { order.reverse() }
+            });
+        }
+        rows
+    }
+}
+
 impl LibraryTool {
+    /// The radius on the tool's end: half its diameter for a ball, the corner radius of one that has
+    /// corners, none for a tool with a square or pointed end.
+    pub fn corner_radius(&self) -> Option<f64> {
+        match self.radius_type() {
+            2 => Some(self.shape.diameter / 2.0),
+            1 => Some(self.shape.corner),
+            _ => None,
+        }
+    }
+
+    /// 0 for an end with no radius, 1 for a corner radius, 2 for a full one.
+    pub fn radius_type(&self) -> usize {
+        let kind = self.shape.kind;
+        if matches!(kind, ToolKind::Ball | ToolKind::TaperedBall | ToolKind::Lollipop) {
+            2
+        } else if kind.cornered() && self.shape.corner > 1e-9 {
+            1
+        } else {
+            0
+        }
+    }
+
     pub fn new(name: &str, diameter: f64, kind: ToolKind) -> Self {
         let shape = ToolShape::new(diameter, kind);
         let mut body = ToolBody::guess(shape);
@@ -1914,6 +2027,72 @@ pub fn resized_name(name: &str, old: f64, new: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tool library's table shows the tools its filter lets through, in the order asked for, and leaves the
+    /// library as it is.
+    #[test]
+    fn the_library_s_table_is_filtered_and_put_in_order() {
+        let mut bull = LibraryTool::new("8 mm bull nose", 8.0, ToolKind::BullNose);
+        bull.shape.corner = 1.0;
+        let library = vec![
+            LibraryTool::new("10 mm end mill", 10.0, ToolKind::Flat),
+            LibraryTool::new("6 mm ball mill", 6.0, ToolKind::Ball),
+            LibraryTool::new("5 mm drill", 5.0, ToolKind::Drill),
+            bull,
+            LibraryTool::new("CNMG rougher", 12.0, ToolKind::TurnTool),
+            LibraryTool::new("3 mm end mill", 3.0, ToolKind::Flat),
+        ];
+        let before = library.clone();
+        let names = |f: &ToolFilter, search: &str| f.view(&library, search).into_iter().map(|i| library[i].name.as_str()).collect::<Vec<_>>();
+        let mut f = ToolFilter::default();
+        // ---- nothing held back: the library's own order ----
+        assert!(f.shows_all());
+        assert_eq!(f.view(&library, ""), vec![0, 1, 2, 3, 4, 5]);
+        // ---- in order by a column, up and down ----
+        f.sort = Some((ToolColumn::Diameter, true));
+        assert_eq!(names(&f, ""), ["3 mm end mill", "5 mm drill", "6 mm ball mill", "8 mm bull nose", "10 mm end mill", "CNMG rougher"]);
+        f.sort = Some((ToolColumn::Diameter, false));
+        assert_eq!(names(&f, "")[0], "CNMG rougher");
+        f.sort = Some((ToolColumn::Name, true));
+        assert_eq!(names(&f, ""), ["10 mm end mill", "3 mm end mill", "5 mm drill", "6 mm ball mill", "8 mm bull nose", "CNMG rougher"]);
+        // (the radius of the end: none first, then the bull nose's 1, then the ball's 3)
+        f.sort = Some((ToolColumn::Corner, true));
+        assert_eq!(names(&f, "")[4..], ["8 mm bull nose", "6 mm ball mill"]);
+        f.sort = None;
+        // ---- a type switched off ----
+        f.off = vec![ToolKind::Flat];
+        assert!(!f.shows_all());
+        assert_eq!(names(&f, ""), ["6 mm ball mill", "5 mm drill", "8 mm bull nose", "CNMG rougher"]);
+        f.reset();
+        // ---- by diameter ----
+        (f.dia_how, f.dia) = (1, 6.0);
+        assert_eq!(names(&f, ""), ["6 mm ball mill"]);
+        f.dia_how = 2;
+        assert_eq!(names(&f, ""), ["5 mm drill", "3 mm end mill"]);
+        f.dia_how = 3;
+        assert_eq!(names(&f, ""), ["10 mm end mill", "8 mm bull nose", "CNMG rougher"]);
+        f.reset();
+        assert!(f.shows_all() && f.dia == 6.0);
+        // ---- by the radius of the end ----
+        f.radius = [false, true, false];
+        assert_eq!(names(&f, ""), ["8 mm bull nose"]);
+        f.radius = [false, false, true];
+        assert_eq!(names(&f, ""), ["6 mm ball mill"]);
+        f.reset();
+        // ---- a mill's tools, or a lathe's ----
+        f.machine = 2;
+        assert_eq!(names(&f, ""), ["CNMG rougher"]);
+        f.machine = 1;
+        assert_eq!(names(&f, "").len(), 5);
+        // ---- and what is typed to find one by narrows it further ----
+        assert_eq!(names(&f, "End Mill"), ["10 mm end mill", "3 mm end mill"]);
+        assert_eq!(names(&f, "5 mm"), ["5 mm drill"]);
+        // (keeping the order asked for through a reset)
+        f.sort = Some((ToolColumn::Flute, false));
+        f.reset();
+        assert_eq!(f.sort, Some((ToolColumn::Flute, false)));
+        assert_eq!(library, before);
+    }
 
     /// A part at the sub-spindle is cut from behind: a drill opens its hole from the back face, the bar the part
     /// was cut from is no longer there to run into, and a rapid move into the part itself is still a crash.

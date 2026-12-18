@@ -97,8 +97,13 @@ Skip 6 if you have no probe, and 7 if you have no tool setter.
       holder. Press **Play**: the head turns red there.
       *Found 2026-12-16: the one hit was counted as two errors; it is now
       one.*
-- [ ] **13. Your own part.** Do a real part of yours from drawing to
+- [x] **13. Your own part.** Do a real part of yours from drawing to
       **Save NC**. Read the program through. Would you run it?
+      *Done 2026-12-17 with a 25.4 mm cube from a STEP file: Face, Contour
+      and Surface, "I'd run it". Found on the way: Ctrl+S saved the program
+      and not the job; "cuts the part free" and the Machinist layout's red
+      marks were false alarms; Only what is left, on a Surface, left the
+      foot of a chamfer uncut. All four are fixed.*
 
 ## D. Citizen: in the window (about 15 minutes)
 

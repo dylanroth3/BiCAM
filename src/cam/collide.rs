@@ -149,13 +149,185 @@ pub fn meets(pts: &[[f64; 2]], closed: bool, zones: &[(String, [f64; 2], [f64; 2
     zones.iter().find(|z| outside(pts, closed, &[(z.1, z.2)]).is_some()).map(|z| z.0.clone())
 }
 
+/// A way round: from one place on the edge of some keep-out boxes to another, along their edges and
+/// through none of them, by the shortest way there is. `may` says whether the middle of the tool may be
+/// at a place: a way that goes anywhere it may not is no way. `None` when there is none.
+pub fn way_round(from: [f64; 2], to: [f64; 2], boxes: &[([f64; 2], [f64; 2])], may: &dyn Fn([f64; 2]) -> bool) -> Option<Vec<[f64; 2]>> {
+    const NEAR: f64 = 1e-6;
+    let on = |p: [f64; 2], b: &([f64; 2], [f64; 2])| p[0] > b.0[0] - NEAR && p[0] < b.1[0] + NEAR && p[1] > b.0[1] - NEAR && p[1] < b.1[1] + NEAR;
+    let within = |p: [f64; 2], b: &([f64; 2], [f64; 2])| p[0] > b.0[0] + NEAR && p[0] < b.1[0] - NEAR && p[1] > b.0[1] + NEAR && p[1] < b.1[1] - NEAR;
+    // the boxes the two places are on, and every box that runs into one of those
+    let mut group: Vec<usize> = (0..boxes.len()).filter(|k| on(from, &boxes[*k]) || on(to, &boxes[*k])).collect();
+    while let Some(k) = (0..boxes.len()).find(|k| !group.contains(k) && group.iter().any(|g| boxes[*g].0[0] < boxes[*k].1[0] && boxes[*k].0[0] < boxes[*g].1[0] && boxes[*g].0[1] < boxes[*k].1[1] && boxes[*k].0[1] < boxes[*g].1[1])) {
+        group.push(k);
+    }
+    if group.is_empty() || group.len() > 40 {
+        return None;
+    }
+    // the places a way may turn at: the two ends, the corners, and where one box's edge crosses another's
+    let mut nodes: Vec<[f64; 2]> = vec![from, to];
+    let mut add = |p: [f64; 2]| {
+        if !nodes.iter().any(|q| (q[0] - p[0]).abs() < NEAR && (q[1] - p[1]).abs() < NEAR) {
+            nodes.push(p);
+        }
+    };
+    for a in &group {
+        let (lo, hi) = boxes[*a];
+        for p in [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]] {
+            add(p);
+        }
+        for b in group.iter().filter(|b| *b != a) {
+            let (l2, h2) = boxes[*b];
+            for x in [lo[0], hi[0]] {
+                for y in [l2[1], h2[1]] {
+                    if x >= l2[0] && x <= h2[0] && y >= lo[1] && y <= hi[1] {
+                        add([x, y]);
+                    }
+                }
+            }
+        }
+    }
+    // the stretches of edge between them that are in no box and where the tool may be
+    let n = nodes.len();
+    let mut next: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for a in &group {
+        let (lo, hi) = boxes[*a];
+        for (p, q) in [(lo, [hi[0], lo[1]]), ([hi[0], lo[1]], hi), (hi, [lo[0], hi[1]]), ([lo[0], hi[1]], lo)] {
+            let len = (q[0] - p[0]).hypot(q[1] - p[1]);
+            if len < NEAR {
+                continue;
+            }
+            let dir = [(q[0] - p[0]) / len, (q[1] - p[1]) / len];
+            let mut along: Vec<(f64, usize)> = (0..n)
+                .filter_map(|k| {
+                    let d = [nodes[k][0] - p[0], nodes[k][1] - p[1]];
+                    let (t, off) = (d[0] * dir[0] + d[1] * dir[1], (d[0] * dir[1] - d[1] * dir[0]).abs());
+                    (off < NEAR && t > -NEAR && t < len + NEAR).then_some((t, k))
+                })
+                .collect();
+            along.sort_by(|x, y| x.0.total_cmp(&y.0));
+            for w in along.windows(2) {
+                let ((t0, i), (t1, j)) = (w[0], w[1]);
+                if t1 - t0 < NEAR || next[i].iter().any(|e| e.0 == j) {
+                    continue;
+                }
+                let at = |t: f64| [p[0] + dir[0] * t, p[1] + dir[1] * t];
+                if group.iter().any(|g| within(at((t0 + t1) / 2.0), &boxes[*g])) {
+                    continue;
+                }
+                let steps = (((t1 - t0) / 0.25).ceil() as usize).clamp(1, 4000);
+                if (0..=steps).all(|s| may(at(t0 + (t1 - t0) * s as f64 / steps as f64))) {
+                    next[i].push((j, t1 - t0));
+                    next[j].push((i, t1 - t0));
+                }
+            }
+        }
+    }
+    // the shortest way from the one end to the other
+    let mut far = vec![f64::MAX; n];
+    let mut back = vec![usize::MAX; n];
+    let mut done = vec![false; n];
+    far[0] = 0.0;
+    while let Some(k) = (0..n).filter(|k| !done[*k] && far[*k] < f64::MAX).min_by(|a, b| far[*a].total_cmp(&far[*b])) {
+        done[k] = true;
+        if k == 1 {
+            break;
+        }
+        for (j, len) in &next[k] {
+            if far[k] + len < far[*j] {
+                far[*j] = far[k] + len;
+                back[*j] = k;
+            }
+        }
+    }
+    if !done[1] {
+        return None;
+    }
+    let mut way = vec![to];
+    let mut k = 1;
+    while k != 0 {
+        k = back[k];
+        way.push(nodes[k]);
+    }
+    way.reverse();
+    // (a place passed straight through is no turn)
+    let mut k = 1;
+    while k + 1 < way.len() {
+        let (a, b, c) = (way[k - 1], way[k], way[k + 1]);
+        if ((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])).abs() < 1e-9 {
+            way.remove(k);
+        } else {
+            k += 1;
+        }
+    }
+    Some(way)
+}
+
+/// How far a place is on the side of its outlines where the middle of the tool belongs, for a toolpath
+/// that can go round what is in its way; and the least that may be. A facing pass may be anywhere within
+/// the reach of its own path; a contour outside its outline, or inside it; a pocket inside its own.
+/// `None` for a toolpath that can only lift: one cut on the line it was drawn as.
+fn room<'a>(op: &'a super::Op, job: &'a Job, path: Option<&super::Path2>) -> Option<(Box<dyn Fn([f64; 2]) -> f64 + 'a>, f64)> {
+    use super::{OpKind, Side};
+    let r = (op.diameter / 2.0).max(0.01);
+    match op.kind {
+        OpKind::Face => {
+            let (lo, hi) = super::bounds_of(path?.pts.iter().copied())?;
+            Some((Box::new(move |q: [f64; 2]| (q[0] - lo[0]).min(hi[0] - q[0]).min(q[1] - lo[1]).min(hi[1] - q[1])), 0.0))
+        }
+        OpKind::Contour | OpKind::Pocket => {
+            if op.kind == OpKind::Contour && op.side == Side::On {
+                return None;
+            }
+            let chains = super::chosen(op, &job.geometry, true);
+            if chains.is_empty() {
+                return None;
+            }
+            let inside = op.kind == OpKind::Pocket || op.side == Side::Inside;
+            let by = if op.kind == OpKind::Contour && op.chamfer > 1e-6 { 0.5 } else { r + op.leave.max(0.0) };
+            // how far outside the outlines a place is: less than nothing inside them (an outline within another is an island)
+            let out = move |q: [f64; 2]| {
+                let (mut best, mut within) = (f64::MAX, false);
+                for c in &chains {
+                    let n = c.pts.len();
+                    for i in 0..n {
+                        let (a, b) = (c.pts[i], c.pts[(i + 1) % n]);
+                        best = best.min(super::seg_dist2(q, a, b));
+                        if (a[1] > q[1]) != (b[1] > q[1]) && q[0] < a[0] + (q[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+                            within = !within;
+                        }
+                    }
+                }
+                if within { -best.sqrt() } else { best.sqrt() }
+            };
+            let side = move |q: [f64; 2]| if inside { -out(q) } else { out(q) };
+            // (a mirror image is cut from the drawing as it is: the place is looked up where it came from)
+            let over = move |q: [f64; 2]| if op.mirror == 1 { [2.0 * op.mirror_at - q[0], q[1]] } else { [q[0], 2.0 * op.mirror_at - q[1]] };
+            let mirrored = op.mirror == 1 || op.mirror == 2;
+            Some((
+                Box::new(move |q: [f64; 2]| match (mirrored, op.mirror_keep) {
+                    (false, _) => side(q),
+                    (true, false) => side(over(q)),
+                    // (kept beside its mirror image: outside both parts, or inside either pocket)
+                    (true, true) if inside => side(q).max(side(over(q))),
+                    (true, true) => side(q).min(side(over(q))),
+                }),
+                by,
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// What a toolpath leaves uncut to keep clear of a holding device.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Kept {
     /// The device.
     pub with: String,
-    /// How many places its paths are parted in.
+    /// How many places its paths are parted in, the tool lifting over.
     pub places: usize,
+    /// How many places its paths go round it in, without lifting.
+    pub round: usize,
     /// The holes that are left out.
     pub holes: Vec<[f64; 2]>,
 }
@@ -166,8 +338,11 @@ impl Kept {
     /// Places are given as they would be in the program: in inches if it is.
     pub fn says(&self, op: &super::Op, index: usize, inch: bool) -> Vec<String> {
         let (who, mut out) = (format!("Not cut: {} ({})", op.name, index + 1), Vec::new());
+        if self.round > 0 {
+            out.push(format!("{}: goes round {} in {} place{}, to keep clear of it, without lifting: the stock there is left uncut. Move the holding device, or cut the rest in another setup", who, self.with, self.round, if self.round == 1 { "" } else { "s" }));
+        }
         if self.places > 0 {
-            out.push(format!("{}: lifts over {} in {} place{}, to keep clear of it: the stock there is left uncut. Move the holding device, or cut the rest in another setup", who, self.with, self.places, if self.places == 1 { "" } else { "s" }));
+            out.push(format!("{}: lifts over {} in {} place{}, to keep clear of it, there being no way round: the stock there is left uncut. Move the holding device, or cut the rest in another setup", who, self.with, self.places, if self.places == 1 { "" } else { "s" }));
         }
         let n = self.holes.len();
         if n > 0 {
@@ -188,25 +363,38 @@ impl Kept {
     }
 }
 
-/// Change a milling toolpath so that its cutter keeps clear of every holding device: where a path would
-/// pass through one, the path is parted there, and the tool lifts and travels over at the clearance
-/// height before it goes on. Holes under a device are not drilled. Says which devices were kept clear
-/// of, and what is left uncut for it.
-pub fn avoid(plan: &mut super::Plan, op: &super::Op, job: &Job) -> Vec<Kept> {
+/// Change a milling toolpath so that its cutter keeps clear of every holding device. Where a path cut at
+/// every depth would pass through one, it goes round it instead, along the edge of what it must keep out
+/// of, at the depth it is cutting at: it does not stop, lift or plunge. Where there is no way round (the
+/// way would cut into the part, leave the pocket, go off the stock behind the device, meet something else
+/// that holds the stock, or be more than three times as far), the path is parted there: the tool lifts, travels over at the clearance
+/// height, and comes back down on a ramp. A path that rises and falls does the same: a finishing pass
+/// over a model goes round on the model's surface, and one cut at a single height goes round at that
+/// height where the model lets it. `model` is the model as the tool rests on it. Holes under a device are
+/// not drilled. Says which devices were kept clear of, how, and what is left uncut for it.
+pub fn avoid(plan: &mut super::Plan, op: &super::Op, job: &Job, model: Option<&super::mesh::HeightMap>) -> Vec<Kept> {
     let zones = keep_out(job, op.diameter / 2.0);
     if zones.is_empty() {
         return Vec::new();
     }
     let mut met: Vec<Kept> = Vec::new();
     // (a hole left out, or with none a path parted)
-    let mut note = |name: &str, hole: Option<[f64; 2]>| {
+    // (a hole left out; or a path that goes round, or is parted)
+    #[derive(Clone, Copy, PartialEq)]
+    enum Done {
+        Hole([f64; 2]),
+        Round,
+        Lifted,
+    }
+    let mut note = |name: &str, done: Done| {
         let at = met.iter().position(|m| m.with == name).unwrap_or_else(|| {
             met.push(Kept { with: name.to_string(), ..Default::default() });
             met.len() - 1
         });
-        match hole {
-            Some(h) => met[at].holes.push(h),
-            None => met[at].places += 1,
+        match done {
+            Done::Hole(h) => met[at].holes.push(h),
+            Done::Round => met[at].round += 1,
+            Done::Lifted => met[at].places += 1,
         }
     };
     // which device a place on a path lies in, to say so
@@ -214,45 +402,132 @@ pub fn avoid(plan: &mut super::Plan, op: &super::Op, job: &Job) -> Vec<Kept> {
     // ---- flat paths, cut at every depth: those the toolpath goes deep enough to meet ----
     let lowest = job.top - op.depth.max(0.0);
     let flat: Vec<([f64; 2], [f64; 2])> = zones.iter().filter(|b| lowest < b.3).map(|b| (b.1, b.2)).collect();
+    // what the stock sits on, where the tool at this depth would be in it: no way round goes there
+    let under: Vec<([f64; 2], [f64; 2])> = job.clamps.iter().filter(|c| c.fixture).map(|c| c.span(job.top)).filter(|(_, hi)| lowest < hi[2] - 1e-6).map(|(lo, hi)| ([lo[0] - op.diameter / 2.0, lo[1] - op.diameter / 2.0], [hi[0] + op.diameter / 2.0, hi[1] + op.diameter / 2.0])).collect();
+    // How far off the stock a place is, seen from above. Behind a clamp, off the stock, is where its heel and
+    // its stud stand, which the job knows nothing of: no way round goes further off the stock than the path
+    // itself is where it leaves it and joins it again.
+    let stock = job.stock_box.map(|(lo, hi)| ([lo[0], lo[1]], [hi[0], hi[1]])).or(job.geometry.stock_xy).or_else(|| super::bounds_of(job.geometry.chains.iter().flat_map(|c| c.pts.iter().copied())));
+    let bar = job.round_stock();
+    let off_stock = |q: [f64; 2]| match (bar, stock) {
+        (Some((c, r)), _) => ((q[0] - c[0]).hypot(q[1] - c[1]) - r).max(0.0),
+        (None, Some((lo, hi))) => (lo[0] - q[0]).max(q[0] - hi[0]).max(0.0).hypot((lo[1] - q[1]).max(q[1] - hi[1]).max(0.0)),
+        (None, None) => f64::MAX,
+    };
     if !flat.is_empty() {
-        let (mut paths, mut leads, mut comps) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut paths, mut leads, mut comps, mut ramps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (k, path) in plan.paths.iter().enumerate() {
-            match outside(&path.pts, path.closed, &flat) {
-                None => {
-                    paths.push(path.clone());
-                    leads.push(plan.leads.get(k).copied().flatten());
-                    comps.push(plan.comp_leads.get(k).copied().flatten());
-                }
-                Some(pieces) => {
-                    // (said once for each device this path met)
-                    let mut here: Vec<&str> = Vec::new();
-                    let n = path.pts.len();
-                    for i in 0..if path.closed { n } else { n - 1 } {
-                        let (a, b) = (path.pts[i], path.pts[(i + 1) % n]);
-                        for t in 0..=8 {
-                            let f = t as f64 / 8.0;
-                            if let Some(name) = whose([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f], lowest) {
-                                if !here.contains(&name) {
-                                    here.push(name);
-                                }
-                            }
+            let Some(pieces) = outside(&path.pts, path.closed, &flat) else {
+                paths.push(path.clone());
+                leads.push(plan.leads.get(k).copied().flatten());
+                comps.push(plan.comp_leads.get(k).copied().flatten());
+                ramps.push(false);
+                continue;
+            };
+            // every device this path met
+            let mut here: Vec<&str> = Vec::new();
+            let n = path.pts.len();
+            for i in 0..if path.closed { n } else { n - 1 } {
+                let (a, b) = (path.pts[i], path.pts[(i + 1) % n]);
+                for t in 0..=8 {
+                    let f = t as f64 / 8.0;
+                    if let Some(name) = whose([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f], lowest) {
+                        if !here.contains(&name) {
+                            here.push(name);
                         }
-                    }
-                    for name in here {
-                        note(name, None);
-                    }
-                    for piece in pieces {
-                        paths.push(super::Path2 { pts: piece, closed: false });
-                        leads.push(None);
-                        comps.push(None);
                     }
                 }
             }
+            // ---- from where each piece ends to where the next begins: round, if there is a way ----
+            let m = pieces.len();
+            let gaps = if path.closed { m } else { m.saturating_sub(1) };
+            let rule = room(op, job, Some(path));
+            let mut ways: Vec<Option<Vec<[f64; 2]>>> = Vec::with_capacity(gaps);
+            let (mut went, mut rose): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+            for i in 0..gaps {
+                let (from, to) = (pieces[i][pieces[i].len() - 1], pieces[(i + 1) % m][0]);
+                let way = rule.as_ref().and_then(|(side, by)| {
+                    // no nearer the part than the path itself comes, where it leaves it and where it joins it again
+                    let least = by.min(side(from)).min(side(to)) - 1e-3;
+                    let furthest = off_stock(from).max(off_stock(to)) + 1e-3;
+                    let may = |q: [f64; 2]| side(q) >= least && off_stock(q) <= furthest && !under.iter().any(|(lo, hi)| q[0] > lo[0] && q[0] < hi[0] && q[1] > lo[1] && q[1] < hi[1]);
+                    let way = way_round(from, to, &flat, &may)?;
+                    let long: f64 = way.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+                    (long <= 3.0 * (to[0] - from[0]).hypot(to[1] - from[1]).max(op.diameter)).then_some(way)
+                });
+                // (said of the device the path ran into there)
+                let name = zones.iter().find(|b| lowest < b.3 && from[0] > b.1[0] - 1e-6 && from[0] < b.2[0] + 1e-6 && from[1] > b.1[1] - 1e-6 && from[1] < b.2[1] + 1e-6).map(|b| b.0.as_str());
+                if let Some(name) = name {
+                    (if way.is_some() { &mut went } else { &mut rose }).push(name);
+                }
+                ways.push(way);
+            }
+            // (each place is counted; and a path that only begins or ends in a device is cut short there, which is a lift too)
+            for name in here {
+                if !went.contains(&name) && !rose.contains(&name) {
+                    note(name, Done::Lifted);
+                }
+            }
+            for name in went {
+                note(name, Done::Round);
+            }
+            for name in rose {
+                note(name, Done::Lifted);
+            }
+            if m == 0 {
+                continue;
+            }
+            let join = |line: &mut Vec<[f64; 2]>, more: &[[f64; 2]]| line.extend(more.iter().skip(1));
+            if path.closed && ways.iter().all(|w| w.is_some()) {
+                // ---- round everything in its way: one closed path still, entered as it was ----
+                let mut line = pieces[0].clone();
+                for i in 0..m {
+                    join(&mut line, ways[i].as_deref().unwrap_or_default());
+                    if i + 1 < m {
+                        join(&mut line, &pieces[i + 1]);
+                    }
+                }
+                line.pop();
+                let first = path.pts[0];
+                let begins = line.iter().position(|q| (q[0] - first[0]).abs() < 1e-9 && (q[1] - first[1]).abs() < 1e-9);
+                if let Some(at) = begins {
+                    line.rotate_left(at);
+                }
+                paths.push(super::Path2 { pts: line, closed: true });
+                leads.push(plan.leads.get(k).copied().flatten().filter(|_| begins.is_some()));
+                comps.push(plan.comp_leads.get(k).copied().flatten().filter(|_| begins.is_some()));
+                ramps.push(false);
+                continue;
+            }
+            // ---- parted somewhere: each run of pieces joined by ways round is one path, begun after a lift ----
+            let start = if path.closed { (ways.iter().position(|w| w.is_none()).unwrap_or(0) + 1) % m } else { 0 };
+            let mut line = pieces[start].clone();
+            let mut lifted = path.closed || (line[0][0] - path.pts[0][0]).hypot(line[0][1] - path.pts[0][1]) > 1e-9;
+            for step in 0..m - 1 {
+                let i = (start + step) % m;
+                match &ways[i] {
+                    Some(way) => {
+                        join(&mut line, way);
+                        join(&mut line, &pieces[(i + 1) % m]);
+                    }
+                    None => {
+                        paths.push(super::Path2 { pts: std::mem::replace(&mut line, pieces[(i + 1) % m].clone()), closed: false });
+                        ramps.push(lifted);
+                        lifted = true;
+                    }
+                }
+            }
+            paths.push(super::Path2 { pts: line, closed: false });
+            ramps.push(lifted);
+            while leads.len() < paths.len() {
+                leads.push(None);
+                comps.push(None);
+            }
         }
-        (plan.paths, plan.leads, plan.comp_leads) = (paths, leads, comps);
+        (plan.paths, plan.leads, plan.comp_leads, plan.ramp_in) = (paths, leads, comps, ramps);
         plan.holes.retain(|h| match whose(*h, lowest) {
             Some(name) => {
-                note(name, Some(*h));
+                note(name, Done::Hole(*h));
                 false
             }
             None => true,
@@ -260,31 +535,183 @@ pub fn avoid(plan: &mut super::Plan, op: &super::Op, job: &Job) -> Vec<Kept> {
     }
     // ---- paths that rise and fall: only where they are lower than the device stands ----
     let tall: Vec<([f64; 2], [f64; 2], f64)> = zones.iter().map(|b| (b.1, b.2, b.3)).collect();
+    let all: Vec<([f64; 2], [f64; 2])> = zones.iter().map(|b| (b.1, b.2)).collect();
+    let sat_on: Vec<([f64; 2], [f64; 2], f64)> = job.clamps.iter().filter(|c| c.fixture).map(|c| c.span(job.top)).map(|(lo, hi)| ([lo[0] - op.diameter / 2.0, lo[1] - op.diameter / 2.0], [hi[0] + op.diameter / 2.0, hi[1] + op.diameter / 2.0], hi[2])).collect();
+    // how high the tool rests on the model at a place, with what the toolpath is to leave on it
+    let cutter = op.cutter();
+    let rests = |q: [f64; 2]| model.map(|m| m.drop_cutter(q[0], q[1], &cutter) + op.leave.max(0.0));
+    // A pass that follows the model's surface goes round on the surface. One cut at a height of its own goes
+    // round at that height, and only where the model is no higher. A path laid out to take a light cut all the
+    // way (adaptive clearing) does not go round: along the edge of what it keeps out of it would be cutting
+    // its full width.
+    let follows = op.kind == super::OpKind::Surface;
+    let light = matches!(op.kind, super::OpKind::Pocket | super::OpKind::Rough) && (op.adaptive || op.trochoidal);
+    let drawn = if op.kind.is_3d() { None } else { room(op, job, None) };
+    let can = !light && if op.kind.is_3d() { model.is_some() } else { drawn.is_some() };
+    // Down onto a path begun in the middle of a cut, after a lift: to and fro along its first stretch, a
+    // little lower each way, from above what the passes before it left there.
+    let slope = op.ramp_angle.clamp(0.5, 30.0).to_radians().tan();
+    let above = if follows { (op.diameter / 2.0).max(1.0) } else { op.step_down.max(0.5) + 0.5 };
+    let stock_top = job.stock_box.map_or(job.top, |(_, hi)| hi[2]);
+    let ramped = |line: Vec<[f64; 3]>| -> Vec<[f64; 3]> {
+        let mut leg = vec![line[0]];
+        let (mut run, reach) = (0.0, 4.0 * op.diameter);
+        for w in line.windows(2) {
+            let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+            if len < 1e-9 {
+                continue;
+            }
+            if run + len > reach {
+                let t = (reach - run) / len;
+                leg.push([0, 1, 2].map(|a| w[0][a] + (w[1][a] - w[0][a]) * t));
+                run = reach;
+                break;
+            }
+            leg.push(w[1]);
+            run += len;
+        }
+        let from = (line[0][2] + above).min(stock_top.max(line[0][2]));
+        let lowest = leg.iter().map(|q| q[2]).fold(f64::MAX, f64::min);
+        if run < 0.5 || from - lowest < 0.05 {
+            return line;
+        }
+        let n = leg.len();
+        let mut out = vec![[leg[0][0], leg[0][1], leg[0][2].max(from)]];
+        let (mut gone, mut forward) = (0.0, true);
+        for _ in 0..5000 {
+            let order: Vec<usize> = if forward { (1..n).collect() } else { (0..n - 1).rev().collect() };
+            let mut at = if forward { 0 } else { n - 1 };
+            for k in order {
+                gone += (leg[k][0] - leg[at][0]).hypot(leg[k][1] - leg[at][1]);
+                out.push([leg[k][0], leg[k][1], leg[k][2].max(from - slope * gone)]);
+                at = k;
+            }
+            if from - slope * gone <= lowest + 1e-9 {
+                // (down to the path at the far end of the stretch: back along it to where it begins)
+                if forward {
+                    out.extend(leg.iter().rev().skip(1));
+                }
+                break;
+            }
+            forward = !forward;
+        }
+        out.extend(line.iter().skip(1));
+        out
+    };
     let (mut paths3, mut hops) = (Vec::new(), Vec::new());
     for (k, path) in plan.paths3.iter().enumerate() {
-        match outside3(path, false, &tall) {
-            None => {
-                paths3.push(path.clone());
-                hops.push(plan.hops.get(k).copied().flatten());
+        let Some(pieces) = outside3(path, false, &tall) else {
+            paths3.push(path.clone());
+            hops.push(plan.hops.get(k).copied().flatten());
+            continue;
+        };
+        let mut here: Vec<&str> = Vec::new();
+        for w in path.windows(2) {
+            let mid = [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0];
+            if let Some(name) = whose(mid, w[0][2].min(w[1][2])) {
+                if !here.contains(&name) {
+                    here.push(name);
+                }
             }
-            Some(pieces) => {
-                let mut here: Vec<&str> = Vec::new();
-                for w in path.windows(2) {
-                    let mid = [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0];
-                    if let Some(name) = whose(mid, w[0][2].min(w[1][2])) {
-                        if !here.contains(&name) {
-                            here.push(name);
+        }
+        // ---- from where each piece ends to where the next begins: round, if there is a way ----
+        let m = pieces.len();
+        let mut ways: Vec<Option<Vec<[f64; 3]>>> = Vec::with_capacity(m.saturating_sub(1));
+        let (mut went, mut rose): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+        for i in 0..m.saturating_sub(1) {
+            let (from, to) = (pieces[i][pieces[i].len() - 1], pieces[i + 1][0]);
+            let (p, q) = ([from[0], from[1]], [to[0], to[1]]);
+            let way = (|| {
+                if !can {
+                    return None;
+                }
+                let low = from[2].min(to[2]);
+                let furthest = off_stock(p).max(off_stock(q)) + 1e-3;
+                let least = drawn.as_ref().map(|(side, by)| by.min(side(p)).min(side(q)) - 1e-3);
+                let may = |c: [f64; 2]| {
+                    off_stock(c) <= furthest
+                        && !sat_on.iter().any(|(lo, hi, top)| low < top - 1e-6 && c[0] > lo[0] && c[0] < hi[0] && c[1] > lo[1] && c[1] < hi[1])
+                        && drawn.as_ref().zip(least).is_none_or(|((side, _), least)| side(c) >= least)
+                };
+                let way = way_round(p, q, &all, &may)?;
+                let long: f64 = way.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+                if long > 3.0 * (q[0] - p[0]).hypot(q[1] - p[1]).max(op.diameter) {
+                    return None;
+                }
+                // its heights: from the one end's to the other's, and on the model where that is higher
+                let into = (rests(p).map_or(0.0, |r| r - from[2])).max(rests(q).map_or(0.0, |r| r - to[2])).max(0.0) + 0.05;
+                let mut line = vec![from];
+                let mut gone = 0.0;
+                for w in way.windows(2) {
+                    let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                    let steps = ((len / 0.5).ceil() as usize).clamp(1, 4000);
+                    for s in 1..=steps {
+                        let t = s as f64 / steps as f64;
+                        let c = [w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t];
+                        let mut z = from[2] + (to[2] - from[2]) * (gone + len * t) / long.max(1e-9);
+                        if let Some(r) = rests(c) {
+                            if follows {
+                                z = z.max(r);
+                            } else if r > z + into {
+                                // (the model stands in the way at this height)
+                                return None;
+                            }
                         }
+                        line.push([c[0], c[1], z]);
                     }
+                    gone += len;
                 }
-                for name in here {
-                    note(name, None);
+                let n = line.len();
+                line[n - 1] = to;
+                Some(super::simplify3(&line, 0.005))
+            })();
+            let name = zones.iter().find(|b| p[0] > b.1[0] - 1e-6 && p[0] < b.2[0] + 1e-6 && p[1] > b.1[1] - 1e-6 && p[1] < b.2[1] + 1e-6).map(|b| b.0.as_str());
+            if let Some(name) = name {
+                (if way.is_some() { &mut went } else { &mut rose }).push(name);
+            }
+            ways.push(way);
+        }
+        for name in here {
+            if !went.contains(&name) && !rose.contains(&name) {
+                note(name, Done::Lifted);
+            }
+        }
+        for name in went {
+            note(name, Done::Round);
+        }
+        for name in rose {
+            note(name, Done::Lifted);
+        }
+        if m == 0 {
+            continue;
+        }
+        // each run of pieces joined by ways round is one path; one begun after a lift comes down a ramp
+        let whole = ways.iter().all(|w| w.is_some());
+        let mut line = pieces[0].clone();
+        let mut lifted = (0..3).any(|a| (line[0][a] - path[0][a]).abs() > 1e-9);
+        for i in 0..m - 1 {
+            match &ways[i] {
+                Some(way) => {
+                    line.extend(way.iter().skip(1));
+                    line.extend(pieces[i + 1].iter().skip(1));
                 }
-                for piece in pieces {
-                    paths3.push(piece);
+                None => {
+                    let done = std::mem::replace(&mut line, pieces[i + 1].clone());
+                    paths3.push(if lifted { ramped(done) } else { done });
                     // (over a device: back up to the full height before going on)
                     hops.push(None);
+                    lifted = true;
                 }
+            }
+        }
+        paths3.push(if lifted { ramped(line) } else { line });
+        hops.push(plan.hops.get(k).copied().flatten().filter(|_| whole));
+    }
+    // (a low way across to the next path is not taken through a device: up and over instead)
+    for n in 0..paths3.len().saturating_sub(1) {
+        if let (Some(h), Some(a), Some(b)) = (hops.get(n).copied().flatten(), paths3[n].last(), paths3[n + 1].first()) {
+            if outside3(&[[a[0], a[1], h], [b[0], b[1], h]], false, &tall).is_some() {
+                hops[n] = None;
             }
         }
     }
@@ -2022,7 +2449,7 @@ mod tests {
         j.clamps.push(Clamp { name: "Clamp 1".into(), at: [79.936, 14.198], size: [36.602, 18.779], height: 20.0, ..Default::default() });
         let posted = post(&j);
         assert_eq!(posted.notes, vec![
-            "Not cut: Contour (1): lifts over Clamp 1 in 1 place, to keep clear of it: the stock there is left uncut. Move the holding device, or cut the rest in another setup".to_string(),
+            "Not cut: Contour (1): lifts over Clamp 1 in 1 place, to keep clear of it, there being no way round: the stock there is left uncut. Move the holding device, or cut the rest in another setup".to_string(),
             "Not cut: Drill (2): 1 hole is not drilled, at X88 Y12, to keep clear of Clamp 1. Move the holding device, or do it in another setup".to_string(),
         ]);
         assert!(!posted.text.contains("X88. Y12.") && posted.text.contains("X88. Y48."), "{}", posted.text);
@@ -2086,5 +2513,222 @@ mod tests {
         let read: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
         assert_eq!(read.stations(), across);
         assert_eq!(read.held_item(k, "Nests").unwrap().stations, j.clamps[k].shape.as_ref().unwrap().stations);
+    }
+
+    /// A posted program, followed: every move, with whether it is a cut.
+    fn followed(text: &str) -> Vec<([f64; 3], [f64; 3], bool)> {
+        let out = crate::gcode::interp::run(&crate::gcode::parse::parse_program(text), &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        out.segments.iter().skip(1).map(|s| (s.from.map(|v| v as f64), s.to.map(|v| v as f64), s.kind != crate::gcode::interp::MoveKind::Rapid)).collect()
+    }
+
+    /// How often the tool is fed straight down into the stock, and how often it is lifted out of a cut.
+    fn downs_and_ups(moves: &[([f64; 3], [f64; 3], bool)], top: f64) -> (usize, usize) {
+        let still = |m: &([f64; 3], [f64; 3], bool)| (m.0[0] - m.1[0]).hypot(m.0[1] - m.1[1]) < 1e-6;
+        (moves.iter().filter(|m| m.2 && still(m) && m.1[2] < m.0[2] - 1e-6 && m.1[2] < top - 1e-6).count(), moves.iter().filter(|m| !m.2 && still(m) && m.0[2] < top - 1e-6 && m.1[2] > top).count())
+    }
+
+    /// No move below the top of a device passes nearer it than the cutter's radius and how far tools stay away.
+    fn keeps_clear(j: &Job, moves: &[([f64; 3], [f64; 3], bool)], r: f64) {
+        for c in j.clamps.iter().filter(|c| !c.fixture) {
+            let (lo, hi) = c.span(j.top);
+            let grow = r + j.hold_clear;
+            for m in moves {
+                assert!(m.0[2].min(m.1[2]) >= hi[2] + j.hold_clear - 1e-6 || outside(&[[m.0[0], m.0[1]], [m.1[0], m.1[1]]], false, &[([lo[0] - grow, lo[1] - grow], [hi[0] + grow, hi[1] + grow])]).is_none(), "{:?} -> {:?} runs into {}", m.0, m.1, c.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_cutter_goes_round_what_holds_the_stock_and_lifts_only_where_there_is_no_way_round() {
+        let clear_of = keeps_clear;
+        // ---- a clamp on the scrap of a wide plate, in the way of a contour: out round it, over the stock, at
+        // the depth it cuts at ----
+        let mut j = plate();
+        j.stock.side = 30.0;
+        j.place();
+        j.hold_clear = 1.0;
+        j.ops.push(Op { chains: vec![0], depth: 5.0, ..Op::new(OpKind::Contour) });
+        let plain = downs_and_ups(&followed(&post(&j).text), j.top);
+        j.clamps.push(Clamp { name: "Strap".into(), at: [-20.0, 20.0], size: [20.0, 30.0], height: 15.0, ..Default::default() });
+        let posted = post(&j);
+        assert_eq!(posted.notes, vec!["Not cut: Contour (1): goes round Strap in 1 place, to keep clear of it, without lifting: the stock there is left uncut. Move the holding device, or cut the rest in another setup".to_string()]);
+        let moves = followed(&posted.text);
+        // (as few plunges and lifts as with nothing in its way: it never stops in the cut)
+        assert_eq!(downs_and_ups(&moves, j.top), plain);
+        clear_of(&j, &moves, 3.0);
+        // it goes out to the far side of the clamp, 4 mm off it, and never nearer the part than the path itself
+        let low: Vec<_> = moves.iter().filter(|m| m.2 && m.1[2] < j.top - 1e-6).collect();
+        assert!(low.iter().any(|m| (m.0[0] + 24.05).abs() < 1e-3 && (m.1[0] + 24.05).abs() < 1e-3 && (m.0[1] - 15.95).abs() < 1e-3 && (m.1[1] - 54.05).abs() < 1e-3), "{}", posted.text);
+        let in_part = |q: [f64; 3]| (-q[0]).max(q[0] - 100.0).max(0.0).hypot((-q[1]).max(q[1] - 60.0).max(0.0)) < 2.99;
+        assert!(!low.iter().any(|m| in_part(m.0) || in_part(m.1)), "{}", posted.text);
+        let found = scan(&j, &posted);
+        assert!(found.hits.is_empty() && found.avoided.len() == 1, "{:?}", found.hits);
+        // the same on a path the control moves off the outline: one closed path still, the compensation left on
+        j.ops[0].comp = crate::cam::CutComp::Control;
+        let posted = post(&j);
+        assert!(posted.text.matches("G41 D1").count() == 2 && posted.notes.len() == 1 && posted.notes[0].contains("goes round Strap"), "{:?}", posted.notes);
+        j.ops[0].comp = crate::cam::CutComp::Computed;
+
+        // Where the tool must lift: it comes back down on a ramp along its path. The only moves straight down
+        // are to a height already cut to, in the air.
+        let ramps_in = |j: &Job, posted: &Posted| {
+            let moves = followed(&posted.text);
+            clear_of(j, &moves, 3.0);
+            assert!(moves.iter().filter(|m| m.2 && m.1[2] < m.0[2] - 1e-6 && (m.0[0] - m.1[0]).hypot(m.0[1] - m.1[1]) > 1.0).count() >= 4, "{}", posted.text);
+            for m in moves.iter().filter(|m| m.2 && (m.0[0] - m.1[0]).hypot(m.0[1] - m.1[1]) < 1e-6 && m.1[2] < m.0[2]) {
+                assert!(moves.iter().any(|w| w.2 && w.1[2] <= m.1[2] + 1e-6 && (w.1[0] - m.1[0]).hypot(w.1[1] - m.1[1]) < 1e-6 && !std::ptr::eq(w, m)) || m.1[2] >= j.top - 1e-6, "a plunge into the stock at {:?}\n{}", m.1, posted.text);
+            }
+            assert!(!moves.iter().any(|m| m.2 && m.1[2] < j.top - 1e-6 && (in_part(m.0) || in_part(m.1))), "{}", posted.text);
+            assert!(scan(j, posted).hits.is_empty());
+        };
+        let lifts = |name: &str| vec![format!("Not cut: Contour (1): lifts over {name} in 1 place, to keep clear of it, there being no way round: the stock there is left uncut. Move the holding device, or cut the rest in another setup")];
+        // ---- a strap on the edge of the stock, reaching in from off it: behind it, off the stock, is where
+        // its heel and its stud stand. The tool does not go there: it lifts over ----
+        let mut edge = j.clone();
+        edge.stock.side = 5.0;
+        edge.place();
+        edge.clamps[0].at = [-10.0, 20.0];
+        let posted = post(&edge);
+        assert_eq!(posted.notes, lifts("Strap"));
+        ramps_in(&edge, &posted);
+        // (nothing is cut further off the stock than the contour itself runs)
+        assert!(followed(&posted.text).iter().all(|m| !m.2 || m.1[0] > -3.01), "{}", posted.text);
+
+        // ---- a bar down a whole side, on the stock: the only way round is far longer than straight across ----
+        j.stock.side = 60.0;
+        j.place();
+        j.clamps[0] = Clamp { name: "Bar".into(), at: [-40.0, -40.0], size: [50.0, 140.0], height: 15.0, ..Default::default() };
+        let posted = post(&j);
+        assert_eq!(posted.notes, lifts("Bar"));
+        ramps_in(&j, &posted);
+        // parted, a path the control was to move off the outline has the radius allowed for in the program
+        // instead: its pieces, cut with the compensation off, would otherwise be half the tool into the part
+        j.ops[0].comp = crate::cam::CutComp::Control;
+        let posted = post(&j);
+        assert!(!posted.text.contains("G41") && posted.notes.iter().any(|n| n.contains("The control's compensation is not used")), "{:?}", posted.notes);
+        ramps_in(&j, &posted);
+
+        // ---- a finger reaching into a pocket: every ring goes round the end of it, inside the pocket ----
+        let mut j = plate();
+        j.ops.push(Op { chains: vec![1], depth: 4.0, ..Op::new(OpKind::Pocket) });
+        let plain = downs_and_ups(&followed(&post(&j).text), j.top);
+        j.clamps.push(Clamp { name: "Finger".into(), at: [45.0, 30.0], size: [10.0, 40.0], height: 15.0, ..Default::default() });
+        let posted = post(&j);
+        assert!(posted.notes.len() == 1 && posted.notes[0].contains("goes round Finger in 4 places") && !posted.notes[0].contains("lifts"), "{:?}", posted.notes);
+        let moves = followed(&posted.text);
+        assert_eq!(downs_and_ups(&moves, j.top), plain);
+        clear_of(&j, &moves, 3.0);
+        for m in moves.iter().filter(|m| m.2 && m.1[2] < j.top - 1e-6) {
+            for q in [m.0, m.1] {
+                assert!(q[0] > 32.99 && q[0] < 67.01 && q[1] > 22.99 && q[1] < 37.01, "{:?} is outside the pocket", q);
+            }
+        }
+        assert!(scan(&j, &posted).hits.is_empty());
+
+        // ---- a strap on top of the stock, in the way of a facing pass: round it, within the pass's own reach ----
+        let mut j = plate();
+        j.ops.push(Op { depth: 0.5, ..Op::new(OpKind::Face) });
+        let plain = (downs_and_ups(&followed(&post(&j).text), j.top), followed(&post(&j).text).iter().fold([f64::MAX, f64::MIN, f64::MAX, f64::MIN], |b, m| [b[0].min(m.1[0]), b[1].max(m.1[0]), b[2].min(m.1[1]), b[3].max(m.1[1])]));
+        j.clamps.push(Clamp { name: "Strap".into(), at: [40.0, 45.0], size: [20.0, 30.0], height: 15.0, ..Default::default() });
+        let posted = post(&j);
+        // (said once, with every pass that goes round it counted)
+        assert!(posted.notes.len() == 1 && posted.notes[0].contains("goes round Strap in 6 places") && !posted.notes[0].contains("lifts"), "{:?}", posted.notes);
+        let moves = followed(&posted.text);
+        assert_eq!(downs_and_ups(&moves, j.top), plain.0);
+        clear_of(&j, &moves, 3.0);
+        assert_eq!(moves.iter().fold([f64::MAX, f64::MIN, f64::MAX, f64::MIN], |b, m| [b[0].min(m.1[0]), b[1].max(m.1[0]), b[2].min(m.1[1]), b[3].max(m.1[1])]), plain.1);
+        assert!(scan(&j, &posted).hits.is_empty());
+
+        // ---- a contour cut on the line it is drawn as has no scrap side to go round on: it lifts ----
+        let mut j = plate();
+        j.stock.side = 30.0;
+        j.place();
+        j.ops.push(Op { chains: vec![0], depth: 2.0, side: crate::cam::Side::On, ..Op::new(OpKind::Contour) });
+        j.clamps.push(Clamp { name: "Strap".into(), at: [-20.0, 20.0], size: [20.0, 30.0], height: 15.0, ..Default::default() });
+        let posted = post(&j);
+        assert!(posted.notes.len() == 1 && posted.notes[0].contains("lifts over Strap in 1 place"), "{:?}", posted.notes);
+    }
+
+    #[test]
+    fn a_way_round_keeps_to_the_edges_and_out_of_every_box() {
+        let one = [([0.0, 0.0], [10.0, 20.0])];
+        let anywhere = |_: [f64; 2]| true;
+        // in one side and out the other: the shorter way of the two
+        assert_eq!(way_round([0.0, 5.0], [10.0, 5.0], &one, &anywhere), Some(vec![[0.0, 5.0], [0.0, 0.0], [10.0, 0.0], [10.0, 5.0]]));
+        assert_eq!(way_round([0.0, 16.0], [10.0, 16.0], &one, &anywhere), Some(vec![[0.0, 16.0], [0.0, 20.0], [10.0, 20.0], [10.0, 16.0]]));
+        // the shorter way is where the tool may not be: the longer; and neither: none
+        let high = |q: [f64; 2]| q[1] > 1.0;
+        assert_eq!(way_round([0.0, 5.0], [10.0, 5.0], &one, &high), Some(vec![[0.0, 5.0], [0.0, 20.0], [10.0, 20.0], [10.0, 5.0]]));
+        assert_eq!(way_round([0.0, 5.0], [10.0, 5.0], &one, &|q: [f64; 2]| q[1] > 1.0 && q[1] < 19.0), None);
+        // two that run into one another are gone round as one: never through the second
+        let two = [([0.0, 0.0], [10.0, 20.0]), ([5.0, -6.0], [30.0, 4.0])];
+        let way = way_round([0.0, 2.0], [10.0, 8.0], &two, &|q: [f64; 2]| q[1] < 19.0).unwrap();
+        assert_eq!(way, vec![[0.0, 2.0], [0.0, 0.0], [5.0, 0.0], [5.0, -6.0], [30.0, -6.0], [30.0, 4.0], [10.0, 4.0], [10.0, 8.0]]);
+        // and a place that is on no box has no way from it
+        assert_eq!(way_round([-5.0, 5.0], [10.0, 5.0], &one, &anywhere), None);
+    }
+
+    #[test]
+    fn paths_over_a_model_go_round_what_holds_the_stock_too() {
+        use crate::cam::mesh;
+        // a dome on a plate with 20 mm of stock to spare all round, and a clamp on that stock beside the dome
+        let mut j = Job { geometry: mesh::geometry(mesh::load("stl", include_bytes!("../../samples/dome.stl")).unwrap()), ..Default::default() };
+        j.stock.top = 1.0;
+        j.stock.side = 20.0;
+        j.place();
+        let (lo, hi) = j.stock_box.unwrap();
+        let strap = Clamp { name: "Strap".into(), at: [lo[0] + 3.0, (lo[1] + hi[1]) / 2.0 - 6.0], size: [12.0, 12.0], height: 15.0, ..Default::default() };
+        // moves that go down as they go along, at the angle of a ramp
+        let ramps = |moves: &[([f64; 3], [f64; 3], bool)]| moves.iter().filter(|m| m.2 && (m.0[0] - m.1[0]).hypot(m.0[1] - m.1[1]) > 0.5 && (((m.0[2] - m.1[2]) / (m.0[0] - m.1[0]).hypot(m.0[1] - m.1[1])) - 3.0f64.to_radians().tan()).abs() < 2e-3).count();
+        let run = |op: Op| {
+            let mut j = j.clone();
+            j.ops.push(op);
+            let plain = followed(&post(&j).text);
+            j.clamps.push(strap.clone());
+            let posted = post(&j);
+            let moves = followed(&posted.text);
+            // nothing passes through the clamp at any height below its top, travelling between cuts included; and
+            // nothing is cut into the model or further off the stock than without the clamp
+            keeps_clear(&j, &moves, j.ops[0].diameter / 2.0);
+            assert!(scan(&j, &posted).hits.is_empty(), "{:?}", scan(&j, &posted).hits.iter().map(|h| h.says()).collect::<Vec<_>>());
+            assert!(posted.notes.iter().all(|n| n.starts_with("Not cut: ")), "{:?}", posted.notes);
+            let west = |m: &[([f64; 3], [f64; 3], bool)]| m.iter().filter(|m| m.2).map(|m| m.1[0]).fold(f64::MAX, f64::min);
+            assert!(west(&moves) >= west(&plain) - 1e-6, "{} {}", west(&moves), west(&plain));
+            (posted.notes, (downs_and_ups(&plain, j.top), ramps(&plain)), (downs_and_ups(&moves, j.top), ramps(&moves)))
+        };
+        // ---- a finishing pass goes round on the surface of the model: every pass, and never a lift ----
+        let (notes, plain, now) = run(Op::new(OpKind::Surface));
+        assert!(notes.len() == 1 && notes[0].contains("goes round Strap in 31 places") && !notes[0].contains("lifts"), "{:?}", notes);
+        assert_eq!(now.0, plain.0);
+        // ---- level by level: round at that level where the model is no higher there, and over where it is,
+        // coming back down on a ramp. (Before, a lift went only to the retract height, through the clamp.) ----
+        let (notes, plain, now) = run(Op::new(OpKind::Rough));
+        assert!(notes.len() == 2 && notes[0].contains("goes round Strap in 30 places") && notes[1].contains("lifts over Strap in 31 places"), "{:?}", notes);
+        assert!(now.1 >= plain.1 + 28, "{:?} {:?}", plain, now);
+        let (notes, _, _) = run(Op::new(OpKind::Waterline));
+        assert!(notes.iter().any(|n| n.contains("goes round Strap")) && notes.iter().any(|n| n.contains("lifts over Strap")), "{:?}", notes);
+        let (notes, plain, now) = run(Op::new(OpKind::Flats));
+        assert!(notes.len() == 1 && notes[0].contains("goes round Strap in 3 places"), "{:?}", notes);
+        assert_eq!(now.0, plain.0);
+        // ---- adaptive clearing takes a light cut all the way: it does not go round, which would be a full one ----
+        let (notes, _, _) = run(Op { adaptive: true, ..Op::new(OpKind::Rough) });
+        assert!(!notes.is_empty() && notes.iter().all(|n| n.contains("lifts over Strap")), "{:?}", notes);
+
+        // ---- a contour with tabs rises and falls too: round a clamp on the scrap beside it, on its scrap side ----
+        let mut j = plate();
+        j.stock.side = 30.0;
+        j.place();
+        j.ops.push(Op { chains: vec![0], depth: 5.0, tabs: 4, ..Op::new(OpKind::Contour) });
+        let plain = followed(&post(&j).text);
+        j.clamps.push(Clamp { name: "Strap".into(), at: [-20.0, 20.0], size: [20.0, 30.0], height: 15.0, ..Default::default() });
+        let posted = post(&j);
+        assert!(posted.notes.iter().any(|n| n.contains("goes round Strap")) && !posted.notes.iter().any(|n| n.contains("lifts over")), "{:?}", posted.notes);
+        let moves = followed(&posted.text);
+        keeps_clear(&j, &moves, 3.0);
+        // (no more plunges or lifts than with nothing in its way: fewer, where a tab would have been at the clamp)
+        let (now, plain) = (downs_and_ups(&moves, j.top), downs_and_ups(&plain, j.top));
+        assert!(now.0 <= plain.0 && now.1 <= plain.1, "{:?} {:?}", now, plain);
+        assert!(!moves.iter().any(|m| m.2 && m.1[2] < j.top - 1e-6 && (-m.1[0]).max(m.1[0] - 100.0).max(0.0).hypot((-m.1[1]).max(m.1[1] - 60.0).max(0.0)) < 2.99), "{}", posted.text);
+        assert!(scan(&j, &posted).hits.is_empty());
     }
 }

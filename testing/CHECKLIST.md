@@ -409,8 +409,24 @@ Check these by hand:
 - [ ] A Contour round `samples/plate.dxf` with a clamp across its edge:
       Collisions says "none found, 1 avoided", the Contour is posted, and
       the path in the viewer breaks at the clamp and passes over it at
-      the clearance height. Untick **Avoid collisions where it can**: the
-      Contour is left out instead.
+      the clearance height. It does not go behind the clamp, off the
+      stock, where a heel would stand, and it comes back down on a ramp
+      along the outline, not straight down (new 2026-12-17). Untick
+      **Avoid collisions where it can**: the Contour is left out instead.
+- [ ] Give the stock 30 mm to spare all round (**Stock**) and put the
+      clamp wholly on the stock, beside the plate and across the
+      Contour's path: now the note says "goes round", and the path goes
+      out round the clamp at cutting depth and back onto the outline
+      without lifting (new 2026-12-17).
+- [ ] A 3D model with stock to spare round it and a clamp on that
+      stock, in the way of a **Surface**: every pass goes round the
+      clamp on the model's surface, with no lift. A **Rough** goes
+      round at the levels where the model lets it and lifts over at
+      the others, coming back down on a ramp; between cuts it travels
+      above the clamp, never through it (new 2026-12-17).
+- [ ] `samples/avoid_example.bicam`: the facing passes go round the
+      front of both straps without lifting; the contour lifts over
+      them, and nothing goes behind a strap. Nothing is red.
 - [ ] The same with **Plasma**: the cut is parted and a bridge left. With
       **Wire EDM**: that outline is not cut. On the **Lathe**, with the
       bar too short out of the jaws: Rough and Finish stop short and say
@@ -682,8 +698,8 @@ through before running one: the changes of station above all.
 - [ ] With the job's work offset set to G58 and three stations: the notes
       say only two are in the program, and why.
 - [ ] Put a clamp where it is in the way at station 2 only: the note names
-      station 2, and the toolpath lifts over it or is left out at every
-      station.
+      station 2, and the toolpath goes round it, lifts over it or is
+      left out at every station.
 - [ ] Type a pitch that is wrong for the fixture's nests: **Collisions**
       says the fixture stands inside the stock at that station.
 - [ ] **Setup sheet**: a Stations table with each station's work offset and

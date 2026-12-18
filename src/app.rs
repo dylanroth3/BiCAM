@@ -441,7 +441,7 @@ fn left_uncut(notes: &[String], name: &str, k: usize) -> Option<String> {
             return Some("PART LEFT UNCUT".to_string());
         }
         let rest = n.strip_prefix(&format!("Not cut: {} ({}): ", name, k + 1))?;
-        Some(if rest.starts_with("lifts over") { "STOCK LEFT UNCUT".to_string() } else { rest.split(", at ").next().unwrap_or(rest).to_uppercase() })
+        Some(if rest.starts_with("lifts over") || rest.starts_with("goes round") { "STOCK LEFT UNCUT".to_string() } else { rest.split(", at ").next().unwrap_or(rest).to_uppercase() })
     })
 }
 
@@ -12189,7 +12189,7 @@ fn collisions_body(ui: &mut egui::Ui, collide: &mut bicam::cam::collide::Collide
     let red = egui::Color32::from_rgb(232, 72, 72);
     ui.checkbox(&mut collide.on, "Look for collisions").on_hover_text("The program is followed every time it is written, rapids and all, with the stock cut away as it goes");
     ui.add_enabled(collide.on, egui::Checkbox::new(&mut collide.hold, "Hold the program back while there are any")).on_hover_text("Save NC and Send refuse while the job has a collision. Untick to save or send it all the same, when you know better than the check does");
-    ui.add_enabled(collide.on, egui::Checkbox::new(&mut collide.avoid, "Avoid collisions where it can")).on_hover_text("Toolpaths are changed so that they keep clear of what holds the stock, instead of being left out or running into it. A mill lifts over a clamp or a jaw and goes on beyond it. A plasma, laser or waterjet head parts its cut there and leaves a bridge. A wire, which cannot lift over, leaves that outline uncut. A lathe stops its roughing and finishing short of the chuck's jaws. What was done is listed below. Unticked, such a toolpath is left out or reported as a collision");
+    ui.add_enabled(collide.on, egui::Checkbox::new(&mut collide.avoid, "Avoid collisions where it can")).on_hover_text("Toolpaths are changed so that they keep clear of what holds the stock, instead of being left out or running into it. A mill goes round a clamp or a jaw at the depth it is cutting at, without lifting, where it can do so over the stock: it never goes behind one, off the stock, where its heel stands. Where there is no way round it lifts over, and comes back down on a ramp. A plasma, laser or waterjet head parts its cut there and leaves a bridge. A wire, which cannot lift over, leaves that outline uncut. A lathe stops its roughing and finishing short of the chuck's jaws. What was done is listed below. Unticked, such a toolpath is left out or reported as a collision");
     ui.add_space(4.0);
     if collide.on {
         if n_hits == 0 {

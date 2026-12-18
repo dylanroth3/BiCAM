@@ -3195,6 +3195,9 @@ pub struct Plan {
     /// For each flat path cut with the control's cutter compensation: where the
     /// straight move onto it begins, and where the one off it ends.
     pub comp_leads: Vec<Option<([f64; 2], [f64; 2])>>,
+    /// For each flat path: begun after a lift over what holds the stock, in the middle of a cut, and so
+    /// entered down a ramp along itself whether or not the toolpath asks for ramps.
+    pub ramp_in: Vec<bool>,
     /// Paths with the tool's direction at every point: x, y, z, then the A
     /// and C angles in degrees. Unless `on_part`, positions are in the tool's
     /// own frame, where it stands upright.
@@ -6590,9 +6593,21 @@ pub fn post(job: &Job) -> Posted {
             continue;
         }
         let mut plan = plan_oriented(op, job, cut_so_far.as_ref());
-        // ---- collisions avoided: where the cutter would meet what holds the stock, it lifts over it ----
+        // ---- collisions avoided: where the cutter would meet what holds the stock, it goes round it, or
+        // where there is no way round lifts over it ----
         if job.collide.on && job.collide.avoid {
-            for kept in collide::avoid(&mut plan, op, held) {
+            let by_control = op.comp == CutComp::Control && plan.comp_leads.iter().any(|c| c.is_some());
+            let mut kept = collide::avoid(&mut plan, op, held, model_map.as_ref());
+            // A path the control moves off the outline by itself, parted: its pieces would be cut with the
+            // compensation off, the middle of the tool on the outline and half the tool in the part. So the
+            // radius is allowed for in the program instead, and it is said.
+            if by_control && plan.paths.iter().enumerate().any(|(n, _)| plan.comp_leads.get(n).copied().flatten().is_none()) {
+                let own = Op { comp: CutComp::Computed, ..(*op).clone() };
+                plan = plan_oriented(&own, job, cut_so_far.as_ref());
+                kept = collide::avoid(&mut plan, &own, held, model_map.as_ref());
+                plan.warnings.push("The control's compensation is not used: the path is parted to keep clear of what holds the stock, so the radius is allowed for in the program".into());
+            }
+            for kept in kept {
                 notes.extend(kept.says(op, *index, job.post.inch));
             }
         }
@@ -7147,7 +7162,8 @@ pub fn post(job: &Job) -> Posted {
                     o.push_str(&format!("G0 Z{}\n", num(h)));
                     hopped = Some(h);
                 }
-                None => o.push_str(&format!("G0 Z{}\n", num(retract.max(at[2] + 1.0)))),
+                // (up over whatever holds the stock, where that stands higher than the retract height)
+                None => o.push_str(&format!("G0 Z{}\n", num(travel.max(at[2] + 1.0)))),
             }
         }
         let z_of = |k: usize| job.top - plan.depths[k];
@@ -7155,7 +7171,7 @@ pub fn post(job: &Job) -> Posted {
         if op.kind == OpKind::Pocket {
             // level by level: every ring at one depth before going deeper
             for k in 0..plan.depths.len() {
-                for path in &plan.paths {
+                for (n, path) in plan.paths.iter().enumerate() {
                     o.push_str(&format!("G0 X{} Y{}\nG0 Z{}\n", num(path.pts[0][0]), num(path.pts[0][1]), num(retract)));
                     let mut f = Some(feed);
                     if op.ramp && path.closed {
@@ -7163,7 +7179,7 @@ pub fn post(job: &Job) -> Posted {
                         o.push_str(&format!("G1 Z{} F{}\n", num(above(k)), num(plunge)));
                         let from_here = ramp_round(&mut o, &path.pts, above(k), z_of(k));
                         lap(&mut o, &from_here, true, &mut f);
-                    } else if op.ramp && path.pts.len() > 1 {
+                    } else if (op.ramp || plan.ramp_in.get(n) == Some(&true)) && path.pts.len() > 1 {
                         o.push_str(&format!("G1 Z{} F{}\n", num(above(k)), num(plunge)));
                         if !ramp_to_and_fro(&mut o, &path.pts, above(k), z_of(k)) {
                             o.push_str(&format!("G1 Z{} F{}\n", num(z_of(k)), num(plunge)));
@@ -7218,8 +7234,12 @@ pub fn post(job: &Job) -> Posted {
                         if k > 0 && !path.closed {
                             // back to the start of an open path, above the work
                             o.push_str(&format!("G0 Z{}\nG0 X{} Y{}\n", num(travel), num(pts[0][0]), num(pts[0][1])));
+                            // (and, from up over what holds the stock, down again at rapid to just above it)
+                            if travel > retract + 1e-9 {
+                                o.push_str(&format!("G0 Z{}\n", num(retract)));
+                            }
                         }
-                        if op.ramp && pts.len() > 1 {
+                        if (op.ramp || plan.ramp_in.get(n) == Some(&true)) && pts.len() > 1 {
                             // an open path: to and fro down its first stretch
                             o.push_str(&format!("G1 Z{} F{}\n", num(above(k)), num(plunge)));
                             if !ramp_to_and_fro(&mut o, &pts, above(k), z_of(k)) {

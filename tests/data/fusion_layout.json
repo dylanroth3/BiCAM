@@ -1,0 +1,1510 @@
+{
+    "data": [
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "10 FLAT 3FL",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 10.0,
+                "RE": 0.0,
+                "TA": 0.0,
+                "shoulder-length": 25.0,
+                "LB": 30.0,
+                "LCF": 22.0,
+                "OAL": 72.0,
+                "SFDM": 10.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000001",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 1,
+                "length-offset": 1,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 1,
+                "turret": 0
+            },
+            "product-id": "PID-1",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "flat end mill",
+            "unit": "millimeters",
+            "vendor": "Made up",
+            "holder": {
+                "description": "ER16",
+                "guid": "h1",
+                "segments": [
+                    {
+                        "height": 30.0,
+                        "lower-diameter": 28.0,
+                        "upper-diameter": 40.0
+                    }
+                ],
+                "type": "holder",
+                "unit": "millimeters"
+            }
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "6 BALL",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 6.0,
+                "RE": 3.0,
+                "LB": 20.0,
+                "LCF": 12.0,
+                "OAL": 57.0,
+                "SFDM": 6.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000002",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 2,
+                "length-offset": 2,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 2,
+                "turret": 0
+            },
+            "product-id": "PID-2",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "ball end mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "12 BULL R1",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 12.0,
+                "RE": 1.0,
+                "LB": 40.0,
+                "LCF": 26.0,
+                "OAL": 83.0,
+                "SFDM": 12.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000003",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 3,
+                "length-offset": 3,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 3,
+                "turret": 0
+            },
+            "product-id": "PID-3",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "bull nose end mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "12 CHAMFER 90",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 12.0,
+                "TA": 45.0,
+                "LB": 25.0,
+                "LCF": 6.0,
+                "OAL": 70.0,
+                "SFDM": 12.0,
+                "tip-diameter": 0.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000004",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 4,
+                "length-offset": 4,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 4,
+                "turret": 0
+            },
+            "product-id": "PID-4",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "chamfer mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "50 FACE",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 50.0,
+                "RE": 0.8,
+                "TA": 0.0,
+                "LB": 40.0,
+                "LCF": 10.0,
+                "OAL": 60.0,
+                "SFDM": 22.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000005",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 5,
+                "length-offset": 5,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 5,
+                "turret": 0
+            },
+            "product-id": "PID-5",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "face mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "6 TAPER 3 DEG",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 6.0,
+                "RE": 0.5,
+                "TA": 3.0,
+                "LB": 30.0,
+                "LCF": 20.0,
+                "OAL": 75.0,
+                "SFDM": 8.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000006",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 6,
+                "length-offset": 6,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 6,
+                "turret": 0
+            },
+            "product-id": "PID-6",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "tapered mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "R2 CORNER ROUND",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 10.0,
+                "RE": 2.0,
+                "LB": 20.0,
+                "LCF": 4.0,
+                "OAL": 60.0,
+                "SFDM": 10.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000007",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 7,
+                "length-offset": 7,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 7,
+                "turret": 0
+            },
+            "product-id": "PID-7",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "radius mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "20 DOVETAIL",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 20.0,
+                "TA": 30.0,
+                "LB": 25.0,
+                "LCF": 6.0,
+                "OAL": 70.0,
+                "SFDM": 10.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000008",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 8,
+                "length-offset": 8,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 8,
+                "turret": 0
+            },
+            "product-id": "PID-8",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "dovetail mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "8 LOLLIPOP",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 8.0,
+                "RE": 4.0,
+                "LB": 40.0,
+                "LCF": 6.0,
+                "OAL": 80.0,
+                "SFDM": 6.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000009",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 9,
+                "length-offset": 9,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 9,
+                "turret": 0
+            },
+            "product-id": "PID-9",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "lollipop mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "25 X 4 SLOT",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 25.0,
+                "LB": 30.0,
+                "LCF": 4.0,
+                "OAL": 80.0,
+                "SFDM": 10.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000010",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 10,
+                "length-offset": 10,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 10,
+                "turret": 0
+            },
+            "product-id": "PID-10",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "slot mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "M10 X 1.5 THREAD MILL",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 7.9,
+                "TP": 1.5,
+                "LB": 25.0,
+                "LCF": 15.0,
+                "OAL": 64.0,
+                "SFDM": 8.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000011",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 11,
+                "length-offset": 11,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 11,
+                "turret": 0
+            },
+            "product-id": "PID-11",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "thread mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "6.8 DRILL",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 6.8,
+                "SIG": 135.0,
+                "LB": 45.0,
+                "LCF": 40.0,
+                "OAL": 90.0,
+                "SFDM": 6.8
+            },
+            "guid": "00000000-0000-0000-0000-000000000012",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 12,
+                "length-offset": 12,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 12,
+                "turret": 0
+            },
+            "product-id": "PID-12",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "drill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "10 SPOT 90",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 10.0,
+                "SIG": 90.0,
+                "LB": 25.0,
+                "LCF": 5.0,
+                "OAL": 70.0,
+                "SFDM": 10.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000013",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 13,
+                "length-offset": 13,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 13,
+                "turret": 0
+            },
+            "product-id": "PID-13",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "spot drill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "3.15 CENTRE DRILL",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 8.0,
+                "SIG": 60.0,
+                "LB": 10.0,
+                "LCF": 4.0,
+                "OAL": 50.0,
+                "SFDM": 8.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000014",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 14,
+                "length-offset": 14,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 14,
+                "turret": 0
+            },
+            "product-id": "PID-14",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "center drill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "M8 COUNTERBORE",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 15.0,
+                "LB": 30.0,
+                "LCF": 12.0,
+                "OAL": 100.0,
+                "SFDM": 12.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000015",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 15,
+                "length-offset": 15,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 15,
+                "turret": 0
+            },
+            "product-id": "PID-15",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "counter bore",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "16 COUNTERSINK 90",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 16.0,
+                "SIG": 90.0,
+                "LB": 20.0,
+                "LCF": 8.0,
+                "OAL": 60.0,
+                "SFDM": 10.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000016",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 16,
+                "length-offset": 16,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 16,
+                "turret": 0
+            },
+            "product-id": "PID-16",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "counter sink",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "10 H7 REAMER",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 10.0,
+                "LB": 40.0,
+                "LCF": 30.0,
+                "OAL": 130.0,
+                "SFDM": 10.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000017",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 17,
+                "length-offset": 17,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 17,
+                "turret": 0
+            },
+            "product-id": "PID-17",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "reamer",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "20 BORING BAR",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 20.0,
+                "LB": 60.0,
+                "LCF": 10.0,
+                "OAL": 120.0,
+                "SFDM": 16.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000018",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 18,
+                "length-offset": 18,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 18,
+                "turret": 0
+            },
+            "product-id": "PID-18",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "boring bar",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "M8 X 1.25 TAP",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 8.0,
+                "TP": 1.25,
+                "LB": 30.0,
+                "LCF": 20.0,
+                "OAL": 90.0,
+                "SFDM": 6.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000019",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 19,
+                "length-offset": 19,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 19,
+                "turret": 0
+            },
+            "product-id": "PID-19",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "tap right hand",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "M6 TAP LH",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 6.0,
+                "TP": 1.0,
+                "LB": 25.0,
+                "LCF": 15.0,
+                "OAL": 80.0,
+                "SFDM": 4.5
+            },
+            "guid": "00000000-0000-0000-0000-000000000020",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 20,
+                "length-offset": 20,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 20,
+                "turret": 0
+            },
+            "product-id": "PID-20",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "tap left hand",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "6 PROBE",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 6.0,
+                "LB": 50.0,
+                "LCF": 6.0,
+                "OAL": 100.0,
+                "SFDM": 4.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000021",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 21,
+                "length-offset": 21,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 21,
+                "turret": 0
+            },
+            "product-id": "PID-21",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "probe",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "FORM CUTTER",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 12.0,
+                "LB": 30.0,
+                "LCF": 10.0,
+                "OAL": 70.0,
+                "SFDM": 12.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000022",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 22,
+                "length-offset": 22,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 22,
+                "turret": 0
+            },
+            "product-id": "PID-22",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "form mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "6 BACK CHAMFER",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 6.0,
+                "TA": 45.0,
+                "LB": 30.0,
+                "LCF": 3.0,
+                "OAL": 60.0,
+                "SFDM": 4.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000023",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 23,
+                "length-offset": 23,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 23,
+                "turret": 0
+            },
+            "product-id": "PID-23",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "back chamfer deburr",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "8 FLAT R0.5",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 8.0,
+                "RE": 0.5,
+                "LB": 25.0,
+                "LCF": 19.0,
+                "OAL": 63.0,
+                "SFDM": 8.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000024",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 24,
+                "length-offset": 24,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 24,
+                "turret": 0
+            },
+            "product-id": "PID-24",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "flat end mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "1/2 FLAT 4FL",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 0.5,
+                "RE": 0.0,
+                "LB": 1.5,
+                "LCF": 1.25,
+                "OAL": 3.0,
+                "SFDM": 0.5
+            },
+            "guid": "00000000-0000-0000-0000-000000000025",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 25,
+                "length-offset": 25,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 25,
+                "turret": 0
+            },
+            "product-id": "PID-25",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "flat end mill",
+            "unit": "inches",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 5.0,
+                "LB": 18.0,
+                "LCF": 13.0,
+                "OAL": 57.0,
+                "SFDM": 6.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000026",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 26,
+                "length-offset": 26,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 26,
+                "turret": 0
+            },
+            "product-id": "PID-26",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "flat end mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "NOTHING TO GO BY",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "LB": 18.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000027",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 27,
+                "length-offset": 27,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 27,
+                "turret": 0
+            },
+            "product-id": "PID-27",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "flat end mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "STUB",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 3.0,
+                "RE": 0.0,
+                "LB": 15.0,
+                "LCF": 5.0,
+                "OAL": 38.0,
+                "SFDM": 3.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000032",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 32,
+                "length-offset": 32,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 32,
+                "turret": 0
+            },
+            "product-id": "PID-32",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "flat end mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "STUB",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 3.0,
+                "RE": 1.5,
+                "LB": 15.0,
+                "LCF": 5.0,
+                "OAL": 38.0,
+                "SFDM": 3.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000033",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 33,
+                "length-offset": 33,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 33,
+                "turret": 0
+            },
+            "product-id": "PID-33",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "ball end mill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "JOBBER",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 5.0,
+                "SIG": 118.0,
+                "LB": 40.0,
+                "LCF": 30.0,
+                "OAL": 86.0,
+                "SFDM": 5.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000034",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 34,
+                "length-offset": 34,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 34,
+                "turret": 0
+            },
+            "product-id": "PID-34",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "drill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "JOBBER",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 5.0,
+                "SIG": 118.0,
+                "LB": 60.0,
+                "LCF": 50.0,
+                "OAL": 110.0,
+                "SFDM": 5.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000035",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 35,
+                "length-offset": 35,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 35,
+                "turret": 0
+            },
+            "product-id": "PID-35",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "drill",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "OD ROUGH RIGHT",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 0.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000028",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 28,
+                "length-offset": 28,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 28,
+                "turret": 0
+            },
+            "product-id": "PID-28",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "turning general",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "OD GROOVE 3",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 0.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000029",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 29,
+                "length-offset": 29,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 29,
+                "turret": 0
+            },
+            "product-id": "PID-29",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "turning grooving",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "description": "ER32 HOLDER",
+            "guid": "h",
+            "segments": [
+                {
+                    "height": 40.0,
+                    "lower-diameter": 32.0,
+                    "upper-diameter": 50.0
+                }
+            ],
+            "type": "holder",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "LASER HEAD",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 0.2
+            },
+            "guid": "00000000-0000-0000-0000-000000000030",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 30,
+                "length-offset": 30,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 30,
+                "turret": 0
+            },
+            "product-id": "PID-30",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "laser cutter",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        },
+        {
+            "BMC": "carbide",
+            "GRADE": "Mill Generic",
+            "description": "WATERJET HEAD",
+            "geometry": {
+                "CSP": false,
+                "HAND": true,
+                "NOF": 3,
+                "NT": 1,
+                "DC": 1.0
+            },
+            "guid": "00000000-0000-0000-0000-000000000031",
+            "post-process": {
+                "break-control": false,
+                "comment": "",
+                "diameter-offset": 31,
+                "length-offset": 31,
+                "live": true,
+                "manual-tool-change": false,
+                "number": 31,
+                "turret": 0
+            },
+            "product-id": "PID-31",
+            "product-link": "",
+            "start-values": {
+                "presets": [
+                    {
+                        "guid": "p",
+                        "name": "Default",
+                        "n": 10000,
+                        "v_f": 500
+                    }
+                ]
+            },
+            "type": "waterjet",
+            "unit": "millimeters",
+            "vendor": "Made up"
+        }
+    ],
+    "version": 16
+}

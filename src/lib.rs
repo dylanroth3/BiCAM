@@ -4,4 +4,5 @@ pub mod mastercam;
 pub mod recover;
 pub mod sender;
 pub mod stock;
+pub mod toolimport;
 pub mod update;

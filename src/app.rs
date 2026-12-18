@@ -2200,17 +2200,14 @@ impl App {
                 self.write_doc(idx, path);
             }
             Picked::ImportLibrary(path) => {
-                // BiCAM's own library is a list written as text; a Mastercam one (.tooldb) is a database, told by
-                // how the file begins, whatever it is called. (Before 2026-12-17 only BiCAM's own could be read.)
-                // (nothing of either kind comes near this size: a file that does is not read into memory)
+                // BiCAM's own library, or another program's tool list: a Mastercam library (.tooldb), a Fusion 360 one
+                // (.json or .tools), or a table from a spreadsheet (.csv). Which it is, is told by what is in the
+                // file, whatever it is called. (Before 2026-12-17 only BiCAM's own could be read.)
+                // (nothing of any kind comes near this size: a file that does is not read into memory)
                 let small = std::fs::metadata(&path).map_err(|e| e.to_string()).and_then(|m| if m.len() > 512 * 1024 * 1024 { Err("The file is too big to be a tool library.".to_string()) } else { Ok(()) });
-                let read = small.and_then(|_| std::fs::read(&path).map_err(|e| e.to_string())).and_then(|bytes| {
-                    if bicam::mastercam::is_database(&bytes) {
-                        bicam::mastercam::tools(&bytes).map(|got| (got.notes(), got.tools, "Mastercam library "))
-                    } else {
-                        let text = String::from_utf8(bytes).map_err(|_| "It is neither a BiCAM tool library (.json) nor a Mastercam one (.tooldb).".to_string())?;
-                        serde_json::from_str::<Vec<bicam::stock::LibraryTool>>(&text).map(|tools| (Vec::new(), tools, "")).map_err(|e| e.to_string())
-                    }
+                let read = small.and_then(|_| std::fs::read(&path).map_err(|e| e.to_string())).and_then(|bytes| bicam::toolimport::read(&bytes)).map(|read| match read {
+                    bicam::toolimport::Read::Own(tools) => (Vec::new(), tools, String::new()),
+                    bicam::toolimport::Read::Other(got) => (got.notes(), got.tools, if got.from.is_empty() { "the table ".to_string() } else { format!("{} library ", got.from) }),
                 });
                 match read {
                     Ok((notes, tools, whose)) => {
@@ -2326,7 +2323,9 @@ impl App {
                 }
             }
             Picked::ExportLibrary(path) => {
-                let text = serde_json::to_string_pretty(&self.settings.library).unwrap_or_default();
+                // (a table for a spreadsheet if the name asks for one; otherwise BiCAM's own library)
+                let as_table = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+                let text = if as_table { bicam::toolimport::to_table(&self.settings.library) } else { serde_json::to_string_pretty(&self.settings.library).unwrap_or_default() };
                 match std::fs::write(&path, text) {
                     Ok(()) => self.status = Some((format!("Saved the library to {}", path.display()), 0.0)),
                     Err(e) => self.error = Some(format!("Could not save {}:\n{}", path.display(), e)),
@@ -5783,13 +5782,13 @@ impl App {
                 egui::TopBottomPanel::bottom("library_file_buttons").show_inside(ui, |ui| {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Import...").on_hover_text("Add the tools from a library file: one of BiCAM's own (.json), or a Mastercam tool library (.tooldb), whose mill tools are brought in").clicked() {
+                        if ui.button("Import...").on_hover_text("Add the tools from a file: one of BiCAM's own libraries (.json), a Mastercam tool library (.tooldb), a Fusion 360 one (.json or .tools), or a table of tools from a spreadsheet (.csv)").clicked() {
                             let ctx = ui.ctx().clone();
-                            self.pick(&ctx, || rfd::FileDialog::new().add_filter("Tool library (BiCAM .json, Mastercam .tooldb)", &["json", "tooldb", "TOOLDB"]).add_filter("All files", &["*"]).pick_file().map(Picked::ImportLibrary));
+                            self.pick(&ctx, || rfd::FileDialog::new().add_filter("Tool lists (.json, .tooldb, .tools, .csv)", &["json", "tooldb", "tools", "csv", "tsv", "txt", "JSON", "TOOLDB", "TOOLS", "CSV"]).add_filter("All files", &["*"]).pick_file().map(Picked::ImportLibrary));
                         }
-                        if ui.button("Export...").on_hover_text("Save the whole library to a file, to back it up or share it").clicked() {
+                        if ui.button("Export...").on_hover_text("Save the whole library to a file, to back it up or share it: as a BiCAM library (.json), or, by ending its name in .csv, as a table to open in a spreadsheet").clicked() {
                             let ctx = ui.ctx().clone();
-                            self.pick(&ctx, || rfd::FileDialog::new().add_filter("Tool library", &["json"]).set_file_name("tool-library.json").save_file().map(Picked::ExportLibrary));
+                            self.pick(&ctx, || rfd::FileDialog::new().add_filter("BiCAM tool library (.json)", &["json"]).add_filter("Table for a spreadsheet (.csv)", &["csv"]).set_file_name("tool-library.json").save_file().map(Picked::ExportLibrary));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let n = self.settings.library.len();
@@ -6920,6 +6919,11 @@ impl App {
     /// Import a library file into the tool library, as if it had been picked in the file dialog.
     pub(crate) fn walk_import_library(&mut self, path: &std::path::Path) {
         self.picked(Picked::ImportLibrary(path.to_path_buf()));
+    }
+
+    /// Export the tool library to a file, as if its name had been given in the file dialog.
+    pub(crate) fn walk_export_library(&mut self, path: &std::path::Path) {
+        self.picked(Picked::ExportLibrary(path.to_path_buf()));
     }
 
     /// Put these tools in place of the tool library's.

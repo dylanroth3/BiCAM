@@ -7,51 +7,9 @@
 //! The database is read by the small reader at the foot of this file, which only ever reads, and takes nothing
 //! in the file on trust: a file it cannot follow is refused.
 
-use crate::stock::{LibraryTool, ToolBody, ToolKind, ToolShape};
+use crate::stock::{LibraryTool, ToolKind, ToolShape};
+use crate::toolimport::{Imported, body, by_corner, corner_of, round, tell_apart};
 use std::collections::{HashMap, HashSet};
-
-/// What came out of a Mastercam library.
-#[derive(Debug, Default)]
-pub struct Imported {
-    pub tools: Vec<LibraryTool>,
-    /// Lathe tools, which are left out.
-    pub lathe: usize,
-    /// Tools left out for having nothing to go by: no measurements, or no diameter.
-    pub unreadable: usize,
-    /// How many of the tools were given in inches, and are now in millimetres.
-    pub inch: usize,
-    /// How many are of a type other than the end mills the layout was checked on.
-    pub unproved: usize,
-    /// Types that BiCAM has no like for, with the type each came in as.
-    pub nearest: Vec<(String, &'static str)>,
-}
-
-impl Imported {
-    /// What to tell the user beyond the count of tools: one line for each thing worth knowing.
-    pub fn notes(&self) -> Vec<String> {
-        let mut notes = Vec::new();
-        let s = |n: usize| if n == 1 { "" } else { "s" };
-        if self.inch > 0 {
-            notes.push(format!("{} tool{} given in inches {} now in millimetres.", self.inch, s(self.inch), if self.inch == 1 { "is" } else { "are" }));
-        }
-        if self.lathe > 0 {
-            notes.push(format!("{} lathe tool{} left out: a Mastercam lathe tool is a holder and an insert, which is not read yet.", self.lathe, s(self.lathe)));
-        }
-        if self.unreadable > 0 {
-            notes.push(format!("{} tool{} left out for having no diameter or no measurements.", self.unreadable, s(self.unreadable)));
-        }
-        for (theirs, ours) in &self.nearest {
-            notes.push(format!("Mastercam's {theirs} came in as the nearest type here, {ours}."));
-        }
-        if self.unproved > 0 {
-            notes.push(format!("{} tool{} of a type other than end mills: check {} angle and lengths, which have not been proved against Mastercam.", self.unproved, s(self.unproved), if self.unproved == 1 { "its" } else { "their" }));
-        }
-        if !self.tools.is_empty() {
-            notes.push("Stick-out and holder are not part of a Mastercam tool: each has a starting figure to correct.".to_string());
-        }
-        notes
-    }
-}
 
 /// Whether a file's first bytes are those of a database, which is what a `.tooldb` is.
 pub fn is_database(bytes: &[u8]) -> bool {
@@ -98,7 +56,7 @@ pub fn tools(bytes: &[u8]) -> Result<Imported, String> {
     let (centre, cbore, bore) = (also("TlToolCenterDrill")?, also("TlToolCounterBore")?, also("TlToolBoring")?);
     let lathe: HashSet<Vec<u8>> = also("TlToolLathe")?.rows.into_keys().collect();
 
-    let mut out = Imported::default();
+    let mut out = Imported { from: "Mastercam", also: vec!["Stick-out and holder are not part of a Mastercam tool: each has a starting figure to correct.".to_string()], ..Imported::default() };
     let id_at = tools.column("ID").ok_or(missing)?;
     for row in &tools.rows {
         let Some(id) = row.get(id_at).and_then(Value::blob) else {
@@ -126,7 +84,7 @@ pub fn tools(bytes: &[u8]) -> Result<Imported, String> {
 
         // ---- its type: by Mastercam's number for it, or failing that by which table has more about it ----
         let number = mill.int("MCToolType").unwrap_or(0);
-        let (theirs, mut kind, nearest) = match TYPES.iter().find(|t| t.0 == number) {
+        let (theirs, kind, nearest) = match TYPES.iter().find(|t| t.0 == number) {
             Some(t) => (t.1.to_string(), t.2, t.3),
             None => {
                 let kind = if thread.get(id).is_some() {
@@ -151,17 +109,14 @@ pub fn tools(bytes: &[u8]) -> Result<Imported, String> {
                 (format!("tool type {number}"), kind, true)
             }
         };
-        // (an end mill is what its corner makes it, whatever it is filed as)
-        if kind == ToolKind::Flat && corner > 1e-6 {
-            kind = if corner >= diameter / 2.0 - 1e-3 { ToolKind::Ball } else { ToolKind::BullNose };
-        }
-        if nearest && !out.nearest.iter().any(|n| n.0 == theirs) {
-            out.nearest.push((theirs, kind.name()));
+        let kind = by_corner(kind, diameter, corner);
+        if nearest {
+            out.nearest(&theirs, kind);
         }
 
         let mut shape = ToolShape::new(diameter, kind);
         if kind.cornered() {
-            shape.corner = corner.min(diameter / 2.0);
+            shape.corner = corner_of(kind, diameter, corner);
         }
         if kind.pointed() {
             // (the angle across the tip: a drill's is in the drills' table; an end mill's row has 180 for none)
@@ -177,22 +132,8 @@ pub fn tools(bytes: &[u8]) -> Result<Imported, String> {
             }
         }
 
-        // ---- its lengths: what Mastercam has of them, and a starting figure for the rest ----
-        let mut body = ToolBody::guess(shape);
-        let flute = mm(&mill, "CuttingDepth");
-        if let Some(flute) = flute {
-            body.flute_len = flute;
-        }
-        if let Some(shank) = mm(&mill, "ArborDiameter") {
-            body.shank_dia = shank;
-        }
-        // (it sticks out at least to its shoulder, and no further than it is long)
-        let mut stickout = body.stickout.max(mm(&mill, "ShoulderLength").unwrap_or(0.0));
-        if let Some(overall) = mm(&mill, "OverallLength") {
-            stickout = stickout.min(overall);
-        }
-        body.stickout = stickout.max(body.flute_len);
-        body.measured = true;
+        // ---- its lengths: what Mastercam has of them, and a starting figure for how far it sticks out ----
+        let body = body(shape, mm(&mill, "CuttingDepth"), mm(&mill, "ArborDiameter"), None, mm(&mill, "ShoulderLength"), mm(&mill, "OverallLength"));
 
         let name = item.and_then(|i| i.text("Name")).map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         let name = name.or_else(|| mill.text("MfgToolCode").map(|n| n.trim().to_string()).filter(|n| !n.is_empty())).unwrap_or_else(|| format!("{} mm {}", diameter, kind.name()));
@@ -204,12 +145,8 @@ pub fn tools(bytes: &[u8]) -> Result<Imported, String> {
         }
         out.tools.push(LibraryTool { name, shape, body });
     }
+    tell_apart(&mut out.tools);
     Ok(out)
-}
-
-/// To a thousandth of a millimetre (or of a degree): an inch figure times 25.4 is not left with a tail.
-fn round(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
 }
 
 // ---- the reader: tables out of an SQLite database file, and nothing more -----------------------------------

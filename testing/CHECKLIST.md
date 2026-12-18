@@ -789,6 +789,22 @@ through before running one: the changes of station above all.
 - [ ] **Not a library:** Import a file that is not one (pick All files, then any program): it should be refused
   with a message, and the library left alone.
 
+## 0o. Tools from Fusion 360 and from a spreadsheet (new 2026-12-17)
+
+- [ ] **A Fusion 360 library:** in Fusion's tool library, Export a library (.json or .tools). In BiCAM: Machine,
+  Tool library, **Import...**, and pick it. The window should say how many tools were added from the Fusion 360
+  library, with lines for lathe tools and holders left out. Compare three or four tools with Fusion: diameter,
+  corner radius, flute length, shank diameter and stick-out (Fusion's length below holder). For a drill and a
+  chamfer mill check the angle too (a 90 degree chamfer mill should show 90). Send back any that differ.
+- [ ] **A table:** in a spreadsheet, make a table with the headings Name, Type, Dia (in), LOC (in) and a few
+  rows, save it as .csv and import it. The tools should come in, in millimetres. Try a fraction (1/4) as a
+  diameter.
+- [ ] **Out and back:** **Export...**, and give a name ending in .csv. Open it in a spreadsheet: one row a tool,
+  in millimetres. Change a diameter, save it, and import it: the changed tool should be added as a new tool (the
+  old one stays), and the others should be said to be in the library already.
+- [ ] **Still its own:** Export with a name ending in .json, and import that: 0 tools added, all in the library
+  already.
+
 ## 0j. The recreated job's box, made shorter (new 2026-12-15)
 
 - [ ] **Short to begin with:** open `samples/citizen_m32_pin.nc` in the CAM layout. The green RECREATED FROM THE PROGRAM box should hold one line ("14 toolpaths and the part's profile were made from this program. The program itself is unchanged."), a **Notes (7)** button in its corner, and Post from the job and Forget this job. No list of notes.

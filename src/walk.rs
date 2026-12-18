@@ -1152,6 +1152,56 @@ mod tests {
         assert_eq!(stage.app.walk_library(), own);
     }
 
+    /// Import in the tool library also takes a Fusion 360 library (zipped as a .tools file here) and a table from
+    /// a spreadsheet, and Export writes the library as such a table, which reads back as the library it was.
+    #[test]
+    fn a_fusion_library_and_a_table_are_imported_and_the_library_goes_out_as_a_table() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = scratch("tool_lists");
+        let (mut stage, seen) = started(Layout::Cam, &root.join("samples").join("mill.nc"));
+        let own = bicam::stock::LibraryTool::starter_set();
+        let seen = click(&mut stage, &seen, "Machine");
+        click(&mut stage, &seen, "Tool library...");
+        let said = |seen: &Seen, what: &str| seen.said.iter().any(|s| s.contains(what));
+
+        // ---- a Fusion 360 library ----
+        stage.app.walk_import_library(&root.join("tests/data/fusion_layout.tools"));
+        let seen = stage.settle().unwrap();
+        assert!(stage.app.walk_said().1.is_empty(), "{:?}", stage.app.walk_said());
+        let with_fusion = stage.app.walk_library();
+        assert_eq!(with_fusion.len(), own.len() + 30);
+        assert_eq!(stage.app.walk_library_chosen().as_deref(), Some("10 FLAT 3FL"));
+        assert!(said(&seen, "Added 30 tools from Fusion 360 library"), "{:?}", seen.said);
+        for what in ["2 lathe tools left out: a Fusion 360 lathe tool", "3 entries left out that are not a cutting tool", "Holders are not brought in"] {
+            assert!(said(&seen, what), "no “{what}” in {:?}", seen.said);
+        }
+
+        // ---- the library out as a table for a spreadsheet, by the ending of the name given ----
+        let table = dir.join("tool-library.csv");
+        stage.app.walk_export_library(&table);
+        stage.settle().unwrap();
+        assert!(stage.app.walk_said().0.contains("Saved the library to"), "{:?}", stage.app.walk_said());
+        let written = std::fs::read_to_string(&table).expect("the table is written");
+        assert!(written.starts_with("Name,Type,Diameter (mm),") && written.lines().count() == with_fusion.len() + 1, "{}", written.lines().next().unwrap_or(""));
+
+        // ---- and back in from the table: the tools it had, none of the library's own twice ----
+        stage.app.walk_set_library(own.clone());
+        stage.app.walk_import_library(&table);
+        let seen = stage.settle().unwrap();
+        assert!(stage.app.walk_said().1.is_empty(), "{:?}", stage.app.walk_said());
+        assert_eq!(stage.app.walk_library(), with_fusion);
+        assert!(said(&seen, "Added 30 tools from the table") && said(&seen, &format!("({} already in the library)", own.len())), "{:?}", seen.said);
+
+        // ---- BiCAM's own library is still written and read as it was ----
+        let json = dir.join("tool-library.json");
+        stage.app.walk_export_library(&json);
+        stage.app.walk_set_library(Vec::new());
+        stage.app.walk_import_library(&json);
+        stage.settle().unwrap();
+        assert!(std::fs::read_to_string(&json).unwrap().trim_start().starts_with('['));
+        assert_eq!(stage.app.walk_library(), with_fusion);
+    }
+
     /// A program that hands its part to the sub-spindle opens in the CAM layout with nothing found against it:
     /// the hand-over is in the list, and the work on the back of the part is not taken for work at the front.
     /// Before 2026-12-15 the Citizen sample opened with six collisions and two toolpaths said to be out of order.

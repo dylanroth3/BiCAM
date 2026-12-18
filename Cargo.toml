@@ -21,6 +21,8 @@ serde = { version = "1", features = ["derive"] }
 # (float_roundtrip: a number read back from a file is the number that was written, to the last digit; without it
 # a job saved and opened again could be a hair different from the job that was saved)
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+# (already built for other crates here: it opens the zip a Fusion 360 .tools library is)
+miniz_oxide = "0.8"
 serialport = { version = "4", default-features = false }
 # (the picture library the window toolkit already brings in for the icon: it writes the PNG that --shot saves)
 image = { version = "0.25", default-features = false, features = ["png"] }

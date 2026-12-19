@@ -993,7 +993,10 @@ fn draw_tool(painter: &egui::Painter, project: impl Fn(V3) -> Pos2, w: V3, tip: 
         }
         _ => outline.push((0.0, r, FLUTE)),
     }
-    outline.push((flute, r, FLUTE));
+    // (a dovetail cutter narrows upwards from its foot, by its angle: 60 degrees where none is given. Before
+    // 2026-12-18 it was drawn as a disc, like a T-slot cutter)
+    let top = if shape.kind == ToolKind::Dovetail { (r - flute * (if shape.taper > 0.0 { shape.taper } else { 30.0 }).clamp(1.0, 80.0).to_radians().tan()).max(r * 0.15) } else { r };
+    outline.push((flute, top, FLUTE));
     let [(shank_r, shank_at, shank_len), (holder_r, holder_at, holder_len)] = body.upper_parts();
     if shank_len > 0.0 {
         outline.push((shank_at, shank_r, SHANK));
@@ -1866,8 +1869,18 @@ impl Preview {
     /// The rapids and the holders that went into the solid, and the cm3 taken off it, as far as it is cut: for
     /// the walk-through's tests.
     pub fn solid_says(&self) -> Option<(usize, usize, f64)> {
+        // (cut by a tool that reaches under an overhang, it is kept as a true solid: see `voxel_mode`)
+        if let Some(v) = self.vox.as_ref().filter(|_| self.solid && self.voxel_mode && self.lathe.is_none()) {
+            return Some((v.rapid_hits, v.holder_hits, v.removed_volume() / 1000.0));
+        }
         // (a turned bar has a solid of its own, which has no holder to run into anything)
         self.stock.as_ref().map(|s| (s.rapid_hits, s.holder_hits, s.removed_volume() / 1000.0)).or_else(|| self.lathe.as_ref().filter(|_| self.solid).map(|s| (s.rapid_hits, 0, s.removed_volume() / 1000.0)))
+    }
+
+    /// Which way is up on the screen, in the axes of what is shown: for the walk-through's tests.
+    #[allow(dead_code)]
+    pub fn up_on_screen(&self) -> V3 {
+        self.basis().1
     }
 
     /// Where the simulated tool is on the screen, as last drawn: for the walk-through's tests.
@@ -1886,8 +1899,11 @@ impl Preview {
                 let (se, ce) = self.elev.sin_cos();
                 let (r, u) = ([cy, sy, 0.0], [-sy * se, cy * se, ce]);
                 // the view is held to the part as it was drawn, not to the axes: see `scene`.
-                // (the cut stock shown as a height field can only be looked at from above its own Z)
-                match self.scene.filter(|_| !(self.solid && !self.voxel_mode)) {
+                // (not with the solid shown: the cut stock is looked at as it stands on the machine, Z up and the
+                // tool above it. Kept as a height field it can be looked at no other way; and kept as a true solid,
+                // for a tool that cuts under an overhang, it is shown the same, so that two setups cut from the
+                // bottom do not come up one the right way up and the other with its vise and tool underneath)
+                match self.scene.filter(|_| !self.solid) {
                     Some((m, _)) => {
                         let turn = |v: V3| [0, 1, 2].map(|k| m[k][0] * v[0] + m[k][1] * v[1] + m[k][2] * v[2]);
                         (turn(r), turn(u))
@@ -3593,7 +3609,11 @@ impl Preview {
                     if caught_up && sim_active {
                         if let Some(p) = self.sim_pos {
                             let sg = &segs[sim_idx];
-                            if !hidden(sg) {
+                            // (the approach before the first cut starts from nowhere known, taken as the origin:
+                            // it is not cut while it is under way either, see `update_voxels`. What is cut here
+                            // stays cut, so played through it left a groove from the zero to where the tool begins)
+                            let from_unknown = sg.kind == MoveKind::Rapid && segs[..sim_idx].iter().all(|s| s.kind == MoveKind::Rapid);
+                            if !hidden(sg) && !from_unknown {
                                 let tool = tool_lookup(&self.tools, &self.tool_hints, sg.tool);
                                 let now = self.sim_rot.map(|r| r.map(|v| v as f32)).unwrap_or(sg.rot_from);
                                 let body = self.bodies.get(&sg.tool).copied().unwrap_or_else(|| ToolBody::guess(tool));

@@ -789,6 +789,61 @@ through before running one: the changes of station above all.
 - [ ] **Not a library:** Import a file that is not one (pick All files, then any program): it should be refused
   with a message, and the library left alone.
 
+## 0p. Dovetail prep (new 2026-12-18)
+
+- [ ] **The cutter:** with no dovetail cutter of the jaws' angle in the tool library, the window offers **Add a
+  cutter to the library...**. Press it: the Tool library should open on a new dovetail cutter with the right
+  Taper (45 for 45 degree jaws). Put in its real diameter at the foot and its cutting height (Flute length),
+  and give it a name. Back in the Dovetail prep window it should be the cutter chosen. Until its sizes are
+  changed, a red cross says so and no job is made. The sizes can be put in at **Cutter's diameter, height**
+  under Tools as well, without going to the library.
+
+- [ ] **The window:** open a part's job in the CAM layout, then Machine, **Dovetail prep...**. The stock's sizes
+  should be the job's, and the picture should show the stock on the jaws from the end, the part inside it.
+- [ ] **Your vise:** put in the jaw's Step and Corner clearance from the vise's drawing, and the dovetail's
+  Width, Depth and Angle. The orange line about starting figures should go. Tell me the real figures, so the
+  starting ones can be made sensible.
+- [ ] **Under the part:** set it to the dovetail's depth plus a tab. The job's stock should grow underneath by
+  that much (look at Stock in the job's list).
+- [ ] **The checks:** make Depth more than the jaw's Step: a red cross, "Too deep", and the picture's lines turn
+  red. Make Width more than three quarters of the stock: an orange "!". Make it wider than the part: "reaches
+  beyond the finished part". Do the checks agree with the guide's pictures?
+- [ ] **The prep setup (changed 2026-12-18: no new tab):** with every check ticked or "!", press **Add the prep
+  setup**. No tab should open. The job should gain a first setup named Dovetail prep, on its own work offset,
+  with the stock turned over in a vise and two toolpaths: Rough the shoulders, Cut the dovetail. Its lines
+  should lie along the stock where the dovetail goes, and should not show in the part's own setup. Play it.
+  Read the program: the dovetail cutter should come in from off one end of the stock at depth and leave off
+  the other, and never plunge or lift in the cut. Is the stock turned over the way you would turn it? Press
+  the button again: it should be greyed, and say the job has its prep setup.
+- [ ] **Its solid:** in the Dovetail prep setup press **Solid**. The stock should stand the right way up in its
+  vise, the tool above it, as the Dovetail removal setup does. In the Machinist layout play it through: the
+  face of the dovetail should be left whole, with no groove from the zero to where the first tool begins.
+- [ ] **A piece of stock with no job:** untick **Sizes from this job** and type the stock's sizes. The button
+  should read **Make the prep job**, and make a job of its own in a new tab, as before.
+- [ ] **The stop pin:** if your vise has a pin between the jaws, tick **Cut a slot for it** under Jaws and give
+  the slot's width, depth and place. The picture should show the slot's floor as a line across the dovetail,
+  and the prep setup should have a third toolpath, Cut the pin slot, that runs across the dovetail from off one
+  side of the stock to off the other. With a slot narrower than the end mill that roughs the shoulders, **Pin
+  slot end mill** should name a smaller one, and the setup should have three tools. Does the slot suit your pin? Tell me the pin's size and how tall it stands.
+- [ ] **Taking it off:** with the part's job in front and stock left Under the part, the
+  window should show **Taking the dovetail off** under the checks: what comes off, the part's flat sides, how
+  much the jaws hold, and the facing tool. Press **Add the removal setup**. The job should gain a setup named
+  Dovetail removal, on the work offset chosen (the next one if none is), with the part upside down in a vise and two toolpaths: Face off
+  the dovetail, and Finish the bottom face. Are the jaws below the cut, and is the Z zero (the face the part
+  rests on) where you would set it? Open the window again: it should say the job has its removal setup.
+- [ ] **Work offsets, in cutting order (changed 2026-12-18):** above **Add the prep setup**, **Work offset** should
+  say G54, with a grey line beside it saying your part's setup moves to G55. Press the button: the job should
+  read Dovetail prep on G54, your part on G55, and the removal (added after) on G56, in the list and in each
+  program. Choose another offset for the prep instead and your part should stay where it is; choose one the
+  job already uses and an orange line should say which setup is on it. Under **Facing tool**, **Work offset**
+  starts at the one after the job's highest.
+- [ ] **Prep first, then the removal, in one tab:** with stock left Under the part, press **Add the prep setup**.
+  The window should stay open, still offering **Add the removal setup**. Press it: the same job, in the same
+  tab, should now read Dovetail prep, your part's setup, Dovetail removal, on G54, G55 and G56. Open the
+  window again with any of the three in hand: it should still be about your part, with neither left to add.
+- [ ] **On the machine (when you are ready):** cut one in scrap or wax first, and try it in the vise: does it
+  rest on the jaw tops and the angled faces, with a gap under it?
+
 ## 0o. Tools from Fusion 360 and from a spreadsheet (new 2026-12-17)
 
 - [ ] **A Fusion 360 library:** in Fusion's tool library, Export a library (.json or .tools). In BiCAM: Machine,

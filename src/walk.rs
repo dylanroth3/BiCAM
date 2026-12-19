@@ -1202,6 +1202,310 @@ mod tests {
         assert_eq!(stage.app.walk_library(), with_fusion);
     }
 
+    /// The dovetail is cut in a setup of the part's own job, added at the head of its setups: no new tab. The
+    /// window stays, and the removal is still on offer from it, added to the same job. Before 2026-12-18 the
+    /// dovetail was cut in a job of its own in a new tab, where the window closed with no removal to add; and
+    /// asked for twice it made two.
+    #[test]
+    fn the_dovetail_prep_is_a_setup_of_the_part_s_job() {
+        use bicam::stock::{LibraryTool, ToolKind};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut stage, _) = started(Layout::Cam, &root.join("samples").join("plate.dxf"));
+        let said = |seen: &Seen, what: &str| seen.said.iter().any(|s| s.contains(what));
+        let has = |seen: &Seen, what: &str| seen.controls.iter().any(|c| c.name == what);
+        let mut library = stage.app.walk_library();
+        let mut cutter = LibraryTool::new("Dovetail cutter 45°", 19.0, ToolKind::Dovetail);
+        cutter.shape.taper = 45.0;
+        cutter.body.flute_len = 6.0;
+        library.push(cutter);
+        stage.app.walk_set_library(library);
+        stage.app.walk_change_job(|job| {
+            job.stock.bottom = 6.0;
+            job.place();
+        });
+        let part = stage.app.walk_doc().unwrap();
+        let (drawing, cuts, own) = { let job = stage.app.walk_job().unwrap(); (job.geometry.chains.len(), job.ops.len(), job.setup_name.clone()) };
+        let seen = stage.settle().unwrap();
+        let seen = click(&mut stage, &seen, "Machine");
+        let seen = click(&mut stage, &seen, "Dovetail prep...");
+        // ---- with the sizes from the job, the dovetail is a setup of that job: no job of its own is offered ----
+        assert!(has(&seen, "Sizes from this job") && said(&seen, "added to this job."), "{:?}", seen.said);
+        assert!(has(&seen, "Add the prep setup") && !has(&seen, "Make the prep job"), "{:?}", names(&seen));
+        assert!(said(&seen, "in a setup of its own at the head of the part's job"), "{:?}", seen.said);
+        // (an offset chosen for it that another setup is on already is said)
+        *stage.app.walk_dovetail_offsets().0 = Some(54);
+        let seen = stage.settle().unwrap();
+        assert!(said(&seen, &format!("G54 is the work offset of the setup {} as well", own)), "{:?}", seen.said);
+        // (left alone, the offsets go in the order of cutting: this setup on the job's first, the part's one on)
+        *stage.app.walk_dovetail_offsets().0 = None;
+        let seen = stage.settle().unwrap();
+        assert!(!said(&seen, "G54 is the work offset of the setup") && said(&seen, &format!("cut first, so {} moves to G55", own)), "{:?}", seen.said);
+        // ---- added: the same tab, the same job, its first setup, turned over in a vise, and posted ----
+        click(&mut stage, &seen, "Add the prep setup");
+        let seen = stage.settle().unwrap();
+        assert!(stage.app.walk_error().is_none(), "{:?}", stage.app.walk_error());
+        assert_eq!((stage.app.walk_docs(), stage.app.walk_doc()), (1, Some(part)));
+        {
+            let job = stage.app.walk_job().unwrap();
+            assert_eq!((job.name.as_str(), job.setups.len(), job.active, job.setup_name.as_str(), job.wcs, job.clamps.len()), ("plate", 2, 0, "Dovetail prep", 54, 2));
+            assert_eq!(job.ops.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Rough the shoulders", "Cut the dovetail"]);
+            assert!(job.geometry.chains.len() > drawing && job.geometry.chains.len() == drawing + job.lines.len());
+            assert_eq!(job.setups.iter().map(|s| (s.name.as_str(), s.wcs, s.ops.len())).collect::<Vec<_>>(), [("Dovetail prep", 54, 2), (own.as_str(), 55, cuts)]);
+        }
+        assert_eq!(stage.app.walk_said().0, format!("Added the setup Dovetail prep: the stock turned over in an ordinary vise, zero at the middle of its top face, on G54, the first to be cut. Moved on: {} to G55. The removal setup can still be added, from the window", own));
+        let text = stage.app.walk_text();
+        assert!(text.contains("( CUT THE DOVETAIL )") && text.contains("G54") && !text.contains("G55"), "{text}");
+        assert!(stage.app.walk_layout() == Layout::Cam);
+        // ---- the window is still there, about the same job: which has its prep setup, and is offered its removal ----
+        assert!(said(&seen, "This job has its Dovetail prep setup already") && has(&seen, "Sizes from this job"), "{:?}", seen.said);
+        assert!(said(&seen, "Taking the dovetail off") && said(&seen, "added to this job."), "{:?}", seen.said);
+        for what in ["To take off: 6 mm comes off", "Support: The dovetail is under the finished part"] {
+            assert!(said(&seen, what), "no “{what}” in {:?}", seen.said);
+        }
+        // (asked for again, there is still the one)
+        click(&mut stage, &seen, "Add the prep setup");
+        let seen = stage.settle().unwrap();
+        assert_eq!((stage.app.walk_docs(), stage.app.walk_job().unwrap().setups.len()), (1, 2));
+        // ---- the removal, added from there: the part's setup turned over, after the others, on the next offset ----
+        let seen = click(&mut stage, &seen, "Add the removal setup");
+        assert_eq!((stage.app.walk_docs(), stage.app.walk_doc()), (1, Some(part)));
+        {
+            let job = stage.app.walk_job().unwrap();
+            assert_eq!((job.name.as_str(), job.setup_name.as_str(), job.wcs, job.active), ("plate", "Dovetail removal", 56, 2));
+            assert_eq!(job.setups.iter().map(|s| (s.name.as_str(), s.wcs)).collect::<Vec<_>>(), [("Dovetail prep", 54), (own.as_str(), 55), ("Dovetail removal", 56)]);
+            assert!(job.lines.is_empty() && job.geometry.chains.len() == drawing);
+        }
+        assert!(!said(&seen, "Taking the dovetail off"), "the window is still open");
+        assert!(stage.app.walk_text().contains("( FACE OFF THE DOVETAIL )"), "{}", stage.app.walk_text());
+        // ---- opened again, with the removal setup in hand: about the part still, with neither to add ----
+        let seen = click(&mut stage, &seen, "Machine");
+        let seen = click(&mut stage, &seen, "Dovetail prep...");
+        assert!(!said(&seen, "Open the setup the part is cut in from the top") && !has(&seen, "Add the removal setup"), "{:?}", seen.said);
+        assert!(said(&seen, "This job has its Dovetail prep setup already") && has(&seen, "Sizes from this job"), "{:?}", seen.said);
+    }
+
+    /// Closing the program with unsaved work asks about it in a dialog whose words are of a size to be read:
+    /// larger than the plain text of the bars, every line inside the window, and nothing shrunk to fit.
+    /// Before 2026-12-18 it was drawn at six tenths of the plain size, in a window kept from another run.
+    #[test]
+    fn unsaved_changes_is_asked_at_a_size_to_be_read() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut stage, _) = started(Layout::Cam, &root.join("samples").join("plate.dxf"));
+        stage.app.walk_change_job(|job| {
+            job.stock.bottom = 6.0;
+            job.place();
+        });
+        stage.settle().unwrap();
+        stage.app.walk_open(&root.join("samples").join("plate.dxf"));
+        stage.settle().unwrap();
+        stage.app.walk_change_job(|job| {
+            job.name = "DOVETAIL PREP".to_string();
+            job.stock.bottom = 5.0;
+            job.place();
+        });
+        stage.settle().unwrap();
+        stage.app.walk_quit();
+        for _ in 0..12 {
+            stage.frame(Vec::new()).unwrap();
+        }
+        let seen = stage.settle().unwrap();
+        for what in ["Not saved, and lost if you close without saving:", "The job plate: its drawing, setup and toolpaths", "The job DOVETAIL PREP: its drawing, setup and toolpaths"] {
+            assert!(seen.said.iter().any(|s| s == what), "no “{what}” in {:?}", seen.said);
+        }
+        let (natural, window) = stage.app.walk_dialog(&stage.ctx, "unsaved_changes");
+        let (natural, window) = (natural.expect("measured"), window.expect("on screen"));
+        let button = |name: &str| seen.controls.iter().find(|c| c.name == name && c.role == accesskit::Role::Button).unwrap_or_else(|| panic!("no {name}")).rect;
+        let (save, cancel) = (button("Save"), button("Cancel"));
+        // (a plain button is 18 high: these are a quarter more, and were 11 when the dialog was brought down)
+        assert!(save.height() > 21.5 && save.height() < 23.5, "Save {} tall", save.height());
+        assert!(window.contains_rect(save) && window.contains_rect(cancel), "{window:?} {save:?} {cancel:?}");
+        // (the window is the size its words were measured at: neither they nor it brought down to the other)
+        assert!((window.width() - natural.x).abs() < 20.0 && natural.x > 360.0, "{window:?} for {natural:?}");
+        let seen = click(&mut stage, &seen, "Cancel");
+        assert!(!seen.controls.iter().any(|c| c.name == "Discard"), "still asked");
+        assert_eq!(stage.app.walk_docs(), 2);
+    }
+
+    /// The dovetail is taken off at the end: from the Dovetail prep window, with the part's job in front, a
+    /// setup is added to that job in which the part is turned over in a vise and faced down to its bottom.
+    #[test]
+    fn a_dovetail_is_faced_off_in_a_setup_added_to_the_part_s_job() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut stage, _) = started(Layout::Cam, &root.join("samples").join("plate.dxf"));
+        let said = |seen: &Seen, what: &str| seen.said.iter().any(|s| s.contains(what));
+        // ---- with nothing left under the part there is nothing to take off, and no setup is added ----
+        stage.app.walk_change_job(|job| {
+            job.stock.bottom = 0.0;
+            job.place();
+        });
+        let seen = stage.settle().unwrap();
+        let seen = click(&mut stage, &seen, "Machine");
+        let seen = click(&mut stage, &seen, "Dovetail prep...");
+        assert!(said(&seen, "Taking the dovetail off") && said(&seen, "To take off: There is nothing under the part"), "{:?}", seen.said);
+        click(&mut stage, &seen, "Add the removal setup");
+        assert_eq!(stage.app.walk_job().unwrap().setups.len().max(1), 1);
+        // ---- with 6 mm under it: what comes off, what the vise has of it, and what it is faced with ----
+        stage.app.walk_change_job(|job| {
+            job.stock.bottom = 6.0;
+            job.place();
+        });
+        let seen = stage.settle().unwrap();
+        for what in ["To take off: 6 mm comes off", "Sides: The part has flat sides", "Held by: The jaws hold the part by", "Facing tool: Faced with"] {
+            assert!(said(&seen, what), "no “{what}” in {:?}", seen.said);
+        }
+        // ---- its work offset is the next one unless another is chosen; one in use is said, and allowed ----
+        assert!(said(&seen, "Work offset") && !said(&seen, "Work offset: G"), "{:?}", seen.said);
+        *stage.app.walk_dovetail_offsets().1 = Some(54);
+        let seen = stage.settle().unwrap();
+        assert!(said(&seen, "Work offset: G54 is the work offset of") && said(&seen, "choose another"), "{:?}", seen.said);
+        *stage.app.walk_dovetail_offsets().1 = Some(57);
+        let seen = stage.settle().unwrap();
+        assert!(!said(&seen, "Work offset: G"), "{:?}", seen.said);
+        let docs = stage.app.walk_docs();
+        let seen = click(&mut stage, &seen, "Add the removal setup");
+        // ---- the setup is in the same job, in front, the window put away ----
+        let job = stage.app.walk_job().unwrap();
+        assert_eq!((stage.app.walk_docs(), job.setups.len(), job.active, job.setup_name.as_str()), (docs, 2, 1, "Dovetail removal"));
+        assert_eq!((job.wcs, job.setups[0].wcs), (57, 54));
+        assert!(job.placement.up == bicam::cam::Up::Bottom && job.clamps.len() == 2);
+        assert_eq!(job.ops.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Face off the dovetail", "Finish the bottom face"]);
+        assert!(!said(&seen, "Taking the dovetail off"), "the window is still open");
+        let seen = stage.settle().unwrap();
+        // (the rows of the list are drawn, not said: the status line is)
+        assert!(said(&seen, "Added the setup Dovetail removal: the part turned over in a vise, and 6 mm faced off its bottom") && said(&seen, ", on G57."), "{:?}", seen.said);
+        assert!(stage.app.walk_text().contains("G57"), "{}", stage.app.walk_text());
+        assert!(stage.app.walk_text().contains("( FACE OFF THE DOVETAIL )"), "{}", stage.app.walk_text());
+        // ---- asked for again, it says the job has one ----
+        let seen = click(&mut stage, &seen, "Machine");
+        let seen = click(&mut stage, &seen, "Dovetail prep...");
+        assert!(!seen.controls.iter().any(|c| c.name == "Add the removal setup"), "offered a second time");
+    }
+
+    /// Machine, Dovetail prep: the figures of a dovetail are checked against what makes one hold, said in the
+    /// window, and, typed in, made into a job of their own that cuts it.
+    #[test]
+    fn a_dovetail_is_checked_and_its_prep_job_made() {
+        use bicam::stock::{LibraryTool, ToolKind};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut stage, seen) = started(Layout::Cam, &root.join("samples").join("mill.nc"));
+        let said = |seen: &Seen, what: &str| seen.said.iter().any(|s| s.contains(what));
+        let docs = stage.app.walk_docs();
+        let seen = click(&mut stage, &seen, "Machine");
+        let seen = click(&mut stage, &seen, "Dovetail prep...");
+        for what in ["Stock", "Dovetail", "Jaws", "Tools", "Figures to start from, and no maker's own"] {
+            assert!(said(&seen, what), "no “{what}” in {:?}", seen.said);
+        }
+        // ---- a piece of stock typed in, not the job's own ----
+        let seen = if seen.controls.iter().any(|c| c.name == "Sizes from this job") { click(&mut stage, &seen, "Sizes from this job") } else { seen };
+        assert!(!said(&seen, "finished part"), "{:?}", seen.said);
+        *stage.app.walk_dovetail() = bicam::cam::dovetail::Dovetail { length: 100.0, width: 50.0, height: 30.0, wide: 36.0, depth: 3.0, angle: 45.0, jaw_step: 4.0, jaw_known: true, ..Default::default() };
+        // ---- no dovetail cutter in the library: said, and no job is made ----
+        let seen = stage.settle().unwrap();
+        assert!(said(&seen, "No dovetail cutter is chosen: add one to the tool library"), "{:?}", seen.said);
+        assert!(!said(&seen, "Figures to start from"));
+        click(&mut stage, &seen, "Make the prep job");
+        assert_eq!(stage.app.walk_docs(), docs, "a job was made with no cutter");
+        // ---- Add a cutter to the library begins one of the jaws' angle, and opens the library on it ----
+        let had = stage.app.walk_library().len();
+        click(&mut stage, &seen, "Add a cutter to the library...");
+        let library = stage.app.walk_library();
+        assert_eq!(library.len(), had + 1);
+        let begun = library.last().unwrap();
+        assert_eq!((begun.name.as_str(), begun.shape.kind, begun.shape.taper), ("Dovetail cutter 45° (put in its sizes)", ToolKind::Dovetail, 45.0));
+        assert!(*stage.app.walk_library_open(), "the tool library is not open");
+        // (put away again: it lies over the window)
+        *stage.app.walk_library_open() = false;
+        let seen = stage.settle().unwrap();
+        assert_eq!(stage.app.walk_library_chosen().as_deref(), Some("Dovetail cutter 45° (put in its sizes)"));
+        assert!(!seen.controls.iter().any(|c| c.name == "Add a cutter to the library..."), "offered again with a cutter of the angle there");
+        assert!(said(&seen, "Dovetail cutter 45° (put in its sizes): 45 degrees"), "{:?}", seen.said);
+        // (and no job is made with it until its own sizes are in: the cut is worked out from them)
+        assert!(said(&seen, "is still at the sizes it was begun with, 20 mm across and cutting 6 mm high"), "{:?}", seen.said);
+        click(&mut stage, &seen, "Make the prep job");
+        assert_eq!(stage.app.walk_docs(), docs, "a job was made with a cutter of no known size");
+        // (its sizes are put in beside it, or said to be right as they are: its name then no longer asks for them)
+        let seen = stage.settle().unwrap();
+        assert!(said(&seen, "Cutter's diameter, height"), "{:?}", seen.said);
+        click(&mut stage, &seen, "They are right");
+        let seen = stage.settle().unwrap();
+        let named = stage.app.walk_library().last().unwrap().clone();
+        assert_eq!((named.name.as_str(), named.shape.diameter, named.body.flute_len), ("Dovetail cutter 45°", 20.0, 6.0));
+        assert!(!said(&seen, "is still at the sizes it was begun with") && said(&seen, "Cutter: Dovetail cutter 45°: 45 degrees"), "{:?}", seen.said);
+        assert!(!seen.controls.iter().any(|c| c.name == "They are right"));
+        // ---- a 60 degree cutter, for 45 degree jaws: said, and no job is made with it ----
+        let with = |name: &str, taper: f64| {
+            let mut library = LibraryTool::starter_set();
+            let mut cutter = LibraryTool::new(name, 20.0, ToolKind::Dovetail);
+            cutter.shape.taper = taper;
+            cutter.body.flute_len = 6.0;
+            library.push(cutter);
+            library
+        };
+        stage.app.walk_set_library(with("20 mm dovetail cutter 60°", 30.0));
+        let seen = stage.settle().unwrap();
+        assert!(said(&seen, "cuts faces at 60 degrees and the jaws are 45 degrees"), "{:?}", seen.said);
+        click(&mut stage, &seen, "Make the prep job");
+        assert_eq!(stage.app.walk_docs(), docs, "a job was made with the wrong cutter");
+        // ---- with a 45 degree cutter in the library: every check passed, each said ----
+        stage.app.walk_set_library(with("20 mm dovetail cutter 45°", 45.0));
+        let seen = stage.settle().unwrap();
+        for what in ["1 mm of clearance under the dovetail", "72% of the stock's width", "20 mm dovetail cutter 45°: 45 degrees", "Neck 30 mm, 3 mm under each edge"] {
+            assert!(said(&seen, what), "no “{what}” in {:?}", seen.said);
+        }
+        // ---- too deep for the jaw's step: said, and nothing made ----
+        stage.app.walk_dovetail().depth = 4.5;
+        let seen = stage.settle().unwrap();
+        assert!(said(&seen, "Too deep: the dovetail is 4.5 mm deep and the jaw's step 4 mm"), "{:?}", seen.said);
+        click(&mut stage, &seen, "Make the prep job");
+        assert_eq!(stage.app.walk_docs(), docs);
+        // ---- a slot for the vise's stop pin, asked for by its box: wider than nothing, and checked ----
+        stage.app.walk_dovetail().depth = 3.0;
+        let seen = stage.settle().unwrap();
+        assert!(!said(&seen, "Pin slot:") && !said(&seen, "From the middle"));
+        let seen = click(&mut stage, &seen, "Cut a slot for it");
+        assert!(stage.app.walk_dovetail().pin && said(&seen, "From the middle"));
+        // (6 mm wide to begin with: cut with the library's 6 mm end mill, the shoulders still with its 10 mm)
+        // (of two end mills of a size, the first in the library is the one taken)
+        let mut tools = stage.app.walk_library();
+        tools.push(LibraryTool::new("New tool", 6.0, ToolKind::Flat));
+        stage.app.walk_set_library(tools);
+        let seen = stage.settle().unwrap();
+        assert!(said(&seen, "Pin slot: A slot 6 mm wide and 3 mm deep across the dovetail") && said(&seen, "Pin slot end mill"), "{:?}", seen.said);
+        stage.app.walk_dovetail().pin_wide = 2.0;
+        let seen = stage.settle().unwrap();
+        assert!(said(&seen, "No end mill in the tool library is as narrow as the slot for the stop pin, 2 mm"), "{:?}", seen.said);
+        let _ = seen;
+        stage.app.walk_dovetail().pin_wide = 8.0;
+        stage.app.walk_dovetail().pin_depth = 2.0;
+        // ---- put right, and made: a job in a tab of its own, held in a vise, with its three toolpaths, posted ----
+        let seen = stage.settle().unwrap();
+        assert!(said(&seen, "Pin slot: A slot 8 mm wide and 2 mm deep across the dovetail, at the middle of the stock"), "{:?}", seen.said);
+        // (on the work offset chosen for it: G54 if none is)
+        *stage.app.walk_dovetail_offsets().0 = Some(56);
+        let seen = stage.settle().unwrap();
+        click(&mut stage, &seen, "Make the prep job");
+        let seen = stage.settle().unwrap();
+        assert!(stage.app.walk_error().is_none());
+        assert_eq!(stage.app.walk_docs(), docs + 1);
+        assert!(stage.app.walk_said().0.contains("Made the dovetail prep job") && stage.app.walk_said().0.ends_with("on G56"), "{:?}", stage.app.walk_said());
+        let job = stage.app.walk_job().expect("the prep job is in front");
+        assert_eq!(job.wcs, 56);
+        assert!(stage.app.walk_text().contains("G56") && !stage.app.walk_text().contains("G54"), "{}", stage.app.walk_text());
+        assert_eq!((job.name.as_str(), job.ops.len(), job.clamps.len()), ("DOVETAIL PREP", 3, 2));
+        assert_eq!(job.ops.iter().map(|o| (o.tool, o.diameter)).collect::<Vec<_>>(), [(1, 10.0), (2, 6.0), (3, 20.0)]);
+        assert_eq!(job.ops[1].tool_name, "6 mm end mill", "of two end mills of a size, not the first in the library");
+        assert_eq!(job.stock_box, Some(([-50.0, -25.0, -30.0], [50.0, 25.0, 0.0])));
+        assert!(stage.app.walk_text().contains("( CUT THE DOVETAIL )") && stage.app.walk_text().contains("( CUT THE PIN SLOT )") && stage.app.walk_text().contains("Y-25."), "{}", stage.app.walk_text());
+        assert!(!seen.controls.iter().any(|c| c.name == "Make the prep job"), "the window is put away once the job is made");
+        assert!(stage.app.walk_layout() == Layout::Cam);
+        // ---- opened again with the prep job in front, the window is about the job it was made for: the
+        // removal is added to that one, and the prep job is given none ----
+        let seen = click(&mut stage, &seen, "Machine");
+        let seen = click(&mut stage, &seen, "Dovetail prep...");
+        assert!(said(&seen, "Taking the dovetail off") && said(&seen, "added to the job mill (tab mill.nc).") && !said(&seen, "This tab holds a prep job"), "{:?}", seen.said);
+        assert_eq!(stage.app.walk_job().unwrap().name, "DOVETAIL PREP");
+    }
+
     /// A program that hands its part to the sub-spindle opens in the CAM layout with nothing found against it:
     /// the hand-over is in the list, and the work on the back of the part is not taken for work at the front.
     /// Before 2026-12-15 the Citizen sample opened with six collisions and two toolpaths said to be out of order.
@@ -1955,6 +2259,65 @@ mod tests {
         stage.app.walk_asked();
         key(&mut stage, egui::Key::S);
         assert_eq!(stage.app.walk_asked(), vec!["a save".to_string()]);
+    }
+
+    /// Played through, the dovetail's solid is the one that is shown without playing it: the approach the program
+    /// begins with, made from nowhere known, is not cut into it on the way. Before 2026-12-18 playing the prep
+    /// setup left a groove across the dovetail's face from the zero to where the first tool begins. And with the
+    /// solid shown the setup is looked at as it stands on the machine, Z up, as one cut with plain tools is:
+    /// before then it came up with its vise and its tool underneath.
+    #[test]
+    fn the_dovetail_s_solid_is_the_same_played_or_not() {
+        use bicam::cam::dovetail::{self, Dovetail};
+        use bicam::stock::{LibraryTool, ToolKind};
+        let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let (mut stage, _) = started(Layout::Cam, &samples.join("plate.dxf"));
+        stage.app.walk_change_job(|job| {
+            job.stock.bottom = 6.0;
+            job.place();
+            let mill = LibraryTool::new("10 mm end mill", 10.0, ToolKind::Flat);
+            let six = LibraryTool::new("6 mm end mill", 6.0, ToolKind::Flat);
+            let mut cutter = LibraryTool::new("Dovetail cutter 45°", 19.0, ToolKind::Dovetail);
+            cutter.shape.taper = 45.0;
+            cutter.body.flute_len = 6.0;
+            let d = Dovetail { wide: 37.5, depth: 3.0, pin: true, pin_wide: 6.0, pin_depth: 3.0, pin_at: 0.0, ..Default::default() };
+            dovetail::add_prep_on(job, &d, &mill, Some(&six), &cutter, None, None).expect("a prep setup");
+        });
+        stage.settle().unwrap();
+        assert_eq!(stage.app.walk_job().map(|j| (j.setup_name.clone(), j.ops.len())), Some(("Dovetail prep".to_string(), 3)));
+        // (held to the part as it was drawn until the solid is shown: the setup is cut from the bottom)
+        assert_eq!(stage.app.walk_view_up().map(|u| u[2] < 0.0), Some(true));
+        stage.app.walk_show_solid();
+        // (the solid is cut a little each frame, for as long as a frame may take: so until it is no longer changing,
+        // however slowly this machine gets there with the other tests running beside this one)
+        let cut = |stage: &mut Stage| {
+            stage.app.walk_sim_to(1e9);
+            let (mut was, mut still) = (None, 0);
+            for _ in 0..6000 {
+                stage.frame(Vec::new()).unwrap();
+                let now = stage.app.walk_solid();
+                still = if now.is_some() && now == was { still + 1 } else { 0 };
+                was = now;
+                if still >= 60 {
+                    break;
+                }
+            }
+            was.expect("nothing is cut")
+        };
+        for (layout, called) in [(Layout::Cam, "CAM"), (Layout::Machinist, "Machinist")] {
+            stage.app.walk_set_layout(layout);
+            let whole = cut(&mut stage);
+            assert!(whole.0 == 0 && whole.1 == 0 && whole.2 > 7.0, "{whole:?}");
+            assert_eq!(stage.app.walk_view_up().map(|u| u[2] > 0.0), Some(true), "the solid is shown upside down");
+            stage.app.walk_sim_to(0.0);
+            stage.settle().unwrap();
+            for k in 1..400 {
+                stage.app.walk_sim_to(k as f64 * 0.02);
+                stage.frame(Vec::new()).unwrap();
+            }
+            let played = cut(&mut stage);
+            assert!(played.0 == 0 && played.1 == 0 && (played.2 - whole.2).abs() < 0.01, "{called}: {played:?} played, {whole:?} not");
+        }
     }
 
     /// The Machinist layout cuts a job's program out of the stock the job has. Before 2026-12-16 it guessed a far

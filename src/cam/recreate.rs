@@ -241,7 +241,7 @@ fn several(text: &str, a: &Analysis, name: &str, keys: &[(u8, u8)], how: Made) -
         let only = Some(([lo + by[0] - gap / 2.0, -super::FURTHEST * 10.0], [hi + by[0] + gap / 2.0, super::FURTHEST * 10.0]));
         // (a lathe's zero is on its own part whichever way the drawing lies: the profile is taken from the part)
         let placement = Placement { origin: if by[0] == 0.0 || how == Made::Lathe { OriginXY::AsDrawn } else { OriginXY::Picked }, zero: if by[2] == 0.0 { ZeroZ::AsDrawn } else { ZeroZ::Picked }, picked_xy: by, picked_z: by, only, ..Default::default() };
-        setups.push(SetupData { name: called(&k), placement, wcs, program: 1000 + n as u32, ops, clamps: Vec::new(), held_at: None, turn: r.job.turn });
+        setups.push(SetupData { name: called(&k), placement, wcs, program: 1000 + n as u32, ops, clamps: Vec::new(), lines: Vec::new(), held_at: None, turn: r.job.turn });
         stations.push(Station { pallet: k.0, wcs: k.1, summary: r.summary });
         if by[0] != 0.0 {
             moved.push(format!("{} by {} mm", called(&k), super::num(by[0]).trim_end_matches('.')));

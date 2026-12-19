@@ -10,6 +10,7 @@
 
 pub mod collide;
 pub mod drawing;
+pub mod dovetail;
 pub mod dxf;
 pub mod import;
 pub mod mesh;
@@ -690,6 +691,11 @@ pub struct Op {
     pub tool_kind: ToolKind,
     /// The chains this operation works on. Empty means all that suit it.
     pub chains: Vec<usize>,
+    /// The lines of its setup's own (`Job::lines`) that it works on, by their numbers there: for a toolpath
+    /// that is not cut to the drawing (the dovetail under a part). `chains` is then worked out from these
+    /// each time the part is placed, since the setup's lines come after the drawing's, however many those are.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub own: Vec<usize>,
     pub side: Side,
     /// How far below the top of the stock, mm (positive).
     pub depth: f64,
@@ -883,6 +889,7 @@ impl Default for Op {
             diameter: 6.0,
             tool_kind: ToolKind::Flat,
             chains: Vec::new(),
+            own: Vec::new(),
             side: Side::Outside,
             depth: 5.0,
             step_down: 2.5,
@@ -1549,6 +1556,9 @@ pub struct SetupData {
     pub program: u32,
     pub ops: Vec<Op>,
     pub clamps: Vec<Clamp>,
+    /// Lines of this setup's own: see `Job::lines`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<Chain>,
     /// The middle of the stock the clamps stand against: see `Job::held_at`.
     pub held_at: Option<[f64; 2]>,
     /// A lathe job's setup: its own turning work, with the profile it is cut to. `None` for a setup of
@@ -1558,7 +1568,7 @@ pub struct SetupData {
 
 impl Default for SetupData {
     fn default() -> Self {
-        Self { name: "Setup 1".into(), placement: Placement::default(), wcs: 54, program: 1000, ops: Vec::new(), clamps: Vec::new(), held_at: None, turn: None }
+        Self { name: "Setup 1".into(), placement: Placement::default(), wcs: 54, program: 1000, ops: Vec::new(), clamps: Vec::new(), lines: Vec::new(), held_at: None, turn: None }
     }
 }
 
@@ -1773,6 +1783,12 @@ pub struct Job {
     pub setup_name: String,
     pub placement: Placement,
     pub clamps: Vec<Clamp>,
+    /// Lines of the setup in hand's own, beside the drawing: where they are on the part as it was drawn, so
+    /// that they stay on it however the setup turns it. They are put after the drawing's outlines each time
+    /// the part is placed, in this setup alone, for the toolpaths that name them (`Op::own`): the dovetail
+    /// cut under a part is cut to such lines, which are no part of the part.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<Chain>,
     /// Every setup of the job as last put away, the one in hand among them
     /// at `active` (its own entry is refreshed whenever setups are switched).
     pub setups: Vec<SetupData>,
@@ -1846,14 +1862,14 @@ pub struct Job {
 
 impl Default for Job {
     fn default() -> Self {
-        Self { name: "PART".into(), program: 1000, geometry: Geometry::default(), ops: Vec::new(), top: 0.0, clearance: 10.0, retract: 2.0, wcs: 54, coolant: true, scale: 1.0, source: None, stock: StockDef::default(), stock_box: None, setup_name: "Setup 1".into(), placement: Placement::default(), clamps: Vec::new(), setups: Vec::new(), active: 0, traced: None, arcs: true, machine: Machine::default(), post: output::PostConfig::default(), post_edit: output::PostEdit::default(), tool_life: 0.0, source_file: String::new(), source_mark: 0, source_chains: 0, source_holes: 0, feed_opt: feeds::FeedOpt::default(), placed_from: None, placed_full: None, material: 0, max_rpm: 10000.0, rotary: RotaryAxes::None, turn: None, wire: None, torch: None, setter: ToolSetter::default(), measured: Vec::new(), hold_clear: 0.0, held_at: None, held_unknown: false, collide: collide::Collide::default(), stations_by: StationsBy::Offsets, stations_order: StationsOrder::ByTool }
+        Self { name: "PART".into(), program: 1000, geometry: Geometry::default(), ops: Vec::new(), top: 0.0, clearance: 10.0, retract: 2.0, wcs: 54, coolant: true, scale: 1.0, source: None, stock: StockDef::default(), stock_box: None, setup_name: "Setup 1".into(), placement: Placement::default(), clamps: Vec::new(), lines: Vec::new(), setups: Vec::new(), active: 0, traced: None, arcs: true, machine: Machine::default(), post: output::PostConfig::default(), post_edit: output::PostEdit::default(), tool_life: 0.0, source_file: String::new(), source_mark: 0, source_chains: 0, source_holes: 0, feed_opt: feeds::FeedOpt::default(), placed_from: None, placed_full: None, material: 0, max_rpm: 10000.0, rotary: RotaryAxes::None, turn: None, wire: None, torch: None, setter: ToolSetter::default(), measured: Vec::new(), hold_clear: 0.0, held_at: None, held_unknown: false, collide: collide::Collide::default(), stations_by: StationsBy::Offsets, stations_order: StationsOrder::ByTool }
     }
 }
 
 impl Job {
     /// The setup in hand, as it would be put away.
     fn in_hand(&self) -> SetupData {
-        SetupData { name: self.setup_name.clone(), placement: self.placement, wcs: self.wcs, program: self.program, ops: self.ops.clone(), clamps: self.clamps.clone(), held_at: self.held_at, turn: self.turn.clone() }
+        SetupData { name: self.setup_name.clone(), placement: self.placement, wcs: self.wcs, program: self.program, ops: self.ops.clone(), clamps: self.clamps.clone(), lines: self.lines.clone(), held_at: self.held_at, turn: self.turn.clone() }
     }
 
     /// The drawing or model a lathe job's profile is taken from: as it came in, not as placed for milling;
@@ -1880,6 +1896,7 @@ impl Job {
         self.program = next.program;
         self.ops = next.ops;
         self.clamps = next.clamps;
+        self.lines = next.lines;
         // (what these clamps stand against. A setup put away before that was kept has none: the stock in hand
         // is another setup's, and is not gone by)
         self.held_at = next.held_at;
@@ -1931,6 +1948,7 @@ impl Job {
             program: self.setups.iter().map(|s| s.program).max().unwrap_or(999) + 1,
             ops: Vec::new(),
             clamps: Vec::new(),
+            lines: Vec::new(),
             held_at: None,
             // (on a lathe, the other side is the other end: the same bar and machine, the part turned end for
             // end, with no toolpaths yet)
@@ -2394,6 +2412,19 @@ impl Job {
     /// The first work offset (G54 to G59) no setup uses yet, if there is one left.
     pub fn free_offset(&self) -> Option<u32> {
         (54..=59).find(|w| !self.setups.iter().enumerate().any(|(k, s)| if k == self.active { self.wcs == *w } else { s.wcs == *w }))
+    }
+
+    /// The work offset of each setup, in their order, the one in hand as it is now.
+    pub fn offsets_used(&self) -> Vec<u32> {
+        if self.setups.is_empty() {
+            return vec![self.wcs];
+        }
+        self.setups.iter().enumerate().map(|(k, s)| if k == self.active { self.wcs } else { s.wcs }).collect()
+    }
+
+    /// The work offset `add_setup` gives a new setup: the one after the highest in use, and G59 at most.
+    pub fn next_offset(&self) -> u32 {
+        (self.offsets_used().into_iter().max().unwrap_or(53) + 1).clamp(54, 59)
     }
 
     /// A new setup, as `add_setup` makes it, on the work offset given.
@@ -2873,6 +2904,15 @@ impl Job {
         let (slo, shi) = ([slo[0] + t[0], slo[1] + t[1], slo[2] + t[2]], [shi[0] + t[0], shi[1] + t[1], shi[2] + t[2]]);
         g.stock_xy = Some(([slo[0], slo[1]], [shi[0], shi[1]]));
         g.stock_z = Some((slo[2], shi[2]));
+        // ---- the setup's own lines, after the drawing's and turned and moved as it is; and the toolpaths
+        // that are cut to them told where they now are ----
+        let first = g.chains.len();
+        for line in &self.lines {
+            g.chains.push(Chain { pts: line.pts.iter().map(|p| at2(*p)).collect(), closed: line.closed });
+        }
+        for op in self.ops.iter_mut().filter(|o| !o.own.is_empty()) {
+            op.chains = op.own.iter().filter(|k| **k < self.lines.len()).map(|k| first + k).collect();
+        }
         self.geometry = g;
         self.stock_box = Some((slo, shi));
         self.top = shi[2];
@@ -2889,10 +2929,11 @@ impl Job {
         }
         self.held_at = Some(now);
         self.held_unknown = false;
-        // outlines traced from another side are different outlines: picks made before no longer point at them
+        // outlines traced from another side are different outlines: picks made before no longer point at them.
+        // (A toolpath cut to the setup's own lines was told above where they now are, and keeps them)
         let key = (up, if upright { 0 } else { (self.placement.turn * 1000.0).round() as i64 });
         if has_model && self.traced.is_some_and(|k| k != key) {
-            for op in &mut self.ops {
+            for op in self.ops.iter_mut().filter(|o| o.own.is_empty()) {
                 op.chains.clear();
             }
         }
@@ -6666,7 +6707,9 @@ pub fn post(job: &Job) -> Posted {
             notes.push(format!("{}: cuts {:.1} mm below the top of the stock, more than the tool's {:.1} mm of cutting length", op.name, job.top - lowest, op.flute_len));
         }
         // ---- does it cut into the model it is meant to leave? --------------------------------
-        if let Some(map) = &model_map {
+        // (not for a cutter that works under an overhang: seen from above, as the model is here, it is under the
+        // model wherever it cuts, and would be said to cut into what it is there to cut round)
+        if let Some(map) = model_map.as_ref().filter(|_| !under) {
             let mut tool = if op.kind == OpKind::Drill { mesh::Cutter { radius: op.diameter * 0.4, corner: 0.0, taper: 0.0 } } else { op.cutter() };
             // The model is known here only to a grid, and a hole or a slot in it comes out up to a cell narrower
             // than it is. A tool that exactly fits what it cuts (a drill in its own hole, a cutter in a slot its

@@ -78,6 +78,9 @@ pub struct Settings {
     /// Which standard set the library of holding devices has been brought up to.
     #[serde(default)]
     pub holds_version: u32,
+    /// Dovetail prep: the stock, the dovetail and the jaws last worked on.
+    #[serde(default)]
+    pub dovetail: bicam::cam::dovetail::Dovetail,
     /// Unsaved work is kept against a crash, and how many seconds go by between one keeping and the next.
     pub autosave: bool,
     pub autosave_secs: u32,
@@ -112,6 +115,7 @@ impl Default for Settings {
             posts: Vec::new(),
             holds: bicam::cam::HoldItem::starters(),
             holds_version: 2,
+            dovetail: Default::default(),
             autosave: true,
             autosave_secs: 30,
             updates: bicam::update::Mode::Install,
@@ -343,6 +347,39 @@ struct CamState {
     show_hit: Option<usize>,
     /// The view is to be brought to this place.
     look_at: Option<[f64; 3]>,
+}
+
+/// The Dovetail prep window, beyond the figures themselves (which are kept with the settings).
+#[derive(Default)]
+struct DovetailUi {
+    /// The stock's sizes, and the part over the dovetail, are those of the job in front.
+    follow: bool,
+    /// The dovetail runs along Y of that job, or along X; nothing for along the longer side of its stock.
+    along: Option<bool>,
+    /// The tools the prep job is cut with, by their names in the library.
+    mill: String,
+    cutter: String,
+    /// The end mill the pin's slot is cut with; nothing for the one that roughs the shoulders if it is no
+    /// wider than the slot, and the widest that is no wider otherwise.
+    slot_mill: String,
+    /// What was last read from the job in front, and a mark of what it was read from.
+    read: Option<(u64, Result<bicam::cam::dovetail::Sizes, String>)>,
+    /// The mill the dovetail is faced off with at the end, by its name in the library; and what was last
+    /// found about taking it off, with a mark of what that was found from.
+    face_tool: String,
+    removal: Option<(u64, Result<bicam::cam::dovetail::Removal, String>)>,
+    /// The prep jobs made in this run of the program, each with the job it was made for, by their tabs: with
+    /// a prep job in front the window is about the job it was made for, so that the removal can be added
+    /// after the prep job is made as well as before.
+    made_for: Vec<(u64, u64)>,
+    /// The work offset the prep is cut on: nothing for the usual one, which in the part's job is its first, the
+    /// job's other setups each moving one on (cutting order), and for a job of its own G54.
+    prep_wcs: Option<u32>,
+    /// The work offset the removal setup is added on: nothing for the one after the job's highest.
+    removal_wcs: Option<u32>,
+    /// The window has just been opened: a dovetail left from other stock, as wide as this stock or wider,
+    /// is brought to the usual width for this one.
+    fresh: bool,
 }
 
 /// What is typed into the Draw window.
@@ -1192,6 +1229,9 @@ pub struct App {
     /// The Draw window: whether it is up, and what is typed into it.
     draw_open: bool,
     draw: DrawState,
+    /// The Dovetail prep window.
+    dovetail_open: bool,
+    dovetail_ui: DovetailUi,
     /// The custom code being added or changed: which one (None for a new one) and its fields.
     custom_form: Option<(Option<usize>, bicam::gcode::reference::CustomCode)>,
     /// Save was pressed with something wrong, so the reason is shown.
@@ -1287,9 +1327,13 @@ pub struct Shot {
     solid: bool,
     /// The Tool library window is open in the picture.
     library: bool,
+    /// The Dovetail prep window is open in the picture.
+    dovetail: bool,
     /// The Check for updates window is open in the picture, on a made-up newer version: a picture asks
     /// nothing of the internet.
     updates: bool,
+    /// Unsaved changes is asked in the picture, as closing the window with unsaved work asks it.
+    unsaved: bool,
     /// When the first frame was drawn, and whether the picture has been asked for.
     since: Option<f64>,
     asked: bool,
@@ -1300,8 +1344,9 @@ impl Shot {
     /// checked and the cut stock worked out over its first frames.
     const WAIT: f64 = 1.5;
 
-    pub fn new(to: PathBuf, layout: Option<Layout>, sim: Option<f64>, solid: bool, library: bool, updates: bool) -> Self {
-        Self { to, layout, sim, solid, library, updates, since: None, asked: false }
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(to: PathBuf, layout: Option<Layout>, sim: Option<f64>, solid: bool, library: bool, dovetail: bool, updates: bool, unsaved: bool) -> Self {
+        Self { to, layout, sim, solid, library, dovetail, updates, unsaved, since: None, asked: false }
     }
 }
 
@@ -1357,6 +1402,11 @@ impl App {
         if shot.library {
             self.library_open = true;
         }
+        if shot.dovetail && !self.dovetail_open {
+            self.dovetail_open = true;
+            self.dovetail_ui.follow = true;
+            self.dovetail_ui.fresh = true;
+        }
         if shot.updates && !self.update.open {
             self.update.open = true;
             self.update.found = Some(Ok(bicam::update::Found::Newer(bicam::update::Release {
@@ -1371,6 +1421,16 @@ impl App {
         }
         if let (Some(t), Some(doc)) = (shot.sim, self.docs.get_mut(self.active)) {
             doc.preview.sim_t = t;
+        }
+        if shot.unsaved && self.prompt.is_none() && now - since > 0.5 {
+            // (every tab counted as changed, whether or not it is: nothing of a picture's run is saved)
+            for doc in self.docs.iter_mut() {
+                match doc.cam.as_mut() {
+                    Some(cam) => cam.changes += 1,
+                    None => doc.dirty = true,
+                }
+            }
+            self.prompt = Some(Prompt::Quit);
         }
         if now - since > Shot::WAIT {
             shot.asked = true;
@@ -1898,6 +1958,8 @@ impl App {
             features_notes: Vec::new(),
             draw_open: false,
             draw: DrawState::default(),
+            dovetail_open: false,
+            dovetail_ui: DovetailUi::default(),
             custom_form: None,
             custom_form_tried: false,
             problem_filter: [true; 3],
@@ -3191,6 +3253,11 @@ impl App {
                         self.feeds_material = c.job.material;
                     }
                     self.feeds_open = true;
+                }
+                if item(ui, "Dovetail prep...", "") {
+                    self.dovetail_open = true;
+                    self.dovetail_ui.follow = true;
+                    self.dovetail_ui.fresh = true;
                 }
                 ui.separator();
                 if item(ui, "Send to machine...", "") {
@@ -4491,11 +4558,13 @@ impl App {
                 Prompt::CloseTab(i) => self.docs.get(*i).map(|d| d.would_lose()).unwrap_or_default(),
                 Prompt::Quit => self.docs.iter().flat_map(|d| d.would_lose()).collect(),
             };
+            scalable_holds(ctx, "unsaved_changes", &names);
             egui::Window::new("Unsaved changes")
                 .collapsible(false)
-                .resizable(scalable_known(ctx.clone(), "unsaved_changes")).id(scalable_id(ctx.clone(), "unsaved_changes")).default_size(scalable_size(ctx.clone(), "unsaved_changes"))
+                .resizable(scalable_known(ctx.clone(), "unsaved_changes")).id(scalable_id(ctx.clone(), "unsaved_changes")).default_size(ask_size(ctx, "unsaved_changes"))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| { scalable(ui, "unsaved_changes", |ui| {
+                    ask_style(ui);
                     ui.label("Not saved, and lost if you close without saving:");
                     for name in &names {
                         ui.strong(name);
@@ -4527,11 +4596,13 @@ impl App {
         }
 
         if let Some(msg) = self.error.clone() {
+            scalable_holds(ctx, "error", &msg);
             egui::Window::new("Error")
                 .collapsible(false)
-                .resizable(scalable_known(ctx.clone(), "error")).id(scalable_id(ctx.clone(), "error")).default_size(scalable_size(ctx.clone(), "error"))
+                .resizable(scalable_known(ctx.clone(), "error")).id(scalable_id(ctx.clone(), "error")).default_size(ask_size(ctx, "error"))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| { scalable(ui, "error", |ui| {
+                    ask_style(ui);
                     ui.label(msg);
                     if ui.button("OK").clicked() {
                         self.error = None;
@@ -5466,6 +5537,534 @@ impl App {
         }
     }
 
+    /// Dovetail prep: a dovetail along the underside of the stock, for a dovetail vise to hold it by. The
+    /// figures are checked against what makes a dovetail hold well (see `bicam::cam::dovetail`), drawn as
+    /// the stock sits on the jaws, and cut in a setup at the head of the part's own job, or, with the sizes
+    /// typed in, in a job of their own; a setup at the end of the part's job takes the dovetail off again.
+    /// (New 2026-12-18.)
+    fn dovetail_window(&mut self, ctx: &egui::Context) {
+        if !self.dovetail_open {
+            return;
+        }
+        use bicam::cam::dovetail::{self, Level};
+        use bicam::stock::{LibraryTool, ToolKind};
+        let front = self.active.min(self.docs.len() - 1);
+        let mut open = true;
+        let ok = crate::theme::Theme::new(self.settings.dark).ok;
+        let (mut make, mut add_prep, mut add_cutter, mut remove) = (false, false, false, false);
+        let (u, d, library) = (&mut self.dovetail_ui, &mut self.settings.dovetail, &self.settings.library);
+        // ---- the tools the library has for it: the ones chosen, or the likeliest ----
+        let mills: Vec<&LibraryTool> = library.iter().filter(|t| matches!(t.shape.kind, ToolKind::Flat | ToolKind::Roughing)).collect();
+        let cutters: Vec<&LibraryTool> = library.iter().filter(|t| t.shape.kind == ToolKind::Dovetail).collect();
+        if !mills.iter().any(|t| t.name == u.mill) {
+            // (an end mill of a size to rough a shoulder with: the nearest to 10 mm)
+            u.mill = mills.iter().min_by(|a, b| (a.shape.diameter - 10.0).abs().total_cmp(&(b.shape.diameter - 10.0).abs())).map(|t| t.name.clone()).unwrap_or_default();
+        }
+        if !cutters.iter().any(|t| t.name == u.cutter) {
+            u.cutter = cutters.iter().find(|t| (dovetail::face_angle(t) - d.angle).abs() < 0.05).or(cutters.first()).map(|t| t.name.clone()).unwrap_or_default();
+        }
+        let mill = mills.iter().find(|t| t.name == u.mill).copied();
+        let cutter = cutters.iter().find(|t| t.name == u.cutter).copied();
+        // (of two of a size, the one that comes first in the library: hence `rev`, `max_by` keeping the last)
+        // (the pin's slot: with the end mill chosen for it, or the shoulders' if that goes in the slot, or the
+        // widest that does. A narrow slot does not make the end mill that roughs the shoulders a small one)
+        if !u.slot_mill.is_empty() && !mills.iter().any(|t| t.name == u.slot_mill) {
+            u.slot_mill.clear();
+        }
+        let slot_mill = if !u.slot_mill.is_empty() {
+            mills.iter().find(|t| t.name == u.slot_mill).copied()
+        } else {
+            mill.filter(|m| m.shape.diameter <= d.pin_wide + 1e-9).or_else(|| mills.iter().rev().filter(|t| t.shape.diameter <= d.pin_wide + 1e-9).max_by(|a, b| a.shape.diameter.total_cmp(&b.shape.diameter)).copied())
+        };
+        // a cutter begun here and not yet given its own sizes
+        let begun = cutter.is_some_and(|c| c.name.ends_with("(put in its sizes)") && c.shape.diameter == 20.0 && c.body.flute_len == 6.0);
+        // (the cutter's two sizes are put in here as well as in the library: a copy to work on, written back below)
+        let cutter_was = cutter.map(|c| (c.shape.diameter, c.body.flute_len));
+        let (mut cutter_is, mut sizes_right) = (cutter_was, false);
+        // ---- the job in front, unless it is a prep job itself: its stock, and the part over the dovetail ----
+        // (with a prep job in front, the job it was made for, if that is still open: the window is about that one)
+        let is_prep = |c: &CamState| c.job.name == "DOVETAIL PREP" && c.job.setup_name == "Dovetail prep";
+        let prep_front = self.docs[front].cam.as_ref().is_some_and(|c| is_prep(c));
+        let i = Some(self.docs[front].id)
+            .filter(|_| prep_front)
+            .and_then(|id| u.made_for.iter().find(|(prep, _)| *prep == id))
+            .and_then(|(_, part)| self.docs.iter().position(|d| d.id == *part && d.cam.as_ref().is_some_and(|c| !is_prep(c))))
+            .unwrap_or(front);
+        let via_prep = i != front;
+        // (what that job is called, where it is not the one in front)
+        let part_called = self.docs[i].cam.as_ref().filter(|_| via_prep).map(|c| format!("the job {} (tab {})", c.job.name, self.docs[i].name()));
+        let prep_front = prep_front && !via_prep;
+        let mut state = self.docs[i].cam.as_mut().filter(|_| !prep_front);
+        let read: Option<Result<dovetail::Sizes, String>> = state.as_ref().filter(|_| u.follow).map(|c| {
+            let mut h = DefaultHasher::new();
+            (i, c.job.active, u.along, c.job.geometry.model.as_ref().map_or(c.job.geometry.chains.len(), |m| m.tris.len())).hash(&mut h);
+            for v in c.job.stock_box.iter().flat_map(|(lo, hi)| lo.iter().chain(hi.iter())).chain([&c.job.stock.bottom, &c.job.placement.turn]) {
+                v.to_bits().hash(&mut h);
+            }
+            let mark = h.finish();
+            if u.read.as_ref().is_none_or(|(was, _)| *was != mark) {
+                u.read = Some((mark, dovetail::sizes(&c.job, u.along)));
+            }
+            u.read.as_ref().map(|(_, r)| r.clone()).unwrap_or_else(|| Err(String::new()))
+        });
+        let sizes = read.as_ref().and_then(|r| r.as_ref().ok()).copied();
+        if let Some(s) = sizes {
+            (d.length, d.width, d.height) = (s.length, s.width, s.height);
+        }
+        let part = sizes.map(|s| s.part);
+        // ---- taking the dovetail off at the end: what it is faced off with (the widest face mill there is, or
+        // with none the end mill chosen above, unless another is chosen), and what the vise would have of the
+        // part. (Not simply the widest mill: a library read from another program has tools of other kinds
+        // among its end mills, a thread tool of a great size among them) ----
+        let facers: Vec<&LibraryTool> = library.iter().filter(|t| matches!(t.shape.kind, ToolKind::Flat | ToolKind::Roughing | ToolKind::FaceMill)).collect();
+        if !facers.iter().any(|t| t.name == u.face_tool) {
+            u.face_tool = facers.iter().rev().filter(|t| t.shape.kind == ToolKind::FaceMill).max_by(|a, b| a.shape.diameter.total_cmp(&b.shape.diameter)).map(|t| t.name.clone()).or(mill.map(|t| t.name.clone())).unwrap_or_default();
+        }
+        let facer = facers.iter().find(|t| t.name == u.face_tool).copied();
+        let removal: Option<Result<dovetail::Removal, String>> = match (state.as_ref(), u.read.as_ref().map(|(mark, _)| *mark)) {
+            (Some(c), Some(read)) if u.follow && sizes.is_some() => {
+                let mut h = DefaultHasher::new();
+                (read, c.job.setups.len(), &u.face_tool, facer.map(|t| t.shape.diameter.to_bits()), c.job.stock.side.to_bits(), c.job.stock.thickness.to_bits()).hash(&mut h);
+                let mark = h.finish();
+                if u.removal.as_ref().is_none_or(|(was, _)| *was != mark) {
+                    u.removal = Some((mark, dovetail::removal_checks(&c.job, facer)));
+                }
+                u.removal.as_ref().map(|(_, r)| r.clone())
+            }
+            _ => None,
+        };
+        let fresh = std::mem::take(&mut u.fresh);
+        if fresh {
+            // (opened again, perhaps on another job: the offsets are the next of the job now in front)
+            u.removal_wcs = None;
+            u.prep_wcs = None;
+        }
+        if fresh && sizes.is_some() && d.wide > d.width - 0.1 {
+            d.wide = d.usual_wide(part.as_ref());
+        }
+        // ---- the work offsets: the prep job's, and the one the removal setup is added on ----
+        let offset = |ui: &mut egui::Ui, salt: &str, chosen: &mut Option<u32>, usual: u32, tip: &str| {
+            ui.label("Work offset");
+            let mut now = chosen.unwrap_or(usual);
+            egui::ComboBox::from_id_salt(salt).width(70.0).selected_text(format!("G{}", now)).show_ui(ui, |ui| {
+                for w in 54..=59 {
+                    ui.selectable_value(&mut now, w, format!("G{}", w));
+                }
+            }).response.on_hover_text(tip);
+            // (the usual one chosen again is no choice: it is left to follow the job)
+            if now != chosen.unwrap_or(usual) {
+                *chosen = Some(now).filter(|w| *w != usual);
+            }
+        };
+        // (the dovetail is cut in a setup of the part's own job, where the window goes by a job: and with the
+        // sizes typed in, in a job of its own)
+        let in_job = state.as_ref().filter(|_| u.follow && sizes.is_some()).map(|c| &c.job);
+        let has_prep = in_job.is_some_and(dovetail::has_prep);
+        // (its work offset, left alone, is the job's first, and the job's other setups move one on: the offsets
+        // in the order the setups are cut. One chosen for it leaves the others be, and may be one of theirs)
+        let order = in_job.filter(|_| !has_prep).and_then(dovetail::in_cutting_order);
+        let prep_usual = match (&order, in_job) {
+            (Some((first, _)), _) => *first,
+            (None, Some(j)) => j.next_offset(),
+            (None, None) => 54,
+        };
+        let prep_moves = order.map(|o| o.1);
+        let prep_taken = in_job.filter(|_| !has_prep && (u.prep_wcs.is_some() || prep_moves.is_none())).and_then(|j| dovetail::offset_taken(j, u.prep_wcs.unwrap_or(prep_usual)));
+        let in_job = in_job.is_some();
+        let removal_usual = state.as_ref().map_or(55, |c| c.job.next_offset());
+        let removal_taken = state.as_ref().and_then(|c| dovetail::offset_taken(&c.job, u.removal_wcs.unwrap_or(removal_usual)));
+        egui::Window::new("Dovetail prep").id(egui::Id::new("dovetail_prep")).open(&mut open).collapsible(true).resizable(true).constrain_to(ctx.screen_rect()).default_width(900.0).min_width(560.0).show(ctx, |ui| { scale_to(ui, [900.0, 0.0]);
+            ui.add(egui::Label::new(RichText::new(if in_job { "A dovetail along the underside of the stock, for a dovetail vise or fixture to hold it by. The stock rests on the jaw tops and on their angled faces, with clearance under it. It is cut first, in a setup of its own at the head of the part's job, with the stock upside down in an ordinary vise." } else { "A dovetail along the underside of the stock, for a dovetail vise or fixture to hold it by. The stock rests on the jaw tops and on their angled faces, with clearance under it. It is cut in a job of its own, with the stock upside down in an ordinary vise." }).weak()).wrap());
+            ui.add_space(4.0);
+            let len = |ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64, tip: &str| ui.add(egui::DragValue::new(v).range(lo..=hi).speed(0.1).max_decimals(3).suffix(" mm")).on_hover_text(tip).changed();
+            let dragging = ui.input(|i| i.pointer.any_down());
+            ui.horizontal_top(|ui| {
+                // ---- the figures ----
+                ui.allocate_ui_with_layout(egui::vec2(380.0, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.set_width(380.0);
+                    ui.label(RichText::new("Stock").strong());
+                    if state.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut u.follow, match &part_called { Some(part) => format!("Sizes from {}", part), None => "Sizes from this job".to_string() }).on_hover_text("The stock's sizes are those of the job in the tab in front, and the dovetail is checked against that job's part. Untick to type the sizes of a piece of stock");
+                            if let Some(s) = sizes {
+                                ui.label("Along");
+                                let mut along = s.along_y;
+                                ui.selectable_value(&mut along, false, "X").on_hover_text("The dovetail runs along X of the job, and the jaws close across Y");
+                                ui.selectable_value(&mut along, true, "Y").on_hover_text("The dovetail runs along Y of the job, and the jaws close across X");
+                                if along != s.along_y {
+                                    u.along = Some(along);
+                                }
+                            }
+                        });
+                    }
+                    if let Some(Err(why)) = &read {
+                        ui.add(egui::Label::new(RichText::new(why).color(ui.visuals().warn_fg_color)).wrap());
+                    }
+                    egui::Grid::new("dovetail_stock").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                        ui.add_enabled_ui(sizes.is_none(), |ui| {
+                            ui.label("Length, width, height");
+                        });
+                        ui.add_enabled_ui(sizes.is_none(), |ui| {
+                            ui.horizontal(|ui| {
+                                len(ui, &mut d.length, 1.0, 5000.0, "The stock along the dovetail");
+                                len(ui, &mut d.width, 1.0, 5000.0, "The stock across the dovetail: what the jaws close on");
+                                len(ui, &mut d.height, 1.0, 2000.0, "How tall the stock is, the dovetail included");
+                            });
+                        });
+                        ui.end_row();
+                        if let (Some(p), Some(c)) = (part, state.as_mut()) {
+                            ui.label("Under the part");
+                            ui.horizontal(|ui| {
+                                let mut under = p.under;
+                                if len(ui, &mut under, 0.0, 500.0, "How much stock there is under the finished part: the dovetail, and the tab between it and the part. This is the job's own stock, Extra underneath, and changing it here changes it there") {
+                                    c.job.stock.bottom = under.max(0.0);
+                                    c.replace = true;
+                                }
+                                ui.weak(format!("dovetail {} + tab {}", bicam::cam::num(d.depth).trim_end_matches('.'), bicam::cam::num(((p.under - d.depth) * 1000.0).round() / 1000.0).trim_end_matches('.')));
+                            });
+                            ui.end_row();
+                        }
+                    });
+                    // (the job's stock, changed here, is placed again once the value is let go)
+                    if let Some(c) = state.as_mut().filter(|c| c.replace && !dragging) {
+                        c.replace = false;
+                        c.job.place();
+                        c.placed();
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Dovetail").strong());
+                    egui::Grid::new("dovetail_form").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                        ui.label("Width");
+                        ui.horizontal(|ui| {
+                            len(ui, &mut d.wide, 1.0, 5000.0, "The dovetail across its bottom face, where it is widest");
+                            if ui.small_button("Usual").on_hover_text("Three quarters of the stock's width, or the width of the finished part if that is narrower").clicked() {
+                                d.wide = d.usual_wide(part.as_ref());
+                            }
+                            ui.weak(format!("{:.0}% of the stock", if d.width > 0.0 { d.wide / d.width * 100.0 } else { 0.0 }));
+                        });
+                        ui.end_row();
+                        ui.label("Depth");
+                        len(ui, &mut d.depth, 0.1, 100.0, "How deep the dovetail is cut: from its bottom face up to the shoulders that rest on the jaw tops. Less than the step of the jaw");
+                        ui.end_row();
+                        ui.label("Angle");
+                        ui.add(egui::DragValue::new(&mut d.angle).range(30.0..=80.0).speed(0.1).max_decimals(2).suffix("°")).on_hover_text("The angle of the dovetail's faces, measured from its bottom face: the angle of the jaws");
+                        ui.end_row();
+                        ui.label("Off centre");
+                        ui.horizontal(|ui| {
+                            len(ui, &mut d.offset, -2500.0, 2500.0, "How far the middle of the dovetail is from the middle of the stock, across, as the stock sits on the dovetail vise. 0 puts it in the middle");
+                            if let Some(p) = part {
+                                if ui.small_button("Under the part").on_hover_text("Put the middle of the dovetail under the part's centre of mass").clicked() {
+                                    d.offset = (p.mass * 100.0).round() / 100.0;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    if d.offset.abs() > 1e-6 {
+                        ui.add(egui::Label::new(RichText::new("Off centre: the prep job is made for the stock rolled over about its length, so the side at the back on the dovetail vise is at the front in the vise it is prepared in.").weak().small()).wrap());
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Jaws").strong());
+                    egui::Grid::new("dovetail_jaws").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                        ui.label("Step");
+                        if len(ui, &mut d.jaw_step, 0.1, 200.0, "From the top of the jaw, which the stock rests on, down to its bottom step, which the dovetail must stay clear of") {
+                            d.jaw_known = true;
+                        }
+                        ui.end_row();
+                        ui.label("Corner clearance");
+                        if len(ui, &mut d.jaw_relief, 0.0, 20.0, "The relief in the corner of the jaw, where its top meets its angled face: the biggest radius the cutter may leave in the corner of the dovetail") {
+                            d.jaw_known = true;
+                        }
+                        ui.end_row();
+                        ui.label("Stop pin");
+                        ui.checkbox(&mut d.pin, "Cut a slot for it").on_hover_text("For a vise or fixture with a pin between its jaws that the stock sits over: a stop that puts every piece in the same place along the jaws. The prep job cuts a slot for the pin across the dovetail, with the end mill");
+                        ui.end_row();
+                        if d.pin {
+                            ui.label("Slot width, depth");
+                            ui.horizontal(|ui| {
+                                len(ui, &mut d.pin_wide, 0.5, 200.0, "How wide the slot is, along the stock: a little more than the pin's diameter. The end mill must be no wider");
+                                len(ui, &mut d.pin_depth, 0.1, 100.0, "How deep the slot is, from the dovetail's bottom face: at least as far as the pin stands into the dovetail, and no deeper than the dovetail");
+                            });
+                            ui.end_row();
+                            ui.label("From the middle");
+                            len(ui, &mut d.pin_at, -2500.0, 2500.0, "Where the middle of the slot is along the stock, from the middle of the stock: 0 for a pin at the middle of the jaws, with the stock centred on them");
+                            ui.end_row();
+                        }
+                    });
+                    if !d.jaw_known {
+                        ui.add(egui::Label::new(RichText::new("Figures to start from, and no maker's own: put in those of your vise or fixture, from its drawing.").color(ui.visuals().warn_fg_color).small()).wrap());
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Tools").strong());
+                    egui::Grid::new("dovetail_tools").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                        for (label, salt, chosen, list, none) in [("End mill", "dovetail_mill", &mut u.mill, &mills, "No end mill in the library"), ("Dovetail cutter", "dovetail_cutter", &mut u.cutter, &cutters, "No dovetail cutter in the library")] {
+                            ui.label(label);
+                            egui::ComboBox::from_id_salt(salt).width(230.0).selected_text(if chosen.is_empty() { none } else { chosen.as_str() }).show_ui(ui, |ui| {
+                                for t in list.iter() {
+                                    ui.selectable_value(chosen, t.name.clone(), &t.name);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        if d.pin {
+                            ui.label("Pin slot end mill");
+                            let auto = slot_mill.map_or("None narrow enough".to_string(), |t| t.name.clone());
+                            egui::ComboBox::from_id_salt("dovetail_slot_mill").width(230.0).selected_text(if u.slot_mill.is_empty() { auto.as_str() } else { u.slot_mill.as_str() }).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut u.slot_mill, String::new(), "Chosen for the slot's width").on_hover_text("The end mill that roughs the shoulders if it is no wider than the slot, and otherwise the widest in the library that is not");
+                                for t in mills.iter() {
+                                    ui.selectable_value(&mut u.slot_mill, t.name.clone(), &t.name);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        // (no cutter of the jaws' angle in the library: one is begun there, for its sizes to be put in)
+                        if !cutters.iter().any(|t| (dovetail::face_angle(t) - d.angle).abs() < 0.05) {
+                            ui.label("");
+                            if ui.button("Add a cutter to the library...").on_hover_text("Begin a dovetail cutter of the jaws' angle in the tool library, and open the library on it: put in the diameter at its foot and its cutting height (Flute length), as measured, before it is used").clicked() {
+                                add_cutter = true;
+                            }
+                            ui.end_row();
+                        }
+                        if let Some((across, high)) = cutter_is.as_mut() {
+                            ui.label("Cutter's diameter, height");
+                            ui.horizontal(|ui| {
+                                len(ui, across, 1.0, 300.0, "The dovetail cutter's diameter at its foot, where it is widest, as measured. Kept with the cutter in the tool library");
+                                len(ui, high, 0.5, 150.0, "How high the cutter cuts, from its foot up, as measured (its Flute length in the tool library): no less than the dovetail is deep");
+                                if begun && ui.button("They are right").on_hover_text("The cutter is 20 mm across and cuts 6 mm high: the sizes it was begun with are its own").clicked() {
+                                    sizes_right = true;
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        ui.label("Cutter's corner radius");
+                        len(ui, &mut d.cutter_corner, 0.0, 20.0, "The radius the dovetail cutter leaves in the corner, as its corners are now: worn or chipped corners leave more");
+                        ui.end_row();
+                        ui.label("Left for the cutter");
+                        len(ui, &mut d.leave, 0.0, 5.0, "What the end mill leaves on the dovetail's sides for the dovetail cutter to take");
+                        ui.end_row();
+                    });
+                });
+                ui.separator();
+                // ---- the picture, and what the checks say ----
+                ui.vertical(|ui| {
+                    let mut checks = d.checks_with(part.as_ref(), mill, slot_mill, cutter);
+                    if let (true, Some(c)) = (begun, cutter) {
+                        // (a program made for a cutter 20 mm across is wrong for any other: its sizes first)
+                        checks.push(dovetail::Check { level: Level::Wrong, what: "Cutter's sizes", says: format!("{} is still at the sizes it was begun with, 20 mm across and cutting 6 mm high. Put in its own, as measured, at Cutter's diameter, height under Tools: the cut is worked out from them. If those are its sizes, press They are right.", c.name) });
+                    }
+                    // (as tall as the stock on its jaws comes to at the width there is: a flat plate in a low
+                    // picture, a tall block in a tall one, and neither small in a box too big for it)
+                    let wide = ui.available_width().max(260.0);
+                    let (lo, hi) = dovetail_extent(d);
+                    let tall = (wide - 16.0) as f64 / (hi.0 - lo.0).max(1e-6) * (hi.1 - lo.1) + 46.0;
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(wide, (tall as f32).clamp(130.0, 320.0)), egui::Sense::hover());
+                    dovetail_picture(ui, rect, d, part.as_ref(), &checks, ok);
+                    ui.add_space(4.0);
+                    let told = |ui: &mut egui::Ui, c: &dovetail::Check| {
+                        let (mark, colour) = match c.level {
+                            Level::Good => ("✔", ok),
+                            Level::Care => ("!", ui.visuals().warn_fg_color),
+                            Level::Wrong => ("✖", ui.visuals().error_fg_color),
+                        };
+                        ui.horizontal_top(|ui| {
+                            // (each mark in the same width, so that what they say lines up)
+                            ui.allocate_ui_with_layout(egui::vec2(16.0, ui.text_style_height(&egui::TextStyle::Body)), egui::Layout::top_down(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(mark).color(colour).strong());
+                            });
+                            ui.add(egui::Label::new(RichText::new(format!("{}: {}", c.what, c.says)).color(if c.level == Level::Good { ui.visuals().text_color() } else { colour })).wrap());
+                        });
+                    };
+                    for c in &checks {
+                        told(ui, c);
+                    }
+                    ui.add_space(6.0);
+                    let wrong = dovetail::Dovetail::worst(&checks) == Level::Wrong;
+                    let lacking = mill.is_none() || cutter.is_none();
+                    if has_prep {
+                        ui.add(egui::Label::new(RichText::new(format!("{} has its Dovetail prep setup already, at the head of its setups.", match &part_called { Some(part) => { let mut p = part.clone(); if let Some(f) = p.get_mut(0..1) { f.make_ascii_uppercase(); } p } None => "This job".to_string() })).weak()).wrap());
+                    }
+                    ui.add_enabled_ui(!has_prep, |ui| {
+                        ui.horizontal(|ui| {
+                            offset(ui, "dovetail_prep_wcs", &mut u.prep_wcs, prep_usual, if in_job { "The work offset the prep setup is cut on. Left as it is, the job's offsets go in the order its setups are cut: the dovetail is cut first, so this setup takes the job's first (G54, most often) and each setup the job has moves one on. Choose another and it goes on that one, with the job's others left where they are. Its zero is the middle of the stock's top face as it lies in the vise, dovetail side up" } else { "The work offset the prep job is cut on, G54 unless you choose another: its zero is the middle of the stock's top face as it lies in the vise, dovetail side up" });
+                            if let Some(moves) = prep_moves.as_ref().filter(|_| u.prep_wcs.is_none()) {
+                                ui.weak(if moves.len() == 1 { format!("cut first, so {} moves {}", moves[0].1, format!("to G{}", moves[0].2)) } else { format!("cut first, so these move on: {}", dovetail::moves_said(moves)) }).on_hover_text("The job's work offsets go in the order its setups are cut. Choose another offset for the prep setup and the others stay where they are");
+                            }
+                        });
+                    });
+                    if let Some(c) = &prep_taken {
+                        told(ui, c);
+                    }
+                    ui.horizontal(|ui| {
+                        let off = if has_prep { "This job has its Dovetail prep setup already" } else if lacking { "The tool library needs an end mill and a dovetail cutter" } else { "Put right what is marked ✖ first" };
+                        if in_job {
+                            let tip = "Add the setup that cuts this dovetail to the job, ahead of its others: the stock turned over in an ordinary vise, zero at the middle of its top face, the shoulders roughed with the end mill and the faces cut with the dovetail cutter, which comes in from off the end of the stock. No new tab: it is a setup of this job, on its own work offset";
+                            if ui.add_enabled(!wrong && !lacking && !has_prep, egui::Button::new("Add the prep setup")).on_hover_text(tip).on_disabled_hover_text(off).clicked() {
+                                add_prep = true;
+                            }
+                        } else {
+                            let tip = "Make a job that cuts this dovetail, in a tab of its own, for a piece of stock that has no job: the stock upside down in an ordinary vise, zero at the middle of its top face, the shoulders roughed with the end mill and the faces cut with the dovetail cutter, which comes in from off the end of the stock. With the sizes taken from a job, the dovetail is cut in a setup of that job instead";
+                            if ui.add_enabled(!wrong && !lacking, egui::Button::new("Make the prep job")).on_hover_text(tip).on_disabled_hover_text(off).clicked() {
+                                make = true;
+                            }
+                        }
+                        ui.weak(format!("Neck {} mm, {} mm under each edge", bicam::cam::num((d.neck() * 100.0).round() / 100.0).trim_end_matches('.'), bicam::cam::num((d.under() * 100.0).round() / 100.0).trim_end_matches('.')));
+                    });
+                    // ---- taking it off again, at the end: a setup of its own in the part's job ----
+                    if let Some(found) = removal.as_ref() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(RichText::new("Taking the dovetail off").strong());
+                        ui.add(egui::Label::new(RichText::new(format!("At the end, when the part is cut: turned over in an ordinary vise, and what is under it faced off down to its bottom face. A setup of its own, added to {}.", part_called.as_deref().unwrap_or("this job"))).weak()).wrap());
+                        match found {
+                            Err(why) => {
+                                ui.add(egui::Label::new(RichText::new(why).color(ui.visuals().warn_fg_color)).wrap());
+                            }
+                            Ok(found) => {
+                                ui.horizontal(|ui| {
+                                    ui.label("Facing tool");
+                                    egui::ComboBox::from_id_salt("dovetail_face_tool").width(230.0).selected_text(if u.face_tool.is_empty() { "No mill in the library" } else { u.face_tool.as_str() }).show_ui(ui, |ui| {
+                                        for t in facers.iter() {
+                                            ui.selectable_value(&mut u.face_tool, t.name.clone(), &t.name);
+                                        }
+                                    });
+                                });
+                                ui.horizontal(|ui| {
+                                    offset(ui, "dovetail_removal_wcs", &mut u.removal_wcs, removal_usual, "The work offset the removal setup is on: the one after the job's highest unless you choose another. Its zero is the face the part rests on, turned over in the vise");
+                                });
+                                for c in found.checks.iter().chain(removal_taken.iter()) {
+                                    told(ui, c);
+                                }
+                                ui.add_space(4.0);
+                                let wrong = found.checks.iter().any(|c| c.level == Level::Wrong);
+                                let tip = "Add a setup to this job, after its others: the part turned over in an ordinary vise, on the work offset chosen here and with the next program number, and all that is under the part faced off, in steps and then one pass at its bottom face. Its zero is the face the part rests on. Everything in it can be changed afterwards";
+                                if ui.add_enabled(!wrong && facer.is_some(), egui::Button::new("Add the removal setup")).on_hover_text(tip).on_disabled_hover_text(if wrong { "Put right what is marked ✖ first" } else { "The tool library needs an end mill or a face mill" }).clicked() {
+                                    remove = true;
+                                }
+                            }
+                        }
+                    } else if prep_front {
+                        // (a prep job in front: said, so that the part of the window that is not here is not looked for)
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(RichText::new("Taking the dovetail off").strong());
+                        ui.add(egui::Label::new(RichText::new("This tab holds a prep job, and the job it was made for is not open. The setup that takes the dovetail off belongs to the part's own job: bring that job's tab to the front, and it is offered here.").weak()).wrap());
+                    }
+                });
+            });
+        });
+        self.dovetail_open &= open;
+        if remove {
+            // the setup that takes the dovetail off, added to the job in front and shown: the window put away
+            let Some(tool) = facer.cloned() else { return };
+            if let Some(c) = self.docs[i].cam.as_mut() {
+                match dovetail::add_removal_on(&mut c.job, &tool, self.dovetail_ui.removal_wcs) {
+                    Ok(said) => {
+                        c.sel = 0;
+                        c.placed();
+                        // (the job it was added to is shown, where a prep job was in front)
+                        self.active = i;
+                        self.dovetail_open = false;
+                        self.status = Some((said, 0.0));
+                    }
+                    Err(why) => self.status = Some((why, 0.0)),
+                }
+            }
+            return;
+        }
+        if let (Some(now), true) = (cutter_is, cutter_is != cutter_was || sizes_right) {
+            // the cutter's sizes, put in here: kept in the library, and its name no longer says they are wanted
+            let name = self.dovetail_ui.cutter.clone();
+            let plain = name.trim_end_matches("(put in its sizes)").trim_end().to_string();
+            let free = !plain.is_empty() && plain != name && !self.settings.library.iter().any(|t| t.name == plain);
+            if let Some(t) = self.settings.library.iter_mut().find(|t| t.name == name && t.shape.kind == ToolKind::Dovetail) {
+                (t.shape.diameter, t.body.flute_len) = now;
+                t.body.stickout = t.body.stickout.max(t.body.flute_len);
+                if free {
+                    t.name = plain.clone();
+                    self.dovetail_ui.cutter = plain;
+                }
+            }
+            return;
+        }
+        if add_cutter {
+            // begun with the angle of the jaws, and sizes that are only somewhere to start: named as not yet
+            // measured, and the library opened on it
+            let angle = self.settings.dovetail.angle;
+            let mut tool = LibraryTool::new(&format!("Dovetail cutter {}° (put in its sizes)", bicam::cam::num((angle * 100.0).round() / 100.0).trim_end_matches('.')), 20.0, ToolKind::Dovetail);
+            tool.shape.taper = 90.0 - angle;
+            tool.body.flute_len = 6.0;
+            self.dovetail_ui.cutter = tool.name.clone();
+            self.settings.library.push(tool);
+            self.lib_selected = self.settings.library.len() - 1;
+            self.lib_filter.reset();
+            self.lib_search.clear();
+            self.library_open = true;
+            self.status = Some(("A dovetail cutter was begun in the tool library: put in its diameter and its cutting height, as measured".into(), 0.0));
+            return;
+        }
+        // (the removal is on offer, with nothing against it that a cross marks)
+        let removal_to_come = matches!(&removal, Some(Ok(found)) if !found.checks.iter().any(|c| c.level == Level::Wrong));
+        if add_prep {
+            // the setup that cuts the dovetail, added to the part's own job at the head of its setups, and shown.
+            // The window stays while the removal setup can still be added
+            let (Some(mill), Some(cutter)) = (mill.cloned(), cutter.cloned()) else { return };
+            let slot_mill = slot_mill.cloned();
+            let (d, along, wcs) = (self.settings.dovetail, self.dovetail_ui.along, self.dovetail_ui.prep_wcs);
+            if let Some(c) = self.docs[i].cam.as_mut() {
+                match dovetail::add_prep_on(&mut c.job, &d, &mill, slot_mill.as_ref(), &cutter, along, wcs) {
+                    Ok(said) => {
+                        c.sel = 0;
+                        // (what is kept for each setup by its place among them: every one has moved down one)
+                        if !c.opened.is_empty() {
+                            c.opened.insert(0, None);
+                        }
+                        c.placed();
+                        self.active = i;
+                        self.settings.layout = Layout::Cam;
+                        self.dovetail_ui.prep_wcs = None;
+                        self.dovetail_ui.removal_wcs = None;
+                        self.dovetail_open = removal_to_come;
+                        self.status = Some((format!("{}{}", said, if removal_to_come { ". The removal setup can still be added, from the window" } else { "" }), 0.0));
+                    }
+                    Err(why) => self.error = Some(format!("The prep setup was not added.\n\n{}", why)),
+                }
+            }
+            return;
+        }
+        if make {
+            let (Some(mill), Some(cutter)) = (mill.cloned(), cutter.cloned()) else { return };
+            let like = self.docs[i].cam.as_ref().map(|c| &c.job);
+            let slot_mill = slot_mill.cloned();
+            match self.settings.dovetail.job_with(&mill, slot_mill.as_ref(), &cutter, like) {
+                Ok(mut job) => {
+                    job.wcs = self.dovetail_ui.prep_wcs.unwrap_or(54).clamp(54, 59);
+                    if !job.setups.is_empty() {
+                        job.store_setup();
+                    }
+                    let on = job.wcs;
+                    // (in a tab of its own, unless the one in front has nothing in it)
+                    let part = self.docs[i].cam.as_ref().filter(|c| !is_prep(c)).map(|_| self.docs[i].id);
+                    if self.docs[i].cam.is_some() || !self.docs[i].text.trim().is_empty() {
+                        self.new_doc(String::new());
+                    }
+                    let k = self.active;
+                    self.docs[k].cam = Some(CamState::new(job));
+                    self.settings.layout = Layout::Cam;
+                    // (the prep job remembers the job it was made for: with its tab in front the window is about
+                    // that job. The window is put away, as the sizes were typed in and no removal is on offer)
+                    let part = part.filter(|_| k != i);
+                    if let Some(part) = part {
+                        let prep = self.docs[k].id;
+                        self.dovetail_ui.made_for.push((prep, part));
+                    }
+                    self.dovetail_open = false;
+                    self.status = Some((format!("Made the dovetail prep job: the stock upside down in an ordinary vise, zero at the middle of its top face, on G{}", on), 0.0));
+                }
+                Err(why) => self.error = Some(format!("The prep job was not made.\n\n{}", why)),
+            }
+        }
+    }
+
     /// The tool library: a list of the user's tools on the left, and the
     /// chosen tool's measurements with a drawing of it on the right.
     fn library_window(&mut self, ctx: &egui::Context) {
@@ -6389,6 +6988,7 @@ impl App {
         if self.send.confirm {
             let protocol = self.settings.port.protocol;
             let blocks = sender::prepare(&self.docs[self.active].text, protocol);
+            scalable_holds(ctx, "start_sending_", (&doc_name, blocks.len(), &self.settings.port.path, protocol == Protocol::Raw));
             egui::Window::new("Start sending?")
                 .collapsible(false)
                 .resizable(scalable_known(ctx.clone(), "start_sending_")).id(scalable_id(ctx.clone(), "start_sending_")).default_size(scalable_size(ctx.clone(), "start_sending_"))
@@ -6887,6 +7487,11 @@ impl App {
         self.docs[i].touch();
     }
 
+    /// Which way is up on the screen in the viewer's 3D view, in the job's own axes.
+    pub(crate) fn walk_view_up(&self) -> Option<[f64; 3]> {
+        self.docs.get(self.active).map(|d| d.preview.up_on_screen())
+    }
+
     /// Show the solid in the viewer.
     pub(crate) fn walk_show_solid(&mut self) {
         let i = self.active;
@@ -6921,6 +7526,16 @@ impl App {
         self.picked(Picked::ImportLibrary(path.to_path_buf()));
     }
 
+    /// The figures of the Dovetail prep window, to set as if they had been typed in.
+    pub(crate) fn walk_dovetail(&mut self) -> &mut bicam::cam::dovetail::Dovetail {
+        &mut self.settings.dovetail
+    }
+
+    /// The work offsets chosen in the Dovetail prep window: the prep job's, and the removal setup's.
+    pub(crate) fn walk_dovetail_offsets(&mut self) -> (&mut Option<u32>, &mut Option<u32>) {
+        (&mut self.dovetail_ui.prep_wcs, &mut self.dovetail_ui.removal_wcs)
+    }
+
     /// Export the tool library to a file, as if its name had been given in the file dialog.
     pub(crate) fn walk_export_library(&mut self, path: &std::path::Path) {
         self.picked(Picked::ExportLibrary(path.to_path_buf()));
@@ -6939,6 +7554,11 @@ impl App {
     /// The name of the tool chosen in the tool library's window.
     pub(crate) fn walk_library_chosen(&self) -> Option<String> {
         self.settings.library.get(self.lib_selected).map(|t| t.name.clone())
+    }
+
+    /// Whether the Tool library window is open, to see or to change.
+    pub(crate) fn walk_library_open(&mut self) -> &mut bool {
+        &mut self.library_open
     }
 
     /// Whether the viewer's list of the program's tools is open.
@@ -6976,6 +7596,20 @@ impl App {
     /// How many fixtures the viewer has been given to draw in their true shape.
     pub(crate) fn walk_fixture_shapes(&self) -> usize {
         self.docs.get(self.active).map_or(0, |d| d.preview.fixtures.len())
+    }
+
+    /// Ask to close the program, as the window's own close button does.
+    pub(crate) fn walk_quit(&mut self) {
+        self.note_changes();
+        if self.docs.iter().any(|d| d.unsaved()) {
+            self.prompt = Some(Prompt::Quit);
+        }
+    }
+
+    /// A dialog that sizes itself: the size it was measured at, and where its window is.
+    pub(crate) fn walk_dialog(&self, ctx: &egui::Context, key: &'static str) -> (Option<egui::Vec2>, Option<egui::Rect>) {
+        let natural = ctx.data(|d| d.get_temp::<egui::Vec2>(egui::Id::new(("scalable", key))));
+        (natural, ctx.memory(|m| m.area_rect(scalable_id(ctx.clone(), key))))
     }
 
     /// Let go of what the program last objected, as its OK does.
@@ -7766,6 +8400,7 @@ impl App {
         self.send_window(ctx);
         self.library_window(ctx);
         self.draw_window(ctx);
+        self.dovetail_window(ctx);
         self.feeds_window(ctx);
         self.features_window(ctx);
         for a in actions {
@@ -11929,6 +12564,99 @@ fn ps() -> f32 {
     f32::from_bits(PARAM_SCALE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// What the picture of a dovetail shows, in millimetres: across from the middle of the stock, and up from
+/// the jaw tops. Its least corner and its greatest.
+fn dovetail_extent(d: &bicam::cam::dovetail::Dovetail) -> ((f64, f64), (f64, f64)) {
+    let body = (d.height - d.depth).max(1.0);
+    let base = (d.jaw_step * 1.2).max(body * 0.12);
+    let margin = (d.width * 0.16).max(6.0);
+    ((-d.width / 2.0 - margin, -(d.jaw_step.max(d.depth) + base)), (d.width / 2.0 + margin, body))
+}
+
+/// The stock on the jaws of a dovetail vise, seen from the end: the jaws, the stock with its dovetail, the
+/// finished part inside it, and where the stock bears and where it is clear, in the colours of the checks.
+fn dovetail_picture(ui: &egui::Ui, rect: egui::Rect, d: &bicam::cam::dovetail::Dovetail, part: Option<&bicam::cam::dovetail::Part>, checks: &[bicam::cam::dovetail::Check], ok: egui::Color32) {
+    use bicam::cam::dovetail::Level;
+    let painter = ui.painter_at(rect);
+    let dark = ui.visuals().dark_mode;
+    let (warn, bad, ink) = (ui.visuals().warn_fg_color, ui.visuals().error_fg_color, ui.visuals().weak_text_color());
+    let (jaw, stock, inside) = if dark { (egui::Color32::from_rgb(70, 74, 84), egui::Color32::from_rgb(150, 154, 164), egui::Color32::from_rgb(196, 200, 210)) } else { (egui::Color32::from_rgb(92, 96, 106), egui::Color32::from_rgb(190, 194, 202), egui::Color32::from_rgb(226, 229, 235)) };
+    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+    let level = |what: &str| checks.iter().filter(|c| c.what == what).map(|c| c.level).max();
+    let colour = |l: Option<Level>| match l {
+        Some(Level::Wrong) => bad,
+        Some(Level::Care) => warn,
+        _ => ok,
+    };
+    // ---- what is drawn, in millimetres: across, and up from the jaw tops ----
+    let (half, under, neck) = (d.width / 2.0, d.under(), d.neck().max(0.0) / 2.0);
+    let slope = under / d.depth.max(1e-9);
+    let body = (d.height - d.depth).max(1.0);
+    let base = (d.jaw_step * 1.2).max(body * 0.12);
+    let margin = (d.width * 0.16).max(6.0);
+    let (lo, hi) = dovetail_extent(d);
+    let k = ((rect.width() - 16.0) as f64 / (hi.0 - lo.0)).min((rect.height() - 46.0) as f64 / (hi.1 - lo.1)).max(1e-6);
+    let mid = ((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0);
+    let at = |a: f64, z: f64| egui::pos2(rect.center().x + ((a - mid.0) * k) as f32, rect.center().y - 8.0 - ((z - mid.1) * k) as f32);
+    let fill = |pts: &[(f64, f64)], colour: egui::Color32| {
+        painter.add(egui::Shape::convex_polygon(pts.iter().map(|p| at(p.0, p.1)).collect(), colour, egui::Stroke::NONE));
+    };
+    let line = |a: (f64, f64), b: (f64, f64), colour: egui::Color32, thick: f32| {
+        painter.line_segment([at(a.0, a.1), at(b.0, b.1)], egui::Stroke::new(thick, colour));
+    };
+    // ---- the jaws: a top, an angled face down to the step, and the step in under the stock ----
+    let gap = (neck * 0.12).max(0.6);
+    for side in [-1.0, 1.0] {
+        let (tip, foot, out) = (d.offset + side * neck, d.offset + side * (neck + slope * d.jaw_step), side * (half + margin));
+        fill(&[(out, 0.0), (tip, 0.0), (foot, -d.jaw_step), (out, -d.jaw_step)], jaw);
+        fill(&[(out, -d.jaw_step), (d.offset + side * gap, -d.jaw_step), (d.offset + side * gap, -d.jaw_step - base), (out, -d.jaw_step - base)], jaw);
+    }
+    // ---- the stock, and the finished part inside it ----
+    fill(&[(-half, 0.0), (half, 0.0), (half, body), (-half, body)], stock);
+    fill(&[(d.offset - neck, 0.0), (d.offset + neck, 0.0), (d.offset + neck + under, -d.depth), (d.offset - neck - under, -d.depth)], stock);
+    if let Some(p) = part {
+        let tab = (p.under - d.depth).clamp(0.0, body);
+        fill(&[(p.lo.max(-half), tab), (p.hi.min(half), tab), (p.hi.min(half), body), (p.lo.max(-half), body)], inside);
+        // (where the dovetail reaches beyond the part: nothing stands over the jaw there once the stock is cut away)
+        if level("Support") == Some(Level::Care) {
+            for (a, b) in [(d.offset - neck, p.lo), (p.hi, d.offset + neck)] {
+                if b > a + 1e-6 {
+                    line((a.max(-half), tab), (b.min(half), tab), warn, 2.5);
+                }
+            }
+        }
+    }
+    // ---- the floor of the slot for the stop pin, across the dovetail ----
+    if let Some((_, _, deep)) = d.slot() {
+        let reach = neck + under * (d.depth - deep) / d.depth.max(1e-9);
+        // (a thin line, told of in the words under the picture: a name beside it would lie over the jaw's top)
+        line((d.offset - reach, deep - d.depth), (d.offset + reach, deep - d.depth), colour(level("Pin slot")), 1.0);
+    }
+    // ---- where it bears: the jaw tops and the angled faces ----
+    let seat = colour(level("Depth").max(level("Corner")).max(level("Width").filter(|l| *l == Level::Wrong)));
+    for side in [-1.0, 1.0] {
+        line((side * half, 0.0), (d.offset + side * neck, 0.0), seat, 2.5);
+        line((d.offset + side * neck, 0.0), (d.offset + side * (neck + under), -d.depth), seat, 2.5);
+    }
+    // ---- and where it must be clear: under the dovetail ----
+    let clear = d.jaw_step - d.depth;
+    let under_colour = colour(level("Depth"));
+    line((d.offset - neck - under, -d.depth), (d.offset + neck + under, -d.depth), under_colour, 1.5);
+    let font = egui::FontId::proportional(11.5);
+    let says = if clear > 1e-9 { format!("clear {} mm", bicam::cam::num((clear * 100.0).round() / 100.0).trim_end_matches('.')) } else { "on the jaw's step".to_string() };
+    painter.text(at(d.offset, -d.depth) + egui::vec2(0.0, 3.0), egui::Align2::CENTER_TOP, says, font.clone(), under_colour);
+    // ---- the widths, written under it ----
+    let pct = if d.width > 0.0 { d.wide / d.width * 100.0 } else { 0.0 };
+    let mm = |v: f64| bicam::cam::num((v * 100.0).round() / 100.0).trim_end_matches('.').to_string();
+    let pin = if d.slot().is_some() { format!("  |  pin slot {} x {} mm", mm(d.pin_wide), mm(d.pin_depth)) } else { String::new() };
+    painter.text(egui::pos2(rect.center().x, rect.bottom() - 5.0), egui::Align2::CENTER_BOTTOM, format!("stock {} mm  |  dovetail {} mm, {:.0}%  |  {} mm deep at {}°{}", mm(d.width), mm(d.wide), pct, mm(d.depth), mm(d.angle), pin), font.clone(), colour(level("Width").max(level("Pin slot"))));
+    painter.text(at(-half - margin, -d.jaw_step - base) + egui::vec2(5.0, -4.0), egui::Align2::LEFT_BOTTOM, "jaw", font.clone(), ink);
+    painter.text(at(-half, body) + egui::vec2(4.0, 3.0), egui::Align2::LEFT_TOP, "stock", font.clone(), egui::Color32::from_gray(if dark { 40 } else { 70 }));
+    if part.is_some() {
+        painter.text(at(0.0, body) + egui::vec2(0.0, 3.0), egui::Align2::CENTER_TOP, "finished part", font, egui::Color32::from_gray(if dark { 40 } else { 70 }));
+    }
+}
+
 /// A small picture of a kind of tool, for the tool library's table and its filter: the shank and holder in
 /// `steel`, the cutting part in `gold`, the tip at the bottom of `rect`.
 fn tool_glyph(painter: &egui::Painter, rect: egui::Rect, kind: bicam::stock::ToolKind, steel: egui::Color32, gold: egui::Color32) {
@@ -12181,6 +12909,23 @@ fn scale_to(ui: &mut egui::Ui, base: [f32; 2]) {
     }
 }
 
+/// The look of a dialog that stops the work to ask or to say something (what is unsaved, what went wrong):
+/// its words at the size of those in the tree's windows, not the small size of the bars round the viewer,
+/// under a title they were half the height of.
+fn ask_style(ui: &mut egui::Ui) {
+    scale_style(ui, ASK_SCALE);
+}
+
+/// How much larger than the program's plain text the words of such a dialog are: as large as they can be
+/// and still be smaller than its title.
+const ASK_SCALE: f32 = 1.25;
+
+/// The size such a dialog opens at: the size it was measured at, and until it has been, room enough that a
+/// line of its larger words is not folded in two (it takes no more of that room than its words need).
+fn ask_size(ctx: &egui::Context, key: &'static str) -> egui::Vec2 {
+    if scalable_known(ctx.clone(), key) { scalable_size(ctx.clone(), key) } else { egui::vec2(620.0, 200.0) }
+}
+
 /// For a window that takes its size from what is in it: lets it be dragged to any size, and scales what is
 /// in it to fit. The first time it is drawn it is measured as it is; after that everything is scaled by how
 /// the window's size compares with that, and scrolls if it still does not fit.
@@ -12221,8 +12966,31 @@ fn scalable_known(ctx: egui::Context, key: &'static str) -> bool {
 
 /// The window such a dialog is drawn in: one that sizes itself until it has been measured, and after that
 /// another, which opens at the measured size and can be dragged bigger or smaller.
+///
+/// The second is named by the size it was measured at as well. A window's size is kept from one run of the
+/// program to the next and the measuring is not: so a size kept for other words (a shorter list of what is
+/// unsaved, say) was opened at again, and the words there are now were shrunk to fit it, small under a title
+/// of the full size. A size is kept only for what measures the same.
 fn scalable_id(ctx: egui::Context, key: &'static str) -> egui::Id {
-    egui::Id::new(("scalable_window", key, scalable_known(ctx, key)))
+    let natural = ctx.data(|d| d.get_temp::<egui::Vec2>(egui::Id::new(("scalable", key))));
+    egui::Id::new(("scalable_window", key, natural.map(|n| (n.x.round() as i32, n.y.round() as i32))))
+}
+
+/// For such a dialog whose words are not the same each time (what is unsaved, what went wrong): says what it
+/// holds this time, before it is drawn. When that is not what it was measured with, it is measured again,
+/// and so opens at the size of what it says now, with nothing to scroll.
+fn scalable_holds(ctx: &egui::Context, key: &'static str, what: impl Hash) {
+    let mut h = DefaultHasher::new();
+    what.hash(&mut h);
+    let now = h.finish();
+    let id = egui::Id::new(("scalable_holds", key));
+    if ctx.data(|d| d.get_temp::<u64>(id)) != Some(now) {
+        ctx.data_mut(|d| {
+            d.insert_temp(id, now);
+            d.remove::<egui::Vec2>(egui::Id::new(("scalable", key)));
+            d.remove::<(egui::Vec2, u8)>(egui::Id::new(("scalable_settle", key)));
+        });
+    }
 }
 
 fn scalable_size(ctx: egui::Context, key: &'static str) -> egui::Vec2 {
@@ -14591,3 +15359,82 @@ mod draw_tests {
 
 /// Said in place of saving or sending a program whose job has collisions.
 const HELD: &str = "This job has {}, so its program is held back.\n\nOpen Collisions in the toolpaths list to see what runs into what and put it right. To save or send it all the same, untick \"Hold the program back\" there.";
+
+#[cfg(test)]
+mod scalable_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// One frame of a dialog as Unsaved changes is drawn, saying `lines`: how tall its words came out.
+    fn show(ctx: &egui::Context, key: &'static str, holds: bool, lines: &[&str]) -> f32 {
+        let tall = Cell::new(0.0);
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            if holds {
+                scalable_holds(ctx, key, lines);
+            }
+            egui::Window::new("Unsaved changes")
+                .collapsible(false)
+                .resizable(scalable_known(ctx.clone(), key)).id(scalable_id(ctx.clone(), key)).default_size(scalable_size(ctx.clone(), key))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| { scalable(ui, key, |ui| {
+                    for l in lines {
+                        ui.strong(*l);
+                    }
+                    tall.set(ui.text_style_height(&egui::TextStyle::Body));
+                }); });
+        });
+        tall.get()
+    }
+
+    // (each wider than the window's title, which a window is never narrower than)
+    const SHORT: [&str; 2] = ["Not saved, and lost if you close:", "The program a.nc"];
+    const LONG: [&str; 3] = ["Not saved, and lost if you close:", "The job plate: its drawing, setup and toolpaths", "The job DOVETAIL PREP: its drawing, setup and toolpaths"];
+
+    /// A dialog whose words change is measured again for them, and its words are drawn at their own size:
+    /// not scrolled in a window sized for the words before, and not shrunk into it.
+    #[test]
+    fn a_dialog_is_measured_again_when_its_words_change() {
+        let ctx = egui::Context::default();
+        let mut plain = 0.0;
+        for _ in 0..20 {
+            plain = show(&ctx, "test_words", true, &SHORT);
+        }
+        assert!(scalable_known(ctx.clone(), "test_words"));
+        assert!((plain - egui::TextStyle::Body.resolve(&ctx.style()).size).abs() < 2.0, "words {plain} tall to begin with");
+        let first = scalable_size(ctx.clone(), "test_words");
+        show(&ctx, "test_words", true, &LONG);
+        assert!(!scalable_known(ctx.clone(), "test_words"), "still at the size of the words before");
+        let mut tall = 0.0;
+        for _ in 0..20 {
+            tall = show(&ctx, "test_words", true, &LONG);
+        }
+        let now = scalable_size(ctx.clone(), "test_words");
+        assert!(scalable_known(ctx.clone(), "test_words") && now.x > first.x + 50.0 && now.y > first.y + 4.0, "{first:?} {now:?}");
+        assert!((tall - plain).abs() < 0.01, "words {tall} tall, not {plain}");
+    }
+
+    /// The size a dialog was left at is kept from one run to the next, and its measuring is not. A size kept
+    /// for fewer words is not opened at again for more: before 2026-12-18 Unsaved changes, kept at the size of
+    /// one short line, drew two long ones at about six tenths of their size under a title of the full size.
+    #[test]
+    fn a_size_kept_from_another_run_is_not_used_for_other_words() {
+        let ctx = egui::Context::default();
+        let mut plain = 0.0;
+        for _ in 0..20 {
+            plain = show(&ctx, "test_kept", false, &SHORT);
+        }
+        assert!(scalable_known(ctx.clone(), "test_kept"));
+        // (the next run: what was measured is forgotten, the windows' sizes are not)
+        ctx.data_mut(|d| {
+            d.remove::<egui::Vec2>(egui::Id::new(("scalable", "test_kept")));
+            d.remove::<(egui::Vec2, u8)>(egui::Id::new(("scalable_settle", "test_kept")));
+        });
+        let mut tall = 0.0;
+        for _ in 0..20 {
+            tall = show(&ctx, "test_kept", false, &LONG);
+        }
+        assert!(scalable_known(ctx.clone(), "test_kept"));
+        assert!((tall - plain).abs() < 0.01, "words {tall} tall, not {plain}");
+    }
+}

@@ -864,7 +864,7 @@ through by hand.
       Turn on **Pick faces on the model** in a toolpath's Geometry tab, set
       the list beside it to **deletes it** and click the top of that part:
       its top goes, and the G54 part is as it was. **Undo model change**
-      brings it back.
+      brings it back. Turn **Pick faces on the model** off again.
 - [ ] **Whole model keeps the picks:** in the same job, with G55 picked,
       **Add setup** (it comes bottom up, with that part alone). Add a
       Contour and click that part's outline in the view, so the Contour is
@@ -877,7 +877,7 @@ through by hand.
       cube's outline. Back in Setup 1, Draw lists no more outlines than
       before. In Setup 2 again, turn the view and click the sloped face: a
       note says its edge is not one of this setup's outlines, and the
-      Contour keeps what it had.
+      Contour keeps what it had. Turn **Pick faces on the model** off again.
 - [ ] **Draw with another side up:** in that Setup 2, open **Draw**: it says
       the setup has another side of the model up, and has no tools. A click
       in the view picks an outline, as it does with Draw shut. Click Setup
@@ -894,9 +894,18 @@ through by hand.
       the end and save it: within a few seconds the Toolpaths panel says the
       file has changed since it was read. Hold the pointer over **Reload** in
       that note: the tip says Undo puts back the drawing's outlines and the
-      toolpaths' picks of them, but not the old model, and to use Replace
-      with the old file for that. The same with a copy of
+      toolpaths' picks of them, but not the old model, and to read the old
+      file with **Replace...** for that. The same with a copy of
       `samples/plate.dxf`: the tip says Undo puts the old drawing back.
+- [ ] **Find features with another side up:** open `samples/cube.step`,
+      **Templates**, **Find features...**, and leave its window open. **Add
+      setup** (bottom up): **Add toolpaths** is greyed, and a line says the
+      setup has another side of the model up. Click Setup 1: the button can
+      be pressed again, and adds the toolpaths there.
+- [ ] **File units and a picked zero:** open `samples/cube.step`. In
+      **Placement** press **Click a face or feature** and click a top corner
+      of the cube: the zero is on it. In **Properties** set File units to
+      **inch**: the zero is still on that corner of the bigger cube.
 
 ## 0o. Tools from Fusion 360 and from a spreadsheet (new 2026-12-17)
 

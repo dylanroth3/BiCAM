@@ -503,7 +503,7 @@ fn left_uncut(notes: &[String], name: &str, k: usize) -> Option<String> {
 /// not)
 fn undo_after_reload(model: bool) -> &'static str {
     if model {
-        "Undo puts back the drawing's outlines and the toolpaths' picks of them, but not the old model: to get that back, use Replace with the old file"
+        "Undo puts back the drawing's outlines and the toolpaths' picks of them, but not the old model: to get that back, read the old file with Replace..., which is beside Reload under the Toolpaths heading once the changed file has been read or ignored"
     } else {
         "Undo puts the old drawing back"
     }
@@ -5208,6 +5208,10 @@ impl App {
             return;
         };
         let from_model = state.job.source.as_ref().unwrap_or(&state.job.geometry).model.is_some();
+        // (the features' outlines are the drawing's, by its numbers: a setup with another side of the model up has
+        // outlines of its own, numbered their own way, and is given no toolpaths from here. The window may be left
+        // open from one setup to another, so this is looked at each time)
+        let here = state.job.shows_drawing();
         let mut made = None;
         egui::Window::new("Features").open(&mut open).default_width(430.0).resizable(true).show(ctx, |ui| { scale_to(ui, [430.0, 0.0]);
             ui.weak(if from_model {
@@ -5240,9 +5244,12 @@ impl App {
                 });
             });
             ui.add_space(4.0);
+            if !here {
+                ui.colored_label(ui.visuals().warn_fg_color, "This setup has another side of the 3D model up, and outlines of its own, traced from the model as it lies. Features are found looking down on the model as drawn: click a setup with the top up to add their toolpaths.");
+            }
             ui.horizontal(|ui| {
                 let any = found.iter().any(|f| f.on);
-                if ui.add_enabled(any, egui::Button::new("Add toolpaths")).on_hover_text("Add a toolpath for each one ticked, in the order shown: faces and pockets, then holes, then the outside. Each gets a tool to suit, which you can change like any other. Undo takes them away again").clicked() {
+                if ui.add_enabled(any && here, egui::Button::new("Add toolpaths")).on_hover_text("Add a toolpath for each one ticked, in the order shown: faces and pockets, then holes, then the outside. Each gets a tool to suit, which you can change like any other. Undo takes them away again").clicked() {
                     made = Some(features::toolpaths(&mut state.job, found));
                 }
                 if ui.button("All").clicked() {
@@ -10437,8 +10444,13 @@ impl App {
                             }
                             if state.replace && !dragging {
                                 state.replace = false;
-                                state.job.place();
+                                // (a toolpath that lost an outline as the setup was given another part of the model,
+                                // the whole model for a part alone, is named in the status line, as Undo names one)
+                                let lost = state.job.place_saying();
                                 state.placed();
+                                if !lost.is_empty() {
+                                    state.undo_said = Some(format!("Choose the outlines of {} again under Geometry: an outline picked for {} is none of the part this setup now has", lost.join(", "), if lost.len() == 1 { "it" } else { "them" }));
+                                }
                             } else {
                                 same_part = false;
                             }
@@ -15382,6 +15394,12 @@ mod draw_tests {
         assert!(s.undo(false));
         assert!((s.job.scale - 1.0).abs() < 1e-12 && (across(&s) - 25.4).abs() < 0.01, "{}", across(&s));
         assert!(s.model_before.is_empty());
+        // (and done again with Redo: the model is the units' size again, and one kept meanwhile is let go of)
+        let kept = s.job.source.as_ref().and_then(|g| g.model.clone()).unwrap();
+        s.model_before.push((kept, Default::default()));
+        assert!(s.undo(true));
+        assert!((s.job.scale - 25.4).abs() < 1e-12 && (across(&s) - 25.4 * 25.4).abs() < 0.05, "{}", across(&s));
+        assert!(s.model_before.is_empty());
     }
 
     /// Choosing the file's units lets go of the models kept for Undo model change, which are the size the old units
@@ -15452,7 +15470,7 @@ mod draw_tests {
         // one, and is named
         assert!(s.job.setups[1].ops[0].chains.is_empty() && s.undo_said.as_ref().is_some_and(|u| u.contains("Contour in Setup 2")), "{:?}", s.undo_said);
         let said = undo_after_reload(true);
-        assert!(said.contains("picks of them, but not the old model") && said.contains("Replace with the old file"), "{said}");
+        assert!(said.contains("picks of them, but not the old model") && said.contains("read the old file with Replace..."), "{said}");
         assert_eq!(undo_after_reload(false), "Undo puts the old drawing back");
     }
 

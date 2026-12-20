@@ -2,7 +2,7 @@
 //! things there are to machine, such as holes, pockets, open faces and the
 //! outside of the part, so toolpaths can be made for them in one go.
 
-use super::{bounds_of, mesh, Chain, Geometry, HoleCycle, Job, Op, OpKind, Side, Up};
+use super::{bounds_of, mesh, Chain, Geometry, HoleCycle, Job, Op, OpKind, Side};
 use crate::stock::ToolKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,12 +130,7 @@ pub fn find(job: &mut Job) -> (Vec<Feature>, Vec<String>) {
     let mut notes = Vec::new();
     let model = job.source.as_ref().unwrap_or(&job.geometry).model.clone();
     let mut found = match model {
-        Some(m) => {
-            if job.placement.up != Up::Top {
-                notes.push("Features are found looking down on the model as it was drawn: set Side up to Top to machine them".into());
-            }
-            from_model(job, &m, &mut notes)
-        }
+        Some(m) => from_model(job, &m, &mut notes),
         None => from_drawing(job),
     };
     // pockets before holes before the outside: the order they are cut in
@@ -355,8 +350,14 @@ fn mill_for(width: f64) -> f64 {
     [20.0, 16.0, 12.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0].into_iter().find(|d| *d <= 0.6 * width).unwrap_or(1.0)
 }
 
-/// Make a toolpath for each feature that is switched on. Returns how many were made.
+/// Make a toolpath for each feature that is switched on. Returns how many were made: none in a setup that looks
+/// at a 3D model from another side, which has outlines of its own, traced for that side and numbered their own
+/// way, where the features' are the drawing's. (Before 2026-12-19 they were made there all the same, on whatever
+/// outlines of the setup's had those numbers, or on none)
 pub fn toolpaths(job: &mut Job, features: &[Feature]) -> usize {
+    if !job.shows_drawing() {
+        return 0;
+    }
     // depths are from the top of the stock, which may stand above the top of the part
     let from_model = job.source.as_ref().unwrap_or(&job.geometry).model.is_some();
     let above = if from_model { job.stock.top.max(0.0) } else { 0.0 };
@@ -408,7 +409,25 @@ pub fn toolpaths(job: &mut Job, features: &[Feature]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cam::{plan, post, Hole};
+    use crate::cam::{plan, post, Hole, Up};
+
+    /// Toolpaths are made for the features found only where the setup shows the drawing's outlines, by whose
+    /// numbers the features know theirs: not in a setup with another side of the model up, which numbers its
+    /// outlines its own way. Before 2026-12-19 they were made there too, on outlines the setup does not have.
+    #[test]
+    fn toolpaths_are_made_for_features_only_where_the_setup_shows_the_drawing() {
+        let mut j = Job { geometry: mesh::geometry(part()), ..Default::default() };
+        j.place();
+        let (found, notes) = find(&mut j);
+        assert!(found.len() >= 4 && notes.is_empty(), "{notes:?}");
+        j.add_setup();
+        assert!(!j.shows_drawing() && j.geometry.chains.len() < j.drawing_len());
+        assert_eq!((toolpaths(&mut j, &found), j.ops.len()), (0, 0));
+        // back in the setup with the top up, they are made, each on outlines of the drawing
+        j.activate(0);
+        let made = toolpaths(&mut j, &found);
+        assert!(made >= 4 && j.ops.len() == made && j.ops.iter().all(|o| !o.chains.is_empty() && o.chains.iter().all(|c| *c < j.drawing_len())), "{made}");
+    }
 
     /// A plate 60 x 40 x 20 with a pocket 30 x 20 and 8 deep that has a boss standing in it, an
     /// 8 mm hole right through, a 6 mm hole 5 deep with a flat bottom, and a step 4 down along one edge.
@@ -554,14 +573,16 @@ mod tests {
             turned.place();
             assert_eq!(turned.ops.iter().map(|o| o.chains.clone()).collect::<Vec<_>>(), picks, "turned {turn}");
         }
-        // another side up: its outlines are traced afresh, and the features are still found without a fault
+        // another side up: its outlines are traced afresh, and the features are still found without a fault. No
+        // toolpaths are made for them there (the window says why, each time it is drawn: find's own note of it,
+        // kept from when the window was opened, went 2026-12-19)
         for up in [Up::Bottom, Up::Front, Up::Left] {
             let mut other = Job { geometry: mesh::geometry(part()), ..Default::default() };
             other.placement.up = up;
             other.placement.turn = 90.0;
             other.place();
             let (same, notes) = find(&mut other);
-            assert!(same.len() == found.len() && notes.iter().any(|n| n.contains("Side up")), "{up:?}: {notes:?}");
+            assert!(same.len() == found.len() && notes.is_empty() && toolpaths(&mut other, &same) == 0 && other.ops.is_empty(), "{up:?}: {notes:?}");
         }
         // one switched off gets no toolpath
         let mut some = found.clone();

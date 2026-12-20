@@ -1983,15 +1983,14 @@ mod tests {
     }
 
     /// With the Draw window open and its Mouse on Places shapes, two clicks in the view draw a rectangle in a setup
-    /// with the top up, and nothing in one with another side of the 3D model up, where the window has no tools:
-    /// a click there does what it does with the window shut. Before 2026-12-19 it drew there too, a shape the
-    /// setup did not show.
+    /// with the top up, and nothing in one with another side of the 3D model up, where the window has no tools.
+    /// Before 2026-12-19 it drew there too, a shape the setup did not show. (What such a click does instead, pick
+    /// an outline as with the window shut, is not looked at here)
     #[test]
     fn clicks_in_the_view_draw_nothing_on_a_setup_with_another_side_of_the_model_up() {
         let cube = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("cube.step");
         let (mut stage, seen) = started(Layout::Cam, &cube);
         let seen = click(&mut stage, &seen, "Draw");
-        let seen = click(&mut stage, &seen, "Mouse");
         click(&mut stage, &seen, "Places shapes");
         // (two corners of a rectangle, clear of the window)
         let corners = |stage: &mut Stage| {
@@ -2012,6 +2011,35 @@ mod tests {
         assert_eq!(stage.app.walk_job().map(|j| j.placement.up), Some(bicam::cam::Up::Bottom));
         corners(&mut stage);
         assert_eq!(drawn(&stage), 2, "turned over, they draw nothing");
+    }
+
+    /// Templates > Find features adds no toolpaths in a setup with another side of the 3D model up: with its window
+    /// left open from a setup with the top up, Add toolpaths is off there and a line says why, and back with the
+    /// top up it adds them, on the drawing's outlines. Before 2026-12-19 it added them on the turned-over setup,
+    /// by the drawing's numbers, which that setup's outlines do not have.
+    #[test]
+    fn find_features_adds_no_toolpaths_on_a_setup_with_another_side_of_the_model_up() {
+        let cube = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("cube.step");
+        let (mut stage, seen) = started(Layout::Cam, &cube);
+        let seen = click(&mut stage, &seen, "Templates");
+        let seen = click(&mut stage, &seen, "Find features...");
+        let add = |seen: &Seen| seen.controls.iter().find(|c| c.name == "Add toolpaths").map(|c| c.enabled);
+        let why = |seen: &Seen| seen.said.iter().any(|s| s.contains("This setup has another side of the 3D model up"));
+        assert!(add(&seen) == Some(true) && !why(&seen), "top up: {:?} {:?}", add(&seen), names(&seen));
+        // the window left open, and a setup added for the other side
+        stage.app.walk_change_job(|j| j.add_setup());
+        let seen = stage.settle().unwrap();
+        assert_eq!(stage.app.walk_job().map(|j| j.placement.up), Some(bicam::cam::Up::Bottom));
+        assert!(add(&seen) == Some(false) && why(&seen), "turned over: {:?} {:?}", add(&seen), seen.said);
+        click(&mut stage, &seen, "Add toolpaths");
+        assert_eq!(stage.app.walk_job().map(|j| j.ops.len()), Some(0));
+        // back with the top up
+        stage.app.walk_change_job(|j| j.activate(0));
+        let seen = stage.settle().unwrap();
+        assert!(add(&seen) == Some(true) && !why(&seen), "top up again: {:?}", add(&seen));
+        click(&mut stage, &seen, "Add toolpaths");
+        let j = stage.app.walk_job().unwrap();
+        assert!(!j.ops.is_empty() && j.ops.iter().all(|o| o.chains.iter().all(|c| *c < j.drawing_len())), "{:?}", j.ops.iter().map(|o| o.chains.clone()).collect::<Vec<_>>());
     }
 
     /// The Draw window lists the drawing's own outlines, and not a setup's own lines after them, which its tools

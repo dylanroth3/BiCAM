@@ -95,29 +95,27 @@ fn bounds_of(pts: impl Iterator<Item = [f64; 2]>) -> Option<([f64; 2], [f64; 2])
     any.then_some((lo, hi))
 }
 
-/// How far apart two closed outlines are: the furthest any point along either is from the other, the points taken
-/// no more than `step` apart. Outlines whose boxes are more than four steps apart are said to be as far apart as
-/// their boxes, which they are at least.
-fn apart(a: &[[f64; 2]], b: &[[f64; 2]], step: f64) -> f64 {
+/// How far the closed outline `a` strays from the closed outline `b`: the furthest any point along `a` is from `b`,
+/// the points taken no more than `step` apart. (One way only: `b` may go further out than `a` does.) An outline
+/// whose box reaches more than four steps outside the other's is said to stray as far as that, which it does at
+/// least.
+fn strays(a: &[[f64; 2]], b: &[[f64; 2]], step: f64) -> f64 {
     let (Some((la, ha)), Some((lb, hb))) = (bounds_of(a.iter().copied()), bounds_of(b.iter().copied())) else { return f64::MAX };
-    let boxes = [la[0] - lb[0], la[1] - lb[1], ha[0] - hb[0], ha[1] - hb[1]].iter().map(|d| d.abs()).fold(0.0, f64::max);
-    if boxes > 4.0 * step {
-        return boxes;
+    let outside = [lb[0] - la[0], lb[1] - la[1], ha[0] - hb[0], ha[1] - hb[1]].into_iter().fold(0.0, f64::max);
+    if outside > 4.0 * step {
+        return outside;
     }
-    let from = |a: &[[f64; 2]], b: &[[f64; 2]]| {
-        let mut far = 0.0f64;
-        for i in 0..a.len() {
-            let (p, q) = (a[i], a[(i + 1) % a.len()]);
-            let n = (((q[0] - p[0]).hypot(q[1] - p[1]) / step.max(1e-9)).ceil() as usize).clamp(1, 10_000);
-            for s in 0..n {
-                let t = s as f64 / n as f64;
-                let at = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
-                far = far.max((0..b.len()).map(|j| seg_dist2(at, b[j], b[(j + 1) % b.len()])).fold(f64::MAX, f64::min));
-            }
+    let mut far = 0.0f64;
+    for i in 0..a.len() {
+        let (p, q) = (a[i], a[(i + 1) % a.len()]);
+        let n = (((q[0] - p[0]).hypot(q[1] - p[1]) / step.max(1e-9)).ceil() as usize).clamp(1, 10_000);
+        for s in 0..n {
+            let t = s as f64 / n as f64;
+            let at = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+            far = far.max((0..b.len()).map(|j| seg_dist2(at, b[j], b[(j + 1) % b.len()])).fold(f64::MAX, f64::min));
         }
-        far.sqrt()
-    };
-    from(a, b).max(from(b, a))
+    }
+    far.sqrt()
 }
 
 fn seg_dist2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -1225,6 +1223,21 @@ pub struct Placement {
     /// has that part alone: its stock goes round it, only it is shown and worked on, and a toolpath
     /// left to choose its own outlines chooses among its. `None` for the whole drawing.
     pub only: Option<([f64; 2], [f64; 2])>,
+}
+
+/// A box on the drawing, `k` times as far from the origin and as big.
+fn box_scaled(b: ([f64; 2], [f64; 2]), k: f64) -> ([f64; 2], [f64; 2]) {
+    (b.0.map(|v| v * k), b.1.map(|v| v * k))
+}
+
+impl Placement {
+    /// The drawing is made `k` times the size, about its origin: what is kept of places on it goes with it, the
+    /// points picked for the zero and the box of the part the setup has alone.
+    fn scale(&mut self, k: f64) {
+        self.picked_xy = self.picked_xy.map(|v| v * k);
+        self.picked_z = self.picked_z.map(|v| v * k);
+        self.only = self.only.map(|b| box_scaled(b, k));
+    }
 }
 
 impl Default for Placement {
@@ -2895,7 +2908,12 @@ impl Job {
 
     /// The file was drawn in other units: `to` millimetres to each of them (File units, under Properties). The
     /// drawing and the model as they came in are resized from the units they were taken to be in before, and the
-    /// part is placed again. Toolpath depths and feeds are left as they are.
+    /// part is placed again. What each setup keeps of places on the part as drawn is resized with them: a zero
+    /// picked on the part, and the box of the part a setup has alone. (Before 2026-12-19 these kept their size:
+    /// the zero was left off the point picked, and the setup had whatever of the resized model lay in the old
+    /// box.) A setup's own lines, which are places on the part too, go with it: a dovetail's stay under the part
+    /// where they were, though its sizes are then the resized ones, and its setup is to be made again. Toolpath
+    /// depths and feeds are left as they are.
     pub fn set_scale(&mut self, to: f64) {
         let k = to / self.scale;
         if self.source.is_none() {
@@ -2903,6 +2921,16 @@ impl Job {
         }
         if let Some(src) = self.source.as_mut() {
             src.scale(k);
+        }
+        for p in std::iter::once(&mut self.placement).chain(self.setups.iter_mut().map(|s| &mut s.placement)) {
+            p.scale(k);
+        }
+        for l in self.lines.iter_mut().chain(self.setups.iter_mut().flat_map(|s| s.lines.iter_mut())) {
+            l.pts.iter_mut().for_each(|p| *p = [p[0] * k, p[1] * k]);
+        }
+        // (and the part the outlines in hand were traced for, which is the same part still: its picks stay)
+        if let Some(Some(b)) = self.traced_part.as_mut() {
+            *b = box_scaled(*b, k);
         }
         self.scale = to;
         self.place();
@@ -2995,26 +3023,33 @@ impl Job {
     /// face's own edge, its biggest loop, must be one of them. `span` is how far across the model is as placed.
     fn face_among_traced(&self, loops: &[Vec<[f64; 2]>], span: f64) -> Result<(Vec<usize>, usize), String> {
         let traced = &self.geometry.chains[..self.geometry.chains.len().saturating_sub(self.lines.len())];
-        // (nowhere further off than the outlines are traced, which is two of the cells they are traced on at a sharp
-        // corner; and by half a cell on the whole, their sides being traced to less than that. So a face a little in
-        // from the outline all the way round, the part being chamfered there, is not taken for it)
+        // (the outline nowhere further off the face's edge than outlines are traced, which is two of the cells they
+        // are traced on; and the two as big as each other to half a cell all the way round, their sides being traced
+        // to less than that. So a face a little in from the outline all the way round, the part being chamfered
+        // there, is not taken for it. The outline is looked at from its own side only: a corner sharper than some
+        // 30 degrees is traced short of its point by more than two cells, and the face's edge goes on to the point.
+        // Until the review of 2026-12-19 the edge had to keep as near the outline, and the face of a part with
+        // such a corner was refused)
         let cell = span / 480.0;
         let (near, on_the_whole) = (2.0 * cell + 0.05, 0.5 * cell + 0.01);
         let area = |l: &[[f64; 2]]| Chain { pts: l.to_vec(), closed: true }.area().abs();
         let round = |l: &[[f64; 2]]| (0..l.len()).map(|i| { let (p, q) = (l[i], l[(i + 1) % l.len()]); (q[0] - p[0]).hypot(q[1] - p[1]) }).sum::<f64>();
         let follows = |l: &[[f64; 2]], c: &Chain| c.closed && (area(l) - area(&c.pts)).abs() <= on_the_whole * round(&c.pts);
-        let find = |l: &[[f64; 2]]| traced.iter().enumerate().filter(|(_, c)| follows(l, c)).map(|(k, c)| (apart(l, &c.pts, near / 2.0), k)).filter(|(d, _)| *d <= near).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, k)| k);
+        let find = |l: &[[f64; 2]]| traced.iter().enumerate().filter(|(_, c)| follows(l, c)).map(|(k, c)| (strays(&c.pts, l, near / 2.0), k)).filter(|(d, _)| *d <= near).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, k)| k);
         let outer = (0..loops.len()).max_by(|a, b| area(&loops[*a]).total_cmp(&area(&loops[*b]))).ok_or("No face there")?;
         let Some(own) = find(&loops[outer]) else {
-            return Err("That face's edge is not one of this setup's outlines. With another side of the model up they are traced from the model as it lies: the part's outline and the holes through it, seen from above. A step, the floor of a pocket and a face with a chamfer round it are none of them. Click the outline you want in the view instead, or pick the face in a setup with the top up, where its edge is added to the drawing".into());
+            return Err("That face's edge is not one of this setup's outlines. With another side of the model up they are traced from the model as it lies: the part's outline and the holes through it, seen from above. A step, the floor of a pocket and a face with a chamfer round it are none of them. A toolpath of this setup can be given only those outlines, by a click on one in the view: a face's own edge is added to the drawing only in a setup with the top up, for the toolpaths there".into());
         };
         let mut found = vec![own];
         let mut left_out = 0;
         for (k, l) in loops.iter().enumerate() {
             if k != outer {
+                // (a loop that is an outline found already is no hole left out: the two rims of a hole's wall, seen
+                // from above, are one outline. Counted as one left out until the review of 2026-12-19)
                 match find(l) {
                     Some(c) if !found.contains(&c) => found.push(c),
-                    _ => left_out += 1,
+                    Some(_) => {}
+                    None => left_out += 1,
                 }
             }
         }
@@ -3377,6 +3412,22 @@ impl Job {
             }
         }
         (found, done)
+    }
+
+    /// Place the part (see `place`), and name the toolpaths of the setup in hand that lost an outline by it. That
+    /// happens when a setup with another side of the model up is given another part of it, the whole model for a
+    /// part alone, say: its outlines are traced again and each pick found again among them, and a small feature of
+    /// one part, traced finely, can be none of the whole model's outlines, traced more coarsely. (Until the review
+    /// of 2026-12-19 such a pick was dropped without a word)
+    pub fn place_saying(&mut self) -> Vec<String> {
+        let changed = self.part_changed();
+        let had: Vec<usize> = self.ops.iter().map(|o| o.chains.len()).collect();
+        self.place();
+        if !changed {
+            return Vec::new();
+        }
+        let several = self.setups.len() > 1;
+        self.ops.iter().zip(had).filter(|(o, had)| o.own.is_empty() && o.chains.len() < *had).map(|(o, _)| said(&o.name, &self.setup_name, several)).collect()
     }
 
     pub fn place(&mut self) {
@@ -9024,16 +9075,73 @@ mod setup_tests {
             assert!(j.ops[1 - k].chains.is_empty(), "the other toolpath, with {part} alone: {:?}", j.ops[1 - k].chains);
             // (picked again, as the part alone shows it)
             j.ops[k].chains = vec![0];
+            let mut h = History::default();
+            h.note(&mut j);
             j.placement.only = None;
             j.place();
             assert_eq!(j.geometry.chains.len(), 2);
             assert_eq!(block_of(&j, k), Some(part), "{part}'s toolpath, given the whole model");
+            // (and through Undo and Redo: each step has its picks on the outlines traced for its own part)
+            h.note(&mut j);
+            assert!(h.undo(&mut j));
+            assert_eq!((j.geometry.chains.len(), block_of(&j, k)), (1, Some(part)), "undone, {part} alone again");
+            assert!(h.redo(&mut j));
+            assert_eq!((j.geometry.chains.len(), block_of(&j, k)), (2, Some(part)), "redone, the whole model");
             // (and the same again, put away before it is placed: let go of)
             j.placement.only = Some(([x - 5.0, -10.0], [x + 25.0, 30.0]));
             j.activate(0);
             j.activate(1);
             assert!(j.ops.iter().all(|o| o.chains.is_empty()), "put away before it was placed: {:?}", j.ops.iter().map(|o| o.chains.clone()).collect::<Vec<_>>());
         }
+    }
+
+    /// A change of the file's units takes with it what a setup keeps of places on the part as drawn. A zero picked
+    /// on a corner of the part stays on that corner. A setup that has one part of several alone still has that
+    /// part, whole, in hand or put away, and with another side up its toolpath stays on its outline; Undo gives
+    /// back the part at its old size. Before 2026-12-19 the point and the box kept their size: the zero was left
+    /// in the air, and the setup had a sliver of the other part.
+    #[test]
+    fn the_file_units_resize_a_picked_zero_and_the_part_a_setup_has_alone() {
+        // ---- the zero picked on the far top corner of the second block ----
+        let mut j = Job { geometry: mesh::geometry(two_blocks()), ..Default::default() };
+        j.place();
+        j.zero_at([60.0, 20.0, 10.0], true, true);
+        j.place();
+        let corner = |j: &Job| j.geometry.model.as_ref().and_then(|m| m.bounds()).map_or([f64::MAX; 3], |(_, hi)| hi);
+        assert!(corner(&j).iter().all(|v| v.abs() < 1e-6), "{:?}", corner(&j));
+        j.set_scale(2.0);
+        assert!(corner(&j).iter().all(|v| v.abs() < 1e-6), "resized: {:?}", corner(&j));
+        // ---- each block alone in a setup: the first top up, put away; the second bottom up, in hand ----
+        let alone = |x: f64| Some(([x - 5.0, -10.0], [x + 25.0, 30.0]));
+        let mut j = blocks_job();
+        j.activate(0);
+        j.placement.only = alone(0.0);
+        j.place();
+        j.activate(1);
+        j.placement.only = alone(40.0);
+        j.place();
+        assert_eq!((block_of(&j, 1), j.ops[1].chains.clone()), (Some('B'), vec![0]));
+        // how many triangles the setup in hand has, and how far across they are
+        let shown = |j: &Job| j.geometry.model.as_ref().map_or((0, 0.0), |m| (m.tris.len(), m.bounds().map_or(0.0, |(lo, hi)| (hi[0] - lo[0]).round())));
+        assert_eq!(shown(&j), (12, 20.0));
+        let mut h = History::default();
+        h.note(&mut j);
+        j.set_scale(2.0);
+        h.note(&mut j);
+        assert_eq!(shown(&j), (12, 40.0), "the second block alone, twice the size");
+        assert_eq!(j.placement.only, Some(([70.0, -20.0], [130.0, 60.0])));
+        // (its Contour is on its outline still: the part is the one its outlines were traced for)
+        assert_eq!((j.ops[1].chains.clone(), j.geometry.chains.len()), (vec![0], 1));
+        assert!(h.undo(&mut j));
+        assert_eq!((shown(&j), j.placement.only), ((12, 20.0), alone(40.0)));
+        assert!(h.redo(&mut j));
+        assert_eq!(shown(&j), (12, 40.0));
+        j.activate(0);
+        assert_eq!(shown(&j), (12, 40.0), "the first block alone, in the other setup");
+        // ---- a setup's own line goes with the part it is on, and the toolpath given it stays on it ----
+        let (mut j, on_line) = plate_and_own_line();
+        j.set_scale(2.0);
+        assert!(on_line(&j) && j.lines[0].pts == [[0.0, -20.0], [160.0, -20.0]], "{:?} {:?}", j.ops[0].chains, j.lines[0].pts);
     }
 
     /// A plate drawn, with a line of the setup's own after it, given by hand to the first of two toolpaths; the
@@ -9061,6 +9169,13 @@ mod setup_tests {
         });
         assert!(on_line(&j), "a shape drawn: {:?}", j.ops[0].chains);
         assert_eq!(j.ops[1].chains, vec![0]);
+        // (and a shape drawn from another setup, the one with the line put away)
+        j.add_setup();
+        j.draw(|g| {
+            g.add_rect([120.0, 0.0], [10.0, 10.0], 0.0);
+        });
+        j.activate(0);
+        assert!(on_line(&j), "a shape drawn from another setup: {:?}", j.ops[0].chains);
     }
 
     /// Parts nested go in front of the setup's own lines, and a toolpath given one of those lines by hand stays on
@@ -9192,6 +9307,115 @@ mod setup_tests {
         cap(&mut m, ring(0.0, 10.0));
         let picked = below(m).outline_face(0).unwrap();
         assert_eq!((picked.outlines.clone(), picked.left_out), (vec![0], 1), "{picked:?}");
+        // ---- with a corner of 12 degrees, which the outline is traced a little short of ----
+        let kite = |z: f32| -> Ring { [[0.0, 0.0, z], [100.0, -10.5, z], [110.0, 0.0, z], [100.0, 10.5, z]] };
+        let mut m = mesh::Mesh::default();
+        cap(&mut m, kite(0.0));
+        between(&mut m, kite(0.0), kite(10.0));
+        cap(&mut m, kite(10.0));
+        let picked = below(m).outline_face(0);
+        assert!(picked.as_ref().is_ok_and(|p| p.outlines == [0] && p.left_out == 0), "a corner of 12 degrees: {picked:?}");
+    }
+
+    /// The wall of a round hole through the part, picked with another side up, gives the hole's one outline: its
+    /// two rims, seen from above, are that same outline, and no hole is said to be left out. Until the review of
+    /// 2026-12-19 the second rim was counted as a hole left out.
+    #[test]
+    fn the_wall_of_a_through_hole_picked_with_another_side_up_is_its_one_outline() {
+        // a washer 60 across and 10 thick with a hole 20 across, round in 48 sides
+        let rim = |r: f32, z: f32| -> Vec<[f32; 3]> { (0..48).map(|k| { let a = k as f32 * std::f32::consts::TAU / 48.0; [r * a.cos(), r * a.sin(), z] }).collect() };
+        let mut m = mesh::Mesh::default();
+        let mut between = |a: Vec<[f32; 3]>, b: Vec<[f32; 3]>| {
+            for k in 0..48 {
+                let n = (k + 1) % 48;
+                m.tris.push([a[k], a[n], b[n]]);
+                m.tris.push([a[k], b[n], b[k]]);
+            }
+        };
+        // (the hole's wall first: the first triangle is part of it)
+        between(rim(10.0, 0.0), rim(10.0, 10.0));
+        between(rim(30.0, 0.0), rim(30.0, 10.0));
+        between(rim(10.0, 0.0), rim(30.0, 0.0));
+        between(rim(10.0, 10.0), rim(30.0, 10.0));
+        let mut j = Job { geometry: mesh::geometry(m), ..Default::default() };
+        j.place();
+        j.add_setup();
+        assert_eq!((j.placement.up, j.geometry.chains.len()), (Up::Bottom, 2));
+        let wall = j.outline_face(0).unwrap();
+        let across: Vec<f64> = wall.outlines.iter().map(|k| j.geometry.chains[*k].bounds().map_or(0.0, |(a, b)| (b[0] - a[0]).round())).collect();
+        assert_eq!((across, wall.added, wall.left_out), (vec![20.0], false, 0), "{wall:?}");
+    }
+
+    /// A setup with another side up given the whole model, where it had a part alone, names the toolpath whose
+    /// outline is none of the whole model's: a hole half a millimetre across is an outline of its own part, which
+    /// is traced finely, and too small to be one of a model two metres long. Until the review of 2026-12-19 the
+    /// pick was dropped without a word.
+    #[test]
+    fn a_pick_lost_as_a_setup_is_given_the_whole_model_is_told_of() {
+        let sq = |x: f32, half: f32, z: f32| -> Vec<[f32; 3]> { vec![[x - half, 10.0 - half, z], [x + half, 10.0 - half, z], [x + half, 10.0 + half, z], [x - half, 10.0 + half, z]] };
+        let mut m = mesh::Mesh::default();
+        let mut between = |a: Vec<[f32; 3]>, b: Vec<[f32; 3]>| {
+            for k in 0..4 {
+                let n = (k + 1) % 4;
+                m.tris.push([a[k], a[n], b[n]]);
+                m.tris.push([a[k], b[n], b[k]]);
+            }
+        };
+        // a block 20 square and 10 thick with a square hole 0.5 across through its middle
+        between(sq(10.0, 10.0, 0.0), sq(10.0, 10.0, 10.0));
+        between(sq(10.0, 0.25, 0.0), sq(10.0, 0.25, 10.0));
+        between(sq(10.0, 0.25, 0.0), sq(10.0, 10.0, 0.0));
+        between(sq(10.0, 0.25, 10.0), sq(10.0, 10.0, 10.0));
+        // and a solid one two metres off
+        between(sq(2010.0, 10.0, 0.0), sq(2010.0, 10.0, 10.0));
+        for z in [0.0, 10.0] {
+            let c = sq(2010.0, 10.0, z);
+            m.tris.push([c[0], c[1], c[2]]);
+            m.tris.push([c[0], c[2], c[3]]);
+        }
+        let mut j = Job { geometry: mesh::geometry(m), ..Default::default() };
+        j.place();
+        j.add_setup();
+        assert_eq!((j.placement.up, j.geometry.chains.len()), (Up::Bottom, 2), "the whole model from below: a block each");
+        // the first block alone: its hole is an outline too
+        j.placement.only = Some(([-5.0, -10.0], [25.0, 30.0]));
+        assert!(j.place_saying().is_empty());
+        assert_eq!(j.geometry.chains.len(), 2);
+        let across = |j: &Job, c: usize| j.geometry.chains[c].bounds().map_or(0.0, |(a, b)| b[0] - a[0]);
+        let hole = (0..2).find(|c| across(&j, *c) < 1.0).expect("the hole is an outline of its part alone");
+        j.ops = vec![Op { name: "Hole".into(), chains: vec![hole], ..Op::new(OpKind::Contour) }, Op { name: "Outside".into(), chains: vec![1 - hole], ..Op::new(OpKind::Contour) }];
+        j.placement.only = None;
+        assert_eq!(j.place_saying(), vec!["Hole in Setup 2".to_string()]);
+        assert_eq!((j.geometry.chains.len(), j.ops[0].chains.len(), j.ops[1].chains.len()), (2, 0, 1));
+        assert!((across(&j, j.ops[1].chains[0]) - 20.0).abs() < 9.0 && j.geometry.chains[j.ops[1].chains[0]].bounds().is_some_and(|(a, _)| a[0].abs() < 2500.0));
+        // (said once: placed again, the part is the same)
+        assert!(j.place_saying().is_empty());
+    }
+
+    /// Two setups with another side up, each with a part of its own alone, keep their picks from one to the other:
+    /// a setup taken up has the outlines traced for its own part. (Pinned by no test until the review of
+    /// 2026-12-19: were the part last traced for left as the other setup's, the pick would be looked for among
+    /// the other part's outlines, and lost)
+    #[test]
+    fn setups_with_a_part_each_keep_their_picks_from_one_to_the_other() {
+        let alone = |x: f64| Some(([x - 5.0, -10.0], [x + 25.0, 30.0]));
+        let mut j = blocks_job();
+        // the setup in hand with the first block alone, and another like it with the second
+        j.placement.only = alone(0.0);
+        j.place();
+        assert_eq!(block_of(&j, 0), Some('A'));
+        j.add_setup();
+        j.placement.up = Up::Bottom;
+        j.placement.only = alone(40.0);
+        j.place();
+        j.ops = vec![Op { chains: vec![0], ..Op::new(OpKind::Contour) }];
+        assert_eq!((j.active, j.geometry.chains.len(), block_of(&j, 0)), (2, 1, Some('B')));
+        for _ in 0..2 {
+            j.activate(1);
+            assert_eq!(block_of(&j, 0), Some('A'));
+            j.activate(2);
+            assert_eq!(block_of(&j, 0), Some('B'));
+        }
     }
 
     /// Taking an outline out of the drawing, joining its lines and nesting its parts leave the picks of a setup

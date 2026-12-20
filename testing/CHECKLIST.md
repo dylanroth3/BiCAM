@@ -347,6 +347,10 @@ Check these by hand:
 - [ ] In the 3D view the model does not move or change shade when the
       zero is picked, the axes are turned, or the setup is changed: only
       the zero mark, the grid and the axis ball move.
+- [ ] On `samples/cube.step`, give a Contour of the first setup an outline
+      by clicking it, then **Add setup** (it comes bottom up) and give a
+      Contour there an outline too. Click the first setup, then the second:
+      each Contour still has its own outline picked, not Automatic.
 - [ ] **Point X**, then click a straight edge of the cube: the status bar
       says how far the part was turned. A curved edge is refused.
 - [ ] With `samples/cube.step`, click the top face: X0 Y0 goes to its
@@ -1129,6 +1133,22 @@ Open `samples/plate.dxf` and add a Contour.
       covered. **Undo model change** brings it back.
 - [ ] Set the list to **deletes it** and click a face: it goes, and
       **Undo model change** brings it back.
+- [ ] Add a setup (it comes bottom up) and add a Contour there. Turn
+      **Pick faces on the model** off and click the cube's outline in the
+      view, so the Contour has it picked and is not Automatic. Go back to
+      the top setup and select the Surface, then save the job: the tab's
+      name has no star. With the list on **deletes it**, turn picking faces
+      on again and delete the top face: the Contour keeps its outline, and
+      a star on the tab's name says the job has a change to save. Turn the
+      view and delete the bottom face, then the sloped face along one top
+      edge: the status line names "Contour in Setup 2", to choose its
+      outline again. Press **Undo** at the top of the panel: Setup 2 comes
+      back in hand, the faces stay out, its Contour is Automatic, as in the
+      job, and the status line names "Contour in Setup 2" again. Press
+      **Redo**, then click **Undo model change** three times: the faces
+      come back and the Contour is on its outline, and **Undo** at the top
+      again brings Setup 2 back with the Contour on it. (The **Undo** at
+      the top of the panel does not cover the model.)
 - [ ] Try picking on an STL (`samples/dome.stl`): a flat is picked whole.
 
 ---

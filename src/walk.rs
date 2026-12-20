@@ -1849,6 +1849,98 @@ mod tests {
         seen.controls.iter().filter(|c| !c.name.is_empty()).map(|c| c.name.chars().take(40).collect::<String>()).collect()
     }
 
+    /// A face taken out of a 3D model in the CAM layout is a change to save, and so is putting the model back
+    /// with Undo model change; and the Undo at the top, which does not undo the model, keeps a setup that looks
+    /// at the model from below on its outlines through either, found again among those traced from the model as
+    /// it is: the undo history is brought onto each change to the model. Before 2026-12-19 neither change was
+    /// counted, and undoing put a toolpath on the outline its old number named on the model as changed.
+    #[test]
+    fn a_change_to_the_model_is_one_to_save_and_undoing_keeps_the_outlines_picked() {
+        use bicam::cam::fixture::Solid;
+        use bicam::cam::{Op, OpKind};
+        let dir = scratch("model change");
+        // two blocks 20 x 20 x 10, 40 mm apart along X, as an STL file
+        let block = |lo: [f32; 3], hi: [f32; 3]| -> Vec<[[f32; 3]; 3]> {
+            let p = |i: usize| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }];
+            [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]].iter().flat_map(|q| [[p(q[0]), p(q[1]), p(q[2])], [p(q[0]), p(q[2]), p(q[3])]]).collect()
+        };
+        let mut tris = block([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+        tris.extend(block([40.0, 0.0, 0.0], [60.0, 20.0, 10.0]));
+        let file = dir.join("two blocks.stl");
+        std::fs::write(&file, Solid::new(bicam::cam::mesh::Mesh { tris, face: Vec::new() }, "two blocks.stl").unwrap().stl()).unwrap();
+        let (mut stage, _) = started(Layout::Cam, &file);
+        // a second setup, bottom up, with a Contour round each block as seen from below, picked by hand
+        stage.app.walk_change_job(|j| {
+            j.add_setup();
+            j.ops = (0..2).map(|c| Op { chains: vec![c], ..Op::new(OpKind::Contour) }).collect();
+        });
+        stage.settle().unwrap();
+        // where on the model the outline a toolpath has is, as the setup in hand places it, but for its zero
+        let on = |stage: &Stage, op: usize| -> Option<[i64; 2]> {
+            let j = stage.app.walk_job()?;
+            let &[c] = j.ops.get(op)?.chains.as_slice() else { return None };
+            let (lo, hi) = j.geometry.chains.get(c)?.bounds()?;
+            let (_, t) = j.placed_full?;
+            Some([((lo[0] + hi[0]) / 2.0 - t[0]).round() as i64, ((lo[1] + hi[1]) / 2.0 - t[1]).round() as i64])
+        };
+        let was = [on(&stage, 0), on(&stage, 1)];
+        assert!(was[0].is_some() && was[1].is_some() && was[0] != was[1], "{was:?}");
+        let saved = dir.join("two blocks.bicam");
+        assert!(stage.app.walk_save_job_to(&saved));
+        stage.settle().unwrap();
+        assert!(!stage.app.walk_tab().0.ends_with(" *"), "{:?}", stage.app.walk_tab());
+        // (a step to undo to: the second toolpath renamed)
+        stage.app.walk_change_job(|j| j.ops[1].name = "Second".into());
+        stage.settle().unwrap();
+        assert!(stage.app.walk_save_job_to(&saved));
+        stage.settle().unwrap();
+        // ---- the first block taken out a face at a time (it is the first twelve triangles) until a toolpath has lost
+        // its outline, within the five changes Undo model change keeps: each a change to save ----
+        let mut said = Vec::new();
+        while stage.app.walk_job().unwrap().ops.iter().all(|o| !o.chains.is_empty()) {
+            assert!(said.len() < 5, "{said:?}");
+            said.push(stage.app.walk_change_face(0, 2).unwrap());
+            stage.settle().unwrap();
+            assert!(stage.app.walk_tab().0.ends_with(" *"), "{:?}", stage.app.walk_tab());
+        }
+        // one toolpath lost its block, and was named; the other is round its own
+        let job = stage.app.walk_job().unwrap().clone();
+        let gone: Vec<usize> = (0..2).filter(|k| job.ops[*k].chains.is_empty()).collect();
+        assert_eq!(gone.len(), 1, "{:?}", job.ops.iter().map(|o| &o.chains).collect::<Vec<_>>());
+        let (gone, kept) = (gone[0], 1 - gone[0]);
+        assert_eq!(said.iter().filter(|s| s.contains(&format!("Choose the outlines of {} in Setup 2 again", job.ops[gone].name))).count(), 1, "{said:?}");
+        assert_eq!(on(&stage, kept), was[kept]);
+        // ---- undone at the top: the name, not the model; the toolpath kept is still round its block ----
+        assert!(stage.app.walk_undo(false));
+        stage.settle().unwrap();
+        let job = stage.app.walk_job().unwrap().clone();
+        assert_ne!(job.ops[1].name, "Second");
+        assert!(job.ops[gone].chains.is_empty(), "{:?}", job.ops[gone].chains);
+        // (and named again: it has no outline in the step gone back to either)
+        let undone = stage.app.walk_said().0;
+        assert!(undone.starts_with(&format!("Undone. Choose the outlines of {} in Setup 2 again", job.ops[gone].name)), "{undone}");
+        assert_eq!(on(&stage, kept), was[kept]);
+        assert!(stage.app.walk_undo(true));
+        stage.settle().unwrap();
+        assert_eq!(stage.app.walk_job().unwrap().ops[1].name, "Second");
+        // ---- the model put back a step at a time: each a change to save, and both are round their blocks again ----
+        assert!(stage.app.walk_save_job_to(&saved));
+        stage.settle().unwrap();
+        for _ in 0..said.len() {
+            let said = stage.app.walk_put_model_back();
+            assert_eq!(said.as_deref(), Some("Put the model back"));
+            stage.settle().unwrap();
+            assert!(stage.app.walk_tab().0.ends_with(" *"), "{:?}", stage.app.walk_tab());
+        }
+        assert!(stage.app.walk_put_model_back().is_none());
+        assert_eq!([on(&stage, 0), on(&stage, 1)], was);
+        // and so they are with the name undone
+        assert!(stage.app.walk_undo(false));
+        stage.settle().unwrap();
+        assert_ne!(stage.app.walk_job().unwrap().ops[1].name, "Second");
+        assert_eq!([on(&stage, 0), on(&stage, 1)], was);
+    }
+
     /// A folder of a test's own under the build's, empty.
     fn scratch(name: &str) -> PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("walk").join(name);

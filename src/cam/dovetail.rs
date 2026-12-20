@@ -1143,6 +1143,8 @@ mod tests {
         let mut job = Job { name: "cube".into(), geometry: crate::cam::mesh::geometry(mesh), ..Default::default() };
         job.stock.bottom = 6.0;
         job.place();
+        // (the part's own setup has a toolpath on an outline picked by hand)
+        job.ops.push(Op { chains: vec![0], ..Op::new(crate::cam::OpKind::Contour) });
         let read = sizes(&job, None).expect("the cube and its stock are read");
         assert!((read.length - 25.4).abs() < 1e-3 && (read.width - 25.4).abs() < 1e-3 && (read.height - 31.4).abs() < 1e-3 && read.part.under == 6.0, "{read:?}");
         let d = Dovetail { length: read.length, width: read.width, height: read.height, depth: 3.0, jaw_known: true, ..Default::default() };
@@ -1160,7 +1162,7 @@ mod tests {
         assert!(crate::cam::post(&job).notes.is_empty(), "{:#?}", crate::cam::post(&job).notes);
         assert_eq!(Dovetail::worst(&removal_checks(&job, Some(&mill)).expect("what the vise has of the cube").checks), Level::Good);
         add_removal_on(&mut job, &mill, None).expect("a removal setup");
-        assert_eq!(job.setups.iter().map(|s| (s.name.as_str(), s.wcs, s.ops.len())).collect::<Vec<_>>(), [(PREP, 54, 2), ("Setup 1", 55, 0), (REMOVAL, 56, 2)]);
+        assert_eq!(job.setups.iter().map(|s| (s.name.as_str(), s.wcs, s.ops.len())).collect::<Vec<_>>(), [(PREP, 54, 2), ("Setup 1", 55, 1), (REMOVAL, 56, 2)]);
         assert!(crate::cam::post(&job).notes.is_empty(), "{:#?}", crate::cam::post(&job).notes);
         // the prep is cut to its own lines however the setups are gone through: the part's setup, which is
         // traced from the top, once lost them, and every outline of the model was cut instead
@@ -1172,6 +1174,10 @@ mod tests {
         }
         assert_eq!(job.ops.iter().map(|o| o.chains.clone()).collect::<Vec<_>>(), chains);
         assert_eq!(crate::cam::post(&job).text, first);
+        // and the part's toolpath keeps the outline picked for it, coming back from the prep turned over
+        job.activate(1);
+        assert_eq!(job.ops.iter().map(|o| o.chains.clone()).collect::<Vec<_>>(), [vec![0]], "the part's own pick");
+        job.activate(0);
         let saved: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
         let mut saved = saved;
         saved.place();

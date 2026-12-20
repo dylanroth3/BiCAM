@@ -303,12 +303,17 @@ struct CamState {
     zero_where: u8,
     /// What a click on a face does: 0 gives it to the toolpath, 1 closes its holes, 2 takes it out of the model.
     face_action: u8,
-    /// The model as it was before each change made to it here, newest last: the general Undo does not keep models.
-    model_before: Vec<bicam::cam::mesh::Mesh>,
+    /// The model as it was before each change made to it here, newest last, each with what that change did to the
+    /// toolpaths, to give their outlines back with it: the general Undo does not keep models. Emptied when the
+    /// file is read again or its units change, which leave these models the old file's or the old size.
+    model_before: Vec<(bicam::cam::mesh::Mesh, bicam::cam::Repicked)>,
     face_marks: Vec<Vec<[f64; 3]>>,
     /// The steps the job has been through, for undo and redo, and when it was last looked at.
     history: bicam::cam::History,
     history_checked: f64,
+    /// What the last Undo or Redo has to tell, for the status line: toolpaths of the step gone back to that a
+    /// change to the model left with no outline.
+    undo_said: Option<String>,
     /// How many times the job has been changed since it was made or opened, and how many it had been when it
     /// was last saved as a job: for keeping it against a crash.
     changes: u64,
@@ -621,6 +626,48 @@ impl Default for DrawState {
 }
 
 impl CamState {
+    /// Change the 3D model at the face that triangle `tri` is part of, as the list beside Pick faces on the
+    /// model says: its holes closed, or the face taken out. The model as it was is kept for Undo model change.
+    /// Says what was done, or why nothing was.
+    fn change_face(&mut self, tri: usize) -> Result<String, String> {
+        let was = self.job.source.as_ref().unwrap_or(&self.job.geometry).model.clone();
+        let (said, picks) = if self.face_action == 1 {
+            self.job.fill_face_holes(tri, &mut self.history).map(|(n, picks)| (format!("Closed {} hole{} in that face: 3D toolpaths now pass over {}. Undo model change, under Geometry, takes it back{}", n, if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }, App::outlines_lost(&picks.lost)), picks))?
+        } else {
+            self.job.delete_face(tri, &mut self.history).map(|(n, picks)| (format!("Took that face out of the model ({} triangle{}). Undo model change, under Geometry, takes it back{}", n, if n == 1 { "" } else { "s" }, App::outlines_lost(&picks.lost)), picks))?
+        };
+        // kept to go back to: a few steps, since a model is a big thing to keep many of. (With what the change did
+        // to the toolpaths, to give their outlines back with it)
+        if let Some(m) = was {
+            self.model_before.push((m, picks));
+            if self.model_before.len() > 5 {
+                self.model_before.remove(0);
+            }
+        }
+        self.model_changed();
+        Ok(said)
+    }
+
+    /// Put the 3D model back as it was before its last change, when one is kept: Undo model change. Says what
+    /// was done.
+    fn put_model_back(&mut self) -> Option<String> {
+        let (m, picks) = self.model_before.pop()?;
+        let lost = self.job.put_model_back(m, &picks, &mut self.history).lost;
+        self.model_changed();
+        Some(format!("Put the model back{}", App::outlines_lost(&lost)))
+    }
+
+    /// The 3D model has changed: the job has a change to save, which the undo history, keeping no model, does
+    /// not count, and the view's own copy of the model is made again, where it stands.
+    fn model_changed(&mut self) {
+        self.changes += 1;
+        self.model = self.job.geometry.model.clone().map(std::rc::Rc::new);
+        self.model_edges = self.model.as_ref().map(|m| std::rc::Rc::new(m.feature_edges(28.0)));
+        self.face_marks.clear();
+        self.wires = None;
+        self.posted = None;
+    }
+
     /// A job made again from a program that was opened, and changed since: the program in the tab is no
     /// longer what the job would post, and stays as it was opened until Post from the job is pressed.
     fn changed_since(&self) -> bool {
@@ -692,7 +739,7 @@ impl CamState {
         // where the part sits and what it is cut from, worked out from the job's own settings
         job.place();
         job.store_setup();
-        let mut state = Box::new(Self { job, sel: 0, from_program: false, recreate_notes: Vec::new(), stations: Vec::new(), station_summaries: Vec::new(), opened: Vec::new(), station_shown: None, forget: false, kept_turn: None, kept_wire: None, kept_torch: Vec::new(), model_info: None, scan: Default::default(), show_hit: None, look_at: None, pick_zero: false, pick_station: None, station_grid: (2, 1, 0.0, 0.0), pick_axis: 0, axis_said: String::new(), clamp_said: String::new(), hold_cmd: None, hold_lib_open: false, hold_tab: 1, hold_lib_tab: 1, hold_lib_find: String::new(), zero_sets: 0, zero_where: 0, posted: None, notes: Vec::new(), summary: Vec::new(), tab: 0, model: None, model_edges: None, wires: None, pending_scale: None, refit: false, replace: false, post_cmd: None, post_name: String::new(), feed_gain: None, history: Default::default(), history_checked: 0.0, changes: 0, changes_saved: 0, job_path: None, posted_text: 0, file_checked: -10.0, file_time: None, file_changed: None, file_cmd: None, pick_face: false, face_action: 0, model_before: Vec::new(), face_marks: Vec::new() });
+        let mut state = Box::new(Self { job, sel: 0, from_program: false, recreate_notes: Vec::new(), stations: Vec::new(), station_summaries: Vec::new(), opened: Vec::new(), station_shown: None, forget: false, kept_turn: None, kept_wire: None, kept_torch: Vec::new(), model_info: None, scan: Default::default(), show_hit: None, look_at: None, pick_zero: false, pick_station: None, station_grid: (2, 1, 0.0, 0.0), pick_axis: 0, axis_said: String::new(), clamp_said: String::new(), hold_cmd: None, hold_lib_open: false, hold_tab: 1, hold_lib_tab: 1, hold_lib_find: String::new(), zero_sets: 0, zero_where: 0, posted: None, notes: Vec::new(), summary: Vec::new(), tab: 0, model: None, model_edges: None, wires: None, pending_scale: None, refit: false, replace: false, post_cmd: None, post_name: String::new(), feed_gain: None, history: Default::default(), history_checked: 0.0, undo_said: None, changes: 0, changes_saved: 0, job_path: None, posted_text: 0, file_checked: -10.0, file_time: None, file_changed: None, file_cmd: None, pick_face: false, face_action: 0, model_before: Vec::new(), face_marks: Vec::new() });
         state.placed();
         state
     }
@@ -704,6 +751,11 @@ impl CamState {
             self.changes += 1;
             self.placed();
             self.refit = false;
+            // (a toolpath of the step gone back to that a change to the model left with no outline is named)
+            let lost = self.job.take_lost_outlines();
+            if !lost.is_empty() {
+                self.undo_said = Some(format!("{}{}", if forward { "Redone" } else { "Undone" }, App::outlines_lost(&lost)));
+            }
         }
         done
     }
@@ -5056,7 +5108,9 @@ impl App {
                     self.error = Some(format!("{name} is a {} and this job was made from a {}: import it as a new job instead.", if geometry.model.is_some() { "3D model" } else { "drawing" }, if was_model { "3D model" } else { "drawing" }));
                     return;
                 }
-                let report = cam.job.reload(geometry, top);
+                let report = cam.job.reload(geometry, top, &mut cam.history);
+                // (the models kept for Undo model change were the old file's)
+                cam.model_before.clear();
                 cam.job.source_file = path.to_string_lossy().to_string();
                 cam.job.source_mark = bicam::cam::mark_of(&bytes);
                 cam.file_changed = None;
@@ -5173,6 +5227,15 @@ impl App {
             open = false;
         }
         self.features_open &= open;
+    }
+
+    /// Said after the model has changed, of the toolpaths of a setup that looks at it from another side that
+    /// lost an outline picked for them: it is not among the outlines traced from the model as it is now.
+    fn outlines_lost(lost: &[String]) -> String {
+        if lost.is_empty() {
+            return String::new();
+        }
+        format!(". Choose the outlines of {} again under Geometry: an outline picked for {} is not in the model as it is now", lost.join(", "), if lost.len() == 1 { "it" } else { "them" })
     }
 
     /// Draw a part, or add to one: shapes by their size and place, and
@@ -7509,6 +7572,19 @@ impl App {
         c.job.ops.iter().enumerate().map(|(k, o)| left_uncut(&c.notes, &o.name, k)).collect()
     }
 
+    /// Change the 3D model of the job in front at the face that triangle `tri` is part of, as a click on the
+    /// model does with Pick faces on the model on: `action` 1 closes its holes, 2 takes it out.
+    pub(crate) fn walk_change_face(&mut self, tri: usize, action: u8) -> Result<String, String> {
+        let c = self.docs.get_mut(self.active).and_then(|d| d.cam.as_mut()).ok_or("no job in front")?;
+        c.face_action = action;
+        c.change_face(tri)
+    }
+
+    /// Press Undo model change.
+    pub(crate) fn walk_put_model_back(&mut self) -> Option<String> {
+        self.docs.get_mut(self.active).and_then(|d| d.cam.as_mut())?.put_model_back()
+    }
+
     /// Change the job as its windows would.
     pub(crate) fn walk_change_job(&mut self, change: impl FnOnce(&mut bicam::cam::Job)) {
         if let Some(c) = self.docs.get_mut(self.active).and_then(|d| d.cam.as_mut()) {
@@ -8240,31 +8316,7 @@ impl App {
                 }
             } else if let (Some(tri), Some(c), true) = (r.clicked_face, doc.cam.as_mut(), editing_model) {
                 // ---- changing the model itself: its holes closed, or the face taken out ---------
-                let was = c.job.source.as_ref().unwrap_or(&c.job.geometry).model.clone();
-                let done = if c.face_action == 1 {
-                    c.job.fill_face_holes(tri).map(|n| format!("Closed {} hole{} in that face: 3D toolpaths now pass over {}. Undo model change, under Geometry, takes it back", n, if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }))
-                } else {
-                    c.job.delete_face(tri).map(|n| format!("Took that face out of the model ({} triangle{}). Undo model change, under Geometry, takes it back", n, if n == 1 { "" } else { "s" }))
-                };
-                match done {
-                    Ok(said) => {
-                        // kept to go back to: a few steps, since a model is a big thing to keep many of
-                        if let Some(m) = was {
-                            c.model_before.push(m);
-                            if c.model_before.len() > 5 {
-                                c.model_before.remove(0);
-                            }
-                        }
-                        // the view's own copy of the model is made again, where it stands
-                        c.model = c.job.geometry.model.clone().map(std::rc::Rc::new);
-                        c.model_edges = c.model.as_ref().map(|m| std::rc::Rc::new(m.feature_edges(28.0)));
-                        c.face_marks.clear();
-                        c.wires = None;
-                        c.posted = None;
-                        self.status = Some((said, 0.0));
-                    }
-                    Err(why) => self.status = Some((why, 0.0)),
-                }
+                self.status = Some((c.change_face(tri).unwrap_or_else(|why| why), 0.0));
             } else if let (Some(tri), Some(c)) = (r.clicked_face, doc.cam.as_mut()) {
                 let sel = c.sel;
                 if c.job.ops.get(sel).is_none() {
@@ -8493,6 +8545,10 @@ impl App {
             if back || forward {
                 self.status = Some((if !cam.undo(forward) { if forward { "Nothing to redo" } else { "Nothing to undo" } } else if forward { "Redone" } else { "Undone" }.into(), 0.0));
             }
+        }
+        // (what an Undo or Redo had to tell, by the keys or by a button pressed the frame before)
+        if let Some(said) = cam.undo_said.take() {
+            self.status = Some((said, 0.0));
         }
         // (for every job, one made again from a program too: this comes before anything that is done for
         // one kind of job only)
@@ -8846,6 +8902,8 @@ impl App {
                 if ui.add_enabled(any, egui::Button::new("Copy").small()).on_hover_text("Make a copy of the selected toolpath, below it").clicked() {
                     let mut copy = state.job.ops[sel].clone();
                     copy.name = format!("{} copy", copy.name);
+                    // (a toolpath of its own, told apart from the one it was made from)
+                    copy.key = Default::default();
                     state.job.ops.insert(sel + 1, copy);
                     state.sel = sel + 1;
                 }
@@ -8984,6 +9042,10 @@ impl App {
                                 }
                                 if let Some(src) = state.job.source.as_mut() {
                                     src.scale(k);
+                                }
+                                // (the models kept for Undo model change are the old size)
+                                if (k - 1.0).abs() > 1e-12 {
+                                    state.model_before.clear();
                                 }
                                 state.job.scale = to;
                                 state.pending_scale = None;
@@ -10191,6 +10253,12 @@ impl App {
                         }
                         if let Some((k, what)) = picked {
                             let (sel, open) = row_do(&mut state.job.ops, &mut state.summary, k, what, |op| &mut op.name, |op| &mut op.enabled);
+                            // (a copy is a toolpath of its own, told apart from the one it was made from)
+                            if what == RowDo::Copy {
+                                if let Some(copy) = state.job.ops.get_mut(k + 1) {
+                                    copy.key = Default::default();
+                                }
+                            }
                             state.sel = sel;
                             if open {
                                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("cam_op_win"), true));
@@ -10437,13 +10505,8 @@ impl App {
                                 });
                         }
                         if !state.model_before.is_empty() && ui.small_button("Undo model change").on_hover_text("Put the model back as it was before the last hole was closed or face deleted. Up to five steps are kept; the Undo at the top does not cover the model").clicked() {
-                            if let Some(m) = state.model_before.pop() {
-                                state.job.draw(|g| g.model = Some(m));
-                                state.model = state.job.geometry.model.clone().map(std::rc::Rc::new);
-                                state.model_edges = state.model.as_ref().map(|m| std::rc::Rc::new(m.feature_edges(28.0)));
-                                state.face_marks.clear();
-                                state.wires = None;
-                                state.posted = None;
+                            if let Some(said) = state.put_model_back() {
+                                self.status = Some((said, 0.0));
                             }
                         }
                         if !state.face_marks.is_empty() && ui.small_button("Clear marks").on_hover_text("Stop showing the edges of the faces picked. The outlines made from them stay").clicked() {

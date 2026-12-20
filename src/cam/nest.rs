@@ -156,17 +156,22 @@ pub fn nest(g: &mut Geometry, given: &mut [&mut Vec<usize>], n: &Nest) -> Nested
 
 impl Job {
     /// Nest the drawing's parts on a sheet, giving every toolpath the copies of the outlines it was given.
+    /// (Not a setup that looks at a 3D model from another side, which is given outlines of its own, traced for
+    /// that side; nor a toolpath cut to the setup's own lines, which is told where they are when placed)
     pub fn nest(&mut self, n: &Nest) -> Nested {
-        let mut lists: Vec<Vec<usize>> = self.ops.iter().map(|o| o.chains.clone()).collect();
-        let mut others: Vec<Vec<Vec<usize>>> = self.setups.iter().map(|s| s.ops.iter().map(|o| o.chains.clone()).collect()).collect();
+        let picks = |ops: &[Op], drawn: bool| -> Vec<Option<Vec<usize>>> { ops.iter().map(|o| (drawn && o.own.is_empty()).then(|| o.chains.clone())).collect() };
+        let mut lists = picks(&self.ops, !self.traced_afresh(&self.placement));
+        let mut others: Vec<Vec<Option<Vec<usize>>>> = self.setups.iter().map(|s| picks(&s.ops, !self.traced_afresh(&s.placement))).collect();
         let mut out = Nested::default();
         self.draw(|g| {
-            let mut all: Vec<&mut Vec<usize>> = lists.iter_mut().chain(others.iter_mut().flatten()).collect();
+            let mut all: Vec<&mut Vec<usize>> = lists.iter_mut().chain(others.iter_mut().flatten()).flatten().collect();
             out = nest(g, &mut all, n);
         });
-        let put = |ops: &mut Vec<Op>, lists: Vec<Vec<usize>>| {
+        let put = |ops: &mut Vec<Op>, lists: Vec<Option<Vec<usize>>>| {
             for (op, list) in ops.iter_mut().zip(lists) {
-                op.chains = list;
+                if let Some(list) = list {
+                    op.chains = list;
+                }
             }
         };
         put(&mut self.ops, lists);

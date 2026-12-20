@@ -682,6 +682,13 @@ pub enum Side {
 #[serde(default)]
 pub struct Op {
     pub kind: OpKind,
+    /// Tells it apart from every other toolpath while the program runs. Not saved.
+    #[serde(skip)]
+    pub key: OpKey,
+    /// Set on a toolpath of a step kept to undo to that a change to the 3D model took its outlines from. Not
+    /// saved.
+    #[serde(skip)]
+    pub lost: OutlineLost,
     pub name: String,
     pub enabled: bool,
     /// Tool number, and what the tool is.
@@ -882,6 +889,8 @@ impl Default for Op {
     fn default() -> Self {
         Self {
             kind: OpKind::Contour,
+            key: OpKey::default(),
+            lost: OutlineLost::default(),
             name: String::new(),
             enabled: true,
             tool: 1,
@@ -1621,9 +1630,118 @@ pub struct Reloaded {
     pub outlines: (usize, usize),
 }
 
+/// What a change to the 3D model did to the toolpaths of the setups that look at it from another side.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Repicked {
+    /// The toolpaths that lost an outline picked for them, each once, with its setup where the job has more
+    /// than one.
+    pub lost: Vec<String>,
+    /// Each toolpath with outlines in a setup whose outlines it changed: kept with the model as it was, to give
+    /// them back when that model is put back.
+    pub changed: Vec<PickChange>,
+}
+
+/// How a setup looks at the 3D model, which decides the outlines traced for it: the way up and turn they are
+/// traced for, and the part it has alone.
+pub type View = ((Up, i64), Option<([f64; 2], [f64; 2])>);
+
+/// A toolpath with outlines in a setup whose outlines a change to the 3D model changed: its picks before the
+/// change and after it. It is told apart by its key and by how its setup looks at the model, not by place or
+/// name, since setups and toolpaths may be added, taken away, moved or renamed before the model is put back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickChange {
+    pub key: OpKey,
+    /// The key the toolpath had before the change, given back to it with its picks. (A toolpath recorded is given
+    /// a key of its own as a face is changed, in the job and in each step kept to undo to, the steps holding the
+    /// job's toolpaths with picks of their own: see `Job::keys_of_their_own`)
+    pub was: OpKey,
+    pub view: View,
+    pub before: Vec<usize>,
+    pub after: Vec<usize>,
+}
+
+/// How the outlines traced for one way of looking at the 3D model changed with it: the number each one had
+/// before has now, if it is found again, and how many there are now.
+struct Retraced {
+    view: View,
+    moved: bool,
+    map: Vec<Option<usize>>,
+    now: usize,
+}
+
+/// How the outlines traced for each way of looking at the 3D model changed with it, from `before` to `after`.
+fn retraced(before: &[(View, Vec<Chain>)], after: &[(View, Vec<Chain>)]) -> Vec<Retraced> {
+    before
+        .iter()
+        .filter_map(|(view, was)| {
+            let (_, now) = after.iter().find(|(v, _)| v == view)?;
+            let moved = was != now;
+            let map = if moved { match_outlines(was, now) } else { (0..was.len()).map(Some).collect() };
+            Some(Retraced { view: *view, moved, map, now: now.len() })
+        })
+        .collect()
+}
+
+/// Where a job keeps its 3D model: in the drawing it is placed from, or in its own if it has not been placed.
+fn model_slot(job: &mut Job) -> &mut Option<mesh::Mesh> {
+    match job.source.as_mut() {
+        Some(s) => &mut s.model,
+        None => &mut job.geometry.model,
+    }
+}
+
+/// Tells a toolpath apart from every other while the program runs, so that what a change to the 3D model did
+/// to it can be undone for it alone. Given when the toolpath is made or read from a file; kept by its copies in
+/// the setups and in the undo history, though not by a copy made with Copy, which is a toolpath of its own. A
+/// face of the model changed gives each toolpath whose picks it changed a key of its own, in the job and in each
+/// step kept to undo to, each step's toolpaths having picks of their own; one given back its picks as the change
+/// is put back is given back its key with them. Not saved, and never compared: a job is the same job however its
+/// toolpaths were told apart.
+#[derive(Debug, Clone, Copy)]
+pub struct OpKey(u64);
+
+/// Whether a change to the 3D model took every outline picked for a toolpath of a step kept to undo to, to tell
+/// of it as the Undo at the top goes back to the step: the job's own are told of as the model is changed. Never
+/// compared, like the key.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutlineLost(bool);
+
+impl PartialEq for OutlineLost {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Default for OpKey {
+    /// A new one, for a toolpath just made.
+    fn default() -> Self {
+        OpKey::fresh()
+    }
+}
+
+impl PartialEq for OpKey {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl OpKey {
+    /// A key no toolpath has had.
+    fn fresh() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        OpKey(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Whether both are the key of one toolpath.
+    fn is(self, other: OpKey) -> bool {
+        self.0 != 0 && self.0 == other.0
+    }
+}
+
 /// The steps a job has been through, for undoing and redoing changes to
 /// it: toolpaths, settings, the drawing, setups, the post. The 3D model is
-/// not kept in each step: it cannot be changed here, only placed.
+/// not kept in each step, being big: Undo model change keeps the few
+/// changes made to it here.
 #[derive(Default)]
 pub struct History {
     past: Vec<Job>,
@@ -1636,7 +1754,7 @@ impl History {
     /// How many steps back are kept.
     const DEPTH: usize = 100;
 
-    /// The job without its 3D models, which are big and never change.
+    /// The job without its 3D models, which are big.
     fn bare(job: &mut Job) -> Job {
         let placed = job.geometry.model.take();
         let drawn = job.source.as_mut().and_then(|s| s.model.take());
@@ -1657,7 +1775,16 @@ impl History {
             Some(s) => {
                 s.model = drawn;
                 job.geometry.model = placed;
+                // (placed on a model changed since, what holds the stock may go with it: then the setup in hand is
+                // put away as it now is, as the window puts it away, or the job would look changed again at once
+                // and what can be redone be lost. A step that placing moves nothing in is given back just as it
+                // was kept, its copy of the setup in hand among the setups too, which the window does not put
+                // away while it does not show the setups)
+                let kept = (!job.setups.is_empty()).then(|| job.in_hand());
                 job.place();
+                if kept.is_some_and(|k| k != job.in_hand()) {
+                    job.store_setup();
+                }
             }
             None => job.geometry.model = placed.or(drawn),
         }
@@ -1888,10 +2015,58 @@ impl Job {
         g
     }
 
+    /// Whether the job is made from a 3D model.
+    fn has_model(&self) -> bool {
+        self.source.as_ref().unwrap_or(&self.geometry).model.is_some()
+    }
+
+    /// Whether a setup placed so is given outlines of its own, traced from the 3D model for the side it has up
+    /// and numbered their own way. A model seen from above is given the drawing's, and so is a flat drawing.
+    fn traced_afresh(&self, placement: &Placement) -> bool {
+        placement.up != Up::Top && self.has_model()
+    }
+
+    /// The side up and the turn the outlines are traced for, as the setup in hand places the part.
+    fn traced_for(&self) -> (Up, i64) {
+        self.key_of(&self.placement)
+    }
+
+    /// The side up and the turn the outlines are traced for, for a setup placed so. Outlines traced for another
+    /// are other outlines. (A flat drawing has only its top and its bottom to show, and a turn is the same turn
+    /// however many times round it is written)
+    fn key_of(&self, placement: &Placement) -> (Up, i64) {
+        let up = if self.has_model() || placement.up == Up::Bottom { placement.up } else { Up::Top };
+        (up, if up == Up::Top { 0 } else { ((placement.turn.rem_euclid(360.0) * 1000.0).round() as i64).rem_euclid(360_000) })
+    }
+
+    /// How a setup placed so looks at the model.
+    fn view_of(&self, placement: &Placement) -> View {
+        (self.key_of(placement), placement.only)
+    }
+
+    /// Outlines traced for another side or turn than they last were are other outlines: the picks of the setup
+    /// in hand no longer point at them, and are let go of. (A toolpath cut to the setup's own lines is told
+    /// where they are when placed, and keeps them. A job saved before 2026-12-19 may have its turn written
+    /// another way round)
+    fn let_go_if_turned(&mut self) {
+        let key = self.traced_for();
+        if self.has_model() && self.traced.is_some_and(|k| k.0 != key.0 || k.1.rem_euclid(360_000) != key.1) {
+            for op in self.ops.iter_mut().filter(|o| o.own.is_empty()) {
+                op.chains.clear();
+            }
+        }
+        self.traced = Some(key);
+    }
+
     /// Take up a setup's own things: what is not shared by the whole job.
     fn take_up(&mut self, next: SetupData) {
         self.setup_name = next.name;
         self.placement = next.placement;
+        // (its toolpaths were given outlines traced for its own side and turn, and placing it traces those
+        // again: they are not let go of. Before 2026-12-19 the side last traced was the whole job's, so coming
+        // back from a setup with another side up let a model's picked outlines go, and the toolpaths went
+        // automatic)
+        self.traced = Some(self.traced_for());
         self.wcs = next.wcs;
         self.program = next.program;
         self.ops = next.ops;
@@ -1928,6 +2103,9 @@ impl Job {
 
     /// Put the setup in hand away and take up another.
     pub fn activate(&mut self, index: usize) {
+        // (a side or a turn changed and not placed yet lets go of the picks it has made meaningless, as placing
+        // it would, before the setup is put away: taken up again, its picks are taken to be its own side's)
+        self.let_go_if_turned();
         self.store_setup();
         let Some(next) = self.setups.get(index).cloned() else { return };
         self.active = index;
@@ -2436,6 +2614,7 @@ impl Job {
 
     /// Take a setup out of the job. The last one stays.
     pub fn remove_setup(&mut self, index: usize) {
+        self.let_go_if_turned();
         self.store_setup();
         if self.setups.len() < 2 || index >= self.setups.len() {
             return;
@@ -2571,8 +2750,15 @@ impl Job {
     /// the file, keeping the toolpaths, every setting, and whatever was drawn
     /// here since. Each toolpath stays on its outlines where they can be
     /// found again, by where they are and how big, even if they have moved or
-    /// changed a little.
-    pub fn reload(&mut self, mut fresh: Geometry, top: f64) -> Reloaded {
+    /// changed a little. The steps kept in `history` keep the drawing as it
+    /// was, to undo to; picks they made on a 3D model are found again on the
+    /// new one.
+    pub fn reload(&mut self, mut fresh: Geometry, top: f64, history: &mut History) -> Reloaded {
+        // (a change to the job not yet looked at is a step of its own, from before the file was read again)
+        history.note(self);
+        // (a side or a turn changed and not placed yet lets go of the picks it has made meaningless, as placing it
+        // would, before they are looked for in the new drawing)
+        self.let_go_if_turned();
         if (self.scale - 1.0).abs() > 1e-12 {
             fresh.scale(self.scale);
         }
@@ -2580,31 +2766,8 @@ impl Job {
         let from_file = if self.source_file.is_empty() && self.source_chains == 0 { old.chains.len() } else { self.source_chains.min(old.chains.len()) };
         let holes_from_file = if self.source_file.is_empty() && self.source_holes == 0 { old.holes.len() } else { self.source_holes.min(old.holes.len()) };
         // ---- each outline of the old file, and the one of the new most like it ---------------
-        let shape = |c: &Chain| bounds_of(c.pts.iter().copied()).map(|(lo, hi)| ([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], [hi[0] - lo[0], hi[1] - lo[1]]));
-        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-        for (i, a) in old.chains.iter().take(from_file).enumerate() {
-            let Some((ca, sa)) = shape(a) else { continue };
-            for (j, b) in fresh.chains.iter().enumerate() {
-                let Some((cb, sb)) = shape(b) else { continue };
-                if a.closed != b.closed {
-                    continue;
-                }
-                let apart = (ca[0] - cb[0]).hypot(ca[1] - cb[1]) + (sa[0] - sb[0]).abs() + (sa[1] - sb[1]).abs();
-                // moved or resized by less than half its own size: the same feature, changed
-                if apart <= 0.5 * sa[0].hypot(sa[1]) + 1.0 {
-                    pairs.push((apart, i, j));
-                }
-            }
-        }
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut map: Vec<Option<usize>> = vec![None; old.chains.len()];
-        let mut taken = vec![false; fresh.chains.len()];
-        for (_, i, j) in pairs {
-            if map[i].is_none() && !taken[j] {
-                map[i] = Some(j);
-                taken[j] = true;
-            }
-        }
+        let mut map = match_outlines(&old.chains[..from_file], &fresh.chains);
+        map.resize(old.chains.len(), None);
         // ---- what was drawn here since goes on after the new file's outlines -------------------
         let (new_chains, new_holes) = (fresh.chains.len(), fresh.holes.len());
         for (k, c) in old.chains.iter().enumerate().skip(from_file) {
@@ -2619,20 +2782,11 @@ impl Job {
             }
         }
         let mut report = Reloaded { outlines: (old.chains.len(), fresh.chains.len()), ..Default::default() };
-        let fix = |ops: &mut Vec<Op>, report: &mut Reloaded| {
-            for op in ops {
-                let had = op.chains.len();
-                op.chains = op.chains.iter().filter_map(|c| map.get(*c).copied().flatten()).collect();
-                report.found += op.chains.len();
-                if op.chains.len() < had {
-                    report.lost.push(op.name.clone());
-                }
-            }
-        };
-        fix(&mut self.ops, &mut report);
-        for s in &mut self.setups {
-            fix(&mut s.ops, &mut report);
-        }
+        // (a setup that looks at a model from another side is given outlines traced for that side, not the
+        // drawing's: its picks are found again among those traced from the new model, below)
+        let more = self.views_kept(history);
+        let before = self.traced_views(&more);
+        (report.found, report.lost) = self.renumber(&map, fresh.chains.len());
         if fresh.model.is_some() {
             self.top = top;
         }
@@ -2641,6 +2795,12 @@ impl Job {
         self.source_holes = new_holes;
         self.traced = None;
         self.place();
+        let after = self.traced_views(&more);
+        let retraced = retraced(&before, &after);
+        let (found, again) = self.find_picks_again(&retraced, &[], false);
+        report.found += found;
+        report.lost.extend(again.lost);
+        self.find_kept_picks_again(history, &retraced, &[], false);
         // a lathe job is made from the drawing's profile: taken afresh
         if self.turn.is_some() {
             let from = self.lathe_source();
@@ -2690,9 +2850,48 @@ impl Job {
         Ok(((before..self.geometry.chains.len()).collect(), level, edge))
     }
 
+    /// Change the 3D model, as `draw` changes the drawing, keeping each toolpath of a setup that looks at the
+    /// model from another side on its outlines, where they are found again among those traced from the model
+    /// as it is now: the job's own, and those of each step kept in `history` to undo to, though the change is
+    /// not one of its steps. Says which toolpaths of the job lost an outline picked for them, and with `keep`
+    /// what was done to them all, to put back. `given` is what an earlier change did, when this puts the model
+    /// back as it was before it.
+    fn remodel(&mut self, change: impl FnOnce(&mut Geometry), given: &[PickChange], history: &mut History, keep: bool) -> Repicked {
+        // (a change to the job not yet looked at is a step of its own, from before the model changed. What was last
+        // looked at is then the job as it is, and the job as changed is looked at instead, below)
+        history.note(self);
+        history.seen = None;
+        let more = self.views_kept(history);
+        let before = self.traced_views(&more);
+        self.draw(change);
+        let after = self.traced_views(&more);
+        let retraced = retraced(&before, &after);
+        let mut done = self.find_picks_again(&retraced, given, false).1;
+        if keep {
+            self.keys_of_their_own(&mut done.changed);
+        }
+        done.changed.extend(self.find_kept_picks_again(history, &retraced, given, keep));
+        // (the job as it is now is what was last looked at, its setup in hand put away as the window puts it,
+        // what holds the stock having gone with the model: undoing at the top skips the change to the model)
+        if !self.setups.is_empty() {
+            self.store_setup();
+        }
+        history.seen = Some(History::bare(self));
+        done
+    }
+
+    /// Put the 3D model back as it was before a change to it, which did `given` to the toolpaths: each toolpath
+    /// left as that change left it is given back the outlines it had before, and the others are kept on their
+    /// outlines where they are found again; in the steps kept in `history` as well. Says which toolpaths lost an
+    /// outline picked for them.
+    pub fn put_model_back(&mut self, model: mesh::Mesh, given: &Repicked, history: &mut History) -> Repicked {
+        self.remodel(|g| g.model = Some(model), &given.changed, history, false)
+    }
+
     /// Close the holes in the face of the model that triangle `tri` is part of, so that 3D
-    /// toolpaths pass over them instead of going down into them. Returns how many were closed.
-    pub fn fill_face_holes(&mut self, tri: usize) -> Result<usize, String> {
+    /// toolpaths pass over them instead of going down into them. Returns how many were closed,
+    /// and what that did to the toolpaths, those of the steps kept in `history` among them.
+    pub fn fill_face_holes(&mut self, tri: usize, history: &mut History) -> Result<(usize, Repicked), String> {
         let model = self.geometry.model.as_ref().ok_or("There is no 3D model")?;
         let tris = model.face_tris(tri);
         if tris.is_empty() {
@@ -2703,16 +2902,22 @@ impl Job {
         }
         let mut closed = 0;
         // (the model as it came in and the model as placed have their triangles in the same order)
-        self.draw(|g| {
-            if let Some(m) = g.model.as_mut() {
-                closed = m.fill_holes(&tris);
-            }
-        });
-        Ok(closed)
+        let picks = self.remodel(
+            |g| {
+                if let Some(m) = g.model.as_mut() {
+                    closed = m.fill_holes(&tris);
+                }
+            },
+            &[],
+            history,
+            true,
+        );
+        Ok((closed, picks))
     }
 
-    /// Take the face of the model that triangle `tri` is part of out of the model. Returns how many triangles went.
-    pub fn delete_face(&mut self, tri: usize) -> Result<usize, String> {
+    /// Take the face of the model that triangle `tri` is part of out of the model. Returns how many triangles
+    /// went, and what that did to the toolpaths, those of the steps kept in `history` among them.
+    pub fn delete_face(&mut self, tri: usize, history: &mut History) -> Result<(usize, Repicked), String> {
         let model = self.geometry.model.as_ref().ok_or("There is no 3D model")?;
         let tris = model.face_tris(tri);
         if tris.is_empty() {
@@ -2721,12 +2926,17 @@ impl Job {
         if tris.len() >= model.tris.len() {
             return Err("That is the whole model: nothing would be left".into());
         }
-        self.draw(|g| {
-            if let Some(m) = g.model.as_mut() {
-                m.remove(&tris);
-            }
-        });
-        Ok(tris.len())
+        let picks = self.remodel(
+            |g| {
+                if let Some(m) = g.model.as_mut() {
+                    m.remove(&tris);
+                }
+            },
+            &[],
+            history,
+            true,
+        );
+        Ok((tris.len(), picks))
     }
 
     /// Join the drawing's open lines where their ends meet, keeping every toolpath on the outlines it was given.
@@ -2734,16 +2944,8 @@ impl Job {
         let mut map = Vec::new();
         let before = self.geometry.chains.len();
         self.draw(|g| map = g.join_lines(tol));
-        let fix = |ops: &mut Vec<Op>| {
-            for op in ops {
-                op.chains = op.chains.iter().filter_map(|c| map.get(*c).copied().flatten()).collect();
-                op.chains.dedup();
-            }
-        };
-        fix(&mut self.ops);
-        for s in &mut self.setups {
-            fix(&mut s.ops);
-        }
+        let now = self.source.as_ref().map_or(0, |s| s.chains.len());
+        self.renumber(&map, now);
         before - self.geometry.chains.len()
     }
 
@@ -2751,15 +2953,250 @@ impl Job {
     pub fn erase_chain(&mut self, index: usize) {
         let mut map = Vec::new();
         self.draw(|g| map = g.remove_chain(index));
-        let fix = |ops: &mut Vec<Op>| {
-            for op in ops {
-                op.chains = op.chains.iter().filter_map(|c| map.get(*c).copied().flatten()).collect();
+        let now = self.source.as_ref().map_or(0, |s| s.chains.len());
+        self.renumber(&map, now);
+    }
+
+    /// Run the picks of every toolpath given the drawing's outlines through `map`, old number to new, after
+    /// the drawing has changed; `now` is how many outlines it has now. A setup that looks at a 3D model from
+    /// another side is given outlines of its own, traced for that side, which the drawing does not change: its
+    /// picks are left as they are. So are those of a toolpath cut to the setup's own lines, which is told where
+    /// they are when placed. Says how many picks were kept, and which toolpaths lost one, each once.
+    fn renumber(&mut self, map: &[Option<usize>], now: usize) -> (usize, Vec<String>) {
+        let drawn: Vec<bool> = self.setups.iter().map(|s| !self.traced_afresh(&s.placement)).collect();
+        let in_hand = !self.traced_afresh(&self.placement);
+        let (active, several) = (self.active, self.setups.len() > 1);
+        let (mut found, mut lost) = (0, Vec::new());
+        // (the setup in hand, then the others; its own copy among them is put right too, and not counted again)
+        let lists = std::iter::once((in_hand, true, self.setup_name.clone(), self.lines.len(), &mut self.ops))
+            .chain(self.setups.iter_mut().zip(drawn).enumerate().map(|(k, (s, d))| (d, k != active, s.name.clone(), s.lines.len(), &mut s.ops)));
+        for (drawn, counted, setup, lines, ops) in lists {
+            if !drawn {
+                continue;
             }
-        };
-        fix(&mut self.ops);
-        for s in &mut self.setups {
-            fix(&mut s.ops);
+            for op in ops.iter_mut().filter(|o| o.own.is_empty()) {
+                let gone = repick(op, map, now, lines);
+                if counted {
+                    found += op.chains.len();
+                    if gone {
+                        lost.push(said(&op.name, &setup, several));
+                    }
+                }
+            }
         }
+        (found, lost)
+    }
+
+    /// How each setup with a toolpath on outlines picked for it places the part, the setup in hand's as it is in
+    /// hand.
+    fn placements_picked(&self) -> Vec<Placement> {
+        let picked = |ops: &[Op]| ops.iter().any(|o| o.own.is_empty() && !o.chains.is_empty());
+        (0..self.setups.len().max(1))
+            .filter_map(|k| match self.setups.get(k).filter(|_| k != self.active) {
+                Some(s) => picked(&s.ops).then_some(s.placement),
+                None => picked(&self.ops).then_some(self.placement),
+            })
+            .collect()
+    }
+
+    /// The toolpaths that a change to the 3D model left with no outline while the job was kept as a step to undo
+    /// to, each once, with its setup where the job has more than one: told of as the step is gone back to, once.
+    pub fn take_lost_outlines(&mut self) -> Vec<String> {
+        let (active, several) = (self.active, self.setups.len() > 1);
+        let mut lost = Vec::new();
+        for k in 0..self.setups.len().max(1) {
+            let (setup, ops) = match self.setups.get(k).filter(|_| k != active) {
+                Some(s) => (&s.name, &s.ops),
+                None => (&self.setup_name, &self.ops),
+            };
+            lost.extend(ops.iter().filter(|o| o.lost.0 && o.chains.is_empty() && o.own.is_empty()).map(|o| said(&o.name, setup, several)));
+        }
+        for op in self.ops.iter_mut().chain(self.setups.iter_mut().flat_map(|s| s.ops.iter_mut())) {
+            op.lost = OutlineLost(false);
+        }
+        lost
+    }
+
+    /// How each setup places the part, the setup in hand's as it is in hand. One for the setup in hand when it is
+    /// the only one.
+    fn placements(&self) -> Vec<Placement> {
+        (0..self.setups.len().max(1)).map(|k| if k == self.active || self.setups.is_empty() { self.placement } else { self.setups[k].placement }).collect()
+    }
+
+    /// The outlines `place` gives a setup that looks at the 3D model from another side, traced for it and moved
+    /// back to where the model is (turned for its side, not moved to its zero): for each way the job's setups
+    /// look at it, and for each way of `more` besides. Taken before and after the model changes, to find each
+    /// pick again.
+    fn traced_views(&self, more: &[Placement]) -> Vec<(View, Vec<Chain>)> {
+        let own = self.placements();
+        let mut out: Vec<(View, Vec<Chain>)> = Vec::new();
+        if !own.iter().chain(more).any(|p| self.traced_afresh(p)) {
+            return out;
+        }
+        // (each traced on a copy of the job: each of its setups taken up in turn, then the setup in hand placed
+        // each other way. A part that could not be placed, with nothing of it left in its box, is told no outlines)
+        let mut j = self.clone();
+        j.store_setup();
+        let traced = |j: &Job| {
+            let (_, t) = j.placed_full?;
+            let n = j.geometry.chains.len().saturating_sub(j.lines.len());
+            Some(j.geometry.chains[..n].iter().map(|c| Chain { pts: c.pts.iter().map(|p| [p[0] - t[0], p[1] - t[1]]).collect(), closed: c.closed }).collect::<Vec<_>>())
+        };
+        for (k, p) in own.iter().enumerate().map(|(k, p)| (Some(k), p)).chain(more.iter().map(|p| (None, p))) {
+            let view = self.view_of(p);
+            if !self.traced_afresh(p) || out.iter().any(|(v, _)| *v == view) {
+                continue;
+            }
+            j.placed_full = None;
+            match k {
+                Some(k) => j.activate(k),
+                None => {
+                    j.placement = *p;
+                    j.place();
+                }
+            }
+            if let Some(c) = traced(&j) {
+                out.push((view, c));
+            }
+        }
+        out
+    }
+
+    /// The ways the setups of the steps kept in `history` with outlines picked place the part, to trace outlines
+    /// for them as well: a step's picks were made on outlines traced from the model as it was then.
+    fn views_kept(&self, history: &History) -> Vec<Placement> {
+        let mut out: Vec<Placement> = Vec::new();
+        for p in history.past.iter().chain(&history.future).chain(&history.seen).flat_map(|s| s.placements_picked()) {
+            if self.traced_afresh(&p) && !out.iter().any(|q| self.view_of(q) == self.view_of(&p)) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Put the picks of each step kept in `history` on the outlines traced from the model as it is now, as
+    /// `find_picks_again` puts the job's own, so that undoing to a step does not put a toolpath on an outline
+    /// numbered so on the model as it was; a toolpath left with no outline is marked, to be told of as the step is
+    /// gone back to. With `keep`, what was done to the toolpaths of each step is recorded, each toolpath recorded
+    /// given a key of its own: the steps hold the job's toolpaths with picks of their own, and each is to be given
+    /// back its own when the model is put back. Returns the records.
+    fn find_kept_picks_again(&mut self, history: &mut History, retraced: &[Retraced], given: &[PickChange], keep: bool) -> Vec<PickChange> {
+        let mut out = Vec::new();
+        if retraced.is_empty() {
+            return out;
+        }
+        // (each step is lent the job's model while its picks are found again, to be the job it would be put back
+        // as: a step keeps none, the job's being put back with it)
+        let mut model = model_slot(self).take();
+        for step in history.past.iter_mut().chain(history.future.iter_mut()).chain(history.seen.iter_mut()) {
+            *model_slot(step) = model.take();
+            // (a side or a turn changed and not placed yet lets go of its picks, as putting the step back would)
+            step.let_go_if_turned();
+            let (_, mut done) = step.find_picks_again(retraced, given, true);
+            if keep {
+                step.keys_of_their_own(&mut done.changed);
+                out.extend(done.changed);
+            }
+            model = model_slot(step).take();
+        }
+        *model_slot(self) = model;
+        out
+    }
+
+    /// Give each toolpath that `changed` records a key of its own, its copy among the setups the same one, and the
+    /// record that key: a record is then taken only by the toolpath it was made for, as the model is put back, and
+    /// by the steps made from it since, not by another step's toolpath that had the same key and was not changed
+    /// itself, such as one left to find its outlines for itself. The key it had is the record's `was`, to give
+    /// back with its picks.
+    fn keys_of_their_own(&mut self, changed: &mut [PickChange]) {
+        for g in changed {
+            let key = OpKey::fresh();
+            for op in self.ops.iter_mut().chain(self.setups.iter_mut().flat_map(|s| s.ops.iter_mut())) {
+                if op.key.is(g.key) {
+                    op.key = key;
+                }
+            }
+            g.key = key;
+        }
+    }
+
+    /// Give the copy of the setup in hand among the setups the keys of the toolpaths in hand, of which it is a
+    /// copy: a job read from a file has given each its own.
+    fn keys_to_copy(&mut self) {
+        let keys: Vec<OpKey> = self.ops.iter().map(|o| o.key).collect();
+        if let Some(s) = self.setups.get_mut(self.active).filter(|s| s.ops.len() == keys.len()) {
+            for (op, key) in s.ops.iter_mut().zip(keys) {
+                op.key = key;
+            }
+        }
+    }
+
+    /// After the 3D model has changed, put each toolpath of a setup given outlines traced from it back on its
+    /// outlines, where they are found again: `retraced` says how the outlines traced for each way of looking at
+    /// the model changed. A toolpath that `given` says an earlier change left as it is now is given back what it
+    /// had before that change, and the key it had, instead: this change puts the model back. With `mark`, a
+    /// toolpath left with no outline is marked as such, to be told of later. Says how many picks were kept, and
+    /// what was done.
+    fn find_picks_again(&mut self, retraced: &[Retraced], given: &[PickChange], mark: bool) -> (usize, Repicked) {
+        self.keys_to_copy();
+        let (active, several, lines_in_hand) = (self.active, self.setups.len() > 1, self.lines.len());
+        // (each setup's name and view: the setup in hand's from what is in hand)
+        let seen: Vec<(String, View)> = (0..self.setups.len().max(1))
+            .map(|k| match self.setups.get(k).filter(|_| k != active) {
+                Some(s) => (s.name.clone(), self.view_of(&s.placement)),
+                None => (self.setup_name.clone(), self.view_of(&self.placement)),
+            })
+            .collect();
+        let (mut found, mut done) = (0, Repicked::default());
+        let mut used = vec![false; given.len()];
+        for (k, (setup, view)) in seen.iter().enumerate() {
+            // (only a setup given outlines traced from the model has had them changed by it)
+            let Some(r) = retraced.iter().find(|r| r.view == *view) else { continue };
+            let mut taken = vec![false; given.len()];
+            // (the setup in hand, and its own copy among the setups, which is not counted again)
+            let lists = (k == active).then_some((true, lines_in_hand, &mut self.ops)).into_iter().chain(self.setups.get_mut(k).map(|s| (k != active, s.lines.len(), &mut s.ops)));
+            for (counted, lines, ops) in lists {
+                // (a record is given to one toolpath of the list)
+                let mut took = vec![false; given.len()];
+                for op in ops.iter_mut().filter(|o| o.own.is_empty()) {
+                    let had = op.chains.clone();
+                    let record = given.iter().enumerate().find(|(i, g)| !used[*i] && !took[*i] && g.key.is(op.key) && g.view == *view && g.after == op.chains);
+                    let gone = match record {
+                        Some((i, g)) => {
+                            op.chains = g.before.clone();
+                            op.key = g.was;
+                            op.lost = OutlineLost(false);
+                            took[i] = true;
+                            false
+                        }
+                        None => repick(op, &r.map, r.now, lines),
+                    };
+                    if gone && mark {
+                        op.lost = OutlineLost(true);
+                    }
+                    if counted {
+                        found += op.chains.len();
+                        if gone {
+                            done.lost.push(said(&op.name, setup, several));
+                        }
+                        // (every toolpath with outlines where they were traced differently: what it had is given
+                        // back as it was when the model is put back, which finding them again the other way, from a
+                        // smaller outline to a larger, may not do)
+                        if r.moved && !(had.is_empty() && op.chains.is_empty()) {
+                            done.changed.push(PickChange { key: op.key, was: op.key, view: *view, before: had, after: op.chains.clone() });
+                        }
+                    }
+                }
+                if counted {
+                    taken = took;
+                }
+            }
+            // (a record is given to one setup: to its toolpaths in hand and to their copies alike)
+            for (i, t) in taken.into_iter().enumerate() {
+                used[i] |= t;
+            }
+        }
+        (found, done)
     }
 
     pub fn place(&mut self) {
@@ -2929,15 +3366,8 @@ impl Job {
         }
         self.held_at = Some(now);
         self.held_unknown = false;
-        // outlines traced from another side are different outlines: picks made before no longer point at them.
-        // (A toolpath cut to the setup's own lines was told above where they now are, and keeps them)
-        let key = (up, if upright { 0 } else { (self.placement.turn * 1000.0).round() as i64 });
-        if has_model && self.traced.is_some_and(|k| k != key) {
-            for op in self.ops.iter_mut().filter(|o| o.own.is_empty()) {
-                op.chains.clear();
-            }
-        }
-        self.traced = Some(key);
+        // outlines traced from another side are different outlines: picks made before no longer point at them
+        self.let_go_if_turned();
     }
 
     /// The space the tool's tip can reach, in the program's own coordinates:
@@ -2971,6 +3401,71 @@ impl Job {
     pub fn round_stock(&self) -> Option<([f64; 2], f64)> {
         let (lo, hi) = self.stock_box?;
         (self.stock.shape == StockShape::Round && matches!(self.placement.up, Up::Top | Up::Bottom)).then(|| ([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], (hi[0] - lo[0]).min(hi[1] - lo[1]) / 2.0))
+    }
+}
+
+/// Each outline of `old` and the one of `fresh` most like it, by where it is and how big: the same feature,
+/// moved or changed a little. (The nearest pairs first, each outline of `fresh` going to one of `old` at most)
+fn match_outlines(old: &[Chain], fresh: &[Chain]) -> Vec<Option<usize>> {
+    let shape = |c: &Chain| bounds_of(c.pts.iter().copied()).map(|(lo, hi)| ([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], [hi[0] - lo[0], hi[1] - lo[1]]));
+    let shapes: Vec<_> = fresh.iter().map(shape).collect();
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, a) in old.iter().enumerate() {
+        let Some((ca, sa)) = shape(a) else { continue };
+        for (j, b) in fresh.iter().enumerate() {
+            let Some((cb, sb)) = shapes[j] else { continue };
+            if a.closed != b.closed {
+                continue;
+            }
+            let apart = (ca[0] - cb[0]).hypot(ca[1] - cb[1]) + (sa[0] - sb[0]).abs() + (sa[1] - sb[1]).abs();
+            // moved or resized by less than half its own size: the same feature, changed
+            if apart <= 0.5 * sa[0].hypot(sa[1]) + 1.0 {
+                pairs.push((apart, i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut map: Vec<Option<usize>> = vec![None; old.len()];
+    let mut taken = vec![false; fresh.len()];
+    for (_, i, j) in pairs {
+        if map[i].is_none() && !taken[j] {
+            map[i] = Some(j);
+            taken[j] = true;
+        }
+    }
+    map
+}
+
+/// A toolpath's picks run through `map`, old outline number to new, where there are `now` outlines now. A pick
+/// just past the outlines is one of the setup's `lines` own lines, which come after however many outlines there
+/// are now; one past those points at nothing, and is lost. Says whether a pick was lost.
+fn repick(op: &mut Op, map: &[Option<usize>], now: usize, lines: usize) -> bool {
+    let mut lost = false;
+    op.chains = op
+        .chains
+        .iter()
+        .filter_map(|c| {
+            let to = if *c < map.len() {
+                map[*c]
+            } else if *c - map.len() < lines {
+                Some(now + (*c - map.len()))
+            } else {
+                None
+            };
+            lost |= to.is_none();
+            to
+        })
+        .collect();
+    op.chains.dedup();
+    lost
+}
+
+/// A toolpath named where it is said to have lost an outline: with its setup, when the job has more than one.
+fn said(op: &str, setup: &str, several: bool) -> String {
+    if several {
+        format!("{op} in {setup}")
+    } else {
+        op.to_string()
     }
 }
 
@@ -8117,6 +8612,774 @@ mod setup_tests {
         assert!(j.ops[0].chains.is_empty());
     }
 
+    /// Outlines picked by hand in a setup of a job made from a 3D model stay picked when another setup, with
+    /// another side up, is gone to and come back from: coming back traces the same outlines again, for the
+    /// setup's own side. Before 2026-12-19 the side last traced was the whole job's, so coming back let the
+    /// picks go and the toolpaths went automatic. Turning the setup itself over still lets them go.
+    #[test]
+    fn picked_outlines_stay_with_their_setup() {
+        let cube = step::load(include_str!("../../samples/cube.step")).unwrap().mesh;
+        let mut j = Job { geometry: mesh::geometry(cube), ..Default::default() };
+        j.place();
+        j.ops.push(Op { chains: vec![0], ..Op::new(OpKind::Contour) });
+        j.add_setup();
+        assert_eq!((j.active, j.placement.up), (1, Up::Bottom));
+        assert!(!j.geometry.chains.is_empty());
+        j.ops.push(Op { chains: vec![0], ..Op::new(OpKind::Pocket) });
+        // (each setup's own toolpath is told apart by its kind: the first setup's a Contour, the second's a Pocket)
+        let picks = |j: &Job| (j.active, j.ops.iter().map(|o| (o.kind, o.chains.clone())).collect::<Vec<_>>());
+        let mine = |k: usize| (k, vec![(if k == 0 { OpKind::Contour } else { OpKind::Pocket }, vec![0])]);
+        for k in [0, 1, 0, 1, 1, 0] {
+            j.activate(k);
+            assert_eq!(picks(&j), mine(k), "coming to setup {k}");
+        }
+        // the same once the job is saved and opened again
+        let mut back: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
+        back.place();
+        for k in [1, 0, 1] {
+            back.activate(k);
+            assert_eq!(picks(&back), mine(k), "opened again, setup {k}");
+        }
+        // with a setup taken away, the one taken up keeps its own
+        let mut fewer = back.clone();
+        fewer.add_setup();
+        fewer.remove_setup(2);
+        assert_eq!(picks(&fewer), mine(1));
+        // turned over itself, a setup's outlines are another side's: its picks no longer point at them, and the
+        // other setup keeps its own
+        back.placement.up = Up::Front;
+        back.place();
+        assert!(back.ops[0].chains.is_empty());
+        back.activate(0);
+        assert_eq!(picks(&back), mine(0));
+    }
+
+    /// A toolpath whose outline a change to the model made smaller, though still taken for the same outline, is
+    /// given it back whole when the model is put back, also after the Undo at the top has gone back past the
+    /// change. Finding it the other way, from the smaller outline to the larger, does not take them for one
+    /// outline, and would lose it.
+    #[test]
+    fn an_outline_made_smaller_is_given_back_when_the_model_is_put_back() {
+        // two squares one above the other on one centre, the lower 20 across and the upper 13: from below, one
+        // outline 20 across, and 13 across with the lower square gone
+        let mut m = mesh::Mesh::default();
+        for (half, z) in [(10.0f32, 0.0f32), (6.5, 10.0)] {
+            let c = [[10.0 - half, 10.0 - half, z], [10.0 + half, 10.0 - half, z], [10.0 + half, 10.0 + half, z], [10.0 - half, 10.0 + half, z]];
+            m.tris.push([c[0], c[1], c[2]]);
+            m.tris.push([c[0], c[2], c[3]]);
+        }
+        let mut j = Job { geometry: mesh::geometry(m), ..Default::default() };
+        j.place();
+        j.add_setup();
+        j.ops = vec![Op { chains: vec![0], ..Op::new(OpKind::Contour) }];
+        let across = |j: &Job| j.geometry.chains.iter().map(|c| c.bounds().map(|(lo, hi)| (hi[0] - lo[0]).round())).collect::<Vec<_>>();
+        assert_eq!((j.placement.up, across(&j)), (Up::Bottom, vec![Some(20.0)]));
+        let mut h = History::default();
+        h.note(&mut j);
+        // (a step to undo to: the toolpath renamed)
+        j.ops[0].name = "Square".into();
+        h.note(&mut j);
+        let was = j.source.as_ref().unwrap().model.clone().unwrap();
+        let (_, picks) = j.delete_face(0, &mut h).unwrap();
+        assert_eq!((across(&j), j.ops[0].chains.clone(), picks.lost.len()), (vec![Some(13.0)], vec![0], 0));
+        // looked at, and undone at the top: the model stays as changed, its change no step of its own, and the
+        // toolpath put back, its name as it was, is the one the change was kept for
+        h.note(&mut j);
+        assert!(h.undo(&mut j));
+        assert!(!h.can_undo(), "the change to the model is no step to undo");
+        let name = j.ops[0].name.clone();
+        assert_ne!(name, "Square");
+        assert_eq!((across(&j), j.ops[0].chains.clone()), (vec![Some(13.0)], vec![0]));
+        assert!(j.put_model_back(was, &picks, &mut h).lost.is_empty());
+        assert_eq!((across(&j), j.ops[0].chains.clone()), (vec![Some(20.0)], vec![0]));
+        // and forward again, to the toolpath renamed: on its outline as the model is now
+        assert!(h.redo(&mut j));
+        assert_eq!((across(&j), j.ops[0].chains.clone(), j.ops[0].name.as_str()), (vec![Some(20.0)], vec![0], "Square"));
+    }
+
+    /// On the cube sample, as in TESTING.md, the faces taken out with the top setup in hand: no one face changes
+    /// the outline from below. The top face and the bottom one together leave the sloped face and the rounded one
+    /// along two top edges, an L the size of the square overall, which is still taken for it; with the sloped
+    /// face gone as well, the Contour of the bottom-up setup loses its outline and is named. Undo model change
+    /// three times gives it back.
+    #[test]
+    fn the_cubes_contour_from_below_is_named_and_given_back() {
+        let cube = crate::cam::step::load(include_str!("../../samples/cube.step")).unwrap().mesh;
+        let mut j = Job { geometry: mesh::geometry(cube), ..Default::default() };
+        j.place();
+        j.add_setup();
+        j.ops = vec![Op { chains: vec![0], ..Op::new(OpKind::Contour) }];
+        let square = |j: &Job| j.ops[0].chains == [0] && j.geometry.chains.len() == 1 && j.geometry.chains[0].bounds().is_some_and(|(lo, hi)| (hi[0] - lo[0] - 25.4).abs() < 0.1 && (hi[1] - lo[1] - 25.4).abs() < 0.1);
+        assert!(square(&j));
+        // the faces by their STEP numbers: the top, the bottom and the slope along the edge at Y 0
+        j.activate(0);
+        let mut kept = Vec::new();
+        for (face, named) in [(105, false), (240, false), (281, true)] {
+            let m = j.source.as_ref().unwrap().model.clone().unwrap();
+            let tri = m.face.iter().position(|f| *f as u32 == face).unwrap();
+            let (_, picks) = j.delete_face(tri, &mut History::default()).unwrap();
+            assert_eq!(picks.lost, if named { vec!["Contour in Setup 2".to_string()] } else { vec![] }, "face {face}");
+            kept.push((m, picks));
+            if face == 240 {
+                // (the L: a fifth of the square's area, the Contour on it)
+                j.activate(1);
+                assert_eq!((j.ops[0].chains.clone(), j.geometry.chains.len()), (vec![0], 1));
+                assert!(j.geometry.chains[0].area().abs() < 0.25 * 25.4 * 25.4, "{}", j.geometry.chains[0].area());
+                j.activate(0);
+            }
+        }
+        assert!(j.setups[1].ops[0].chains.is_empty());
+        while let Some((m, picks)) = kept.pop() {
+            assert!(j.put_model_back(m, &picks, &mut History::default()).lost.is_empty());
+        }
+        j.activate(1);
+        assert!(square(&j));
+    }
+
+    /// Two blocks 20 x 20 x 10, the second 40 mm along X from the first: two outlines from every side.
+    fn two_blocks() -> mesh::Mesh {
+        let mut m = mesh::Mesh::default();
+        for x0 in [0.0f32, 40.0] {
+            let v = |x: f32, y: f32, z: f32| [x0 + x * 20.0, y * 20.0, z * 10.0];
+            let c = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(1.0, 1.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0), v(1.0, 0.0, 1.0), v(1.0, 1.0, 1.0), v(0.0, 1.0, 1.0)];
+            for q in [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
+                m.tris.push([c[q[0]], c[q[1]], c[q[2]]]);
+                m.tris.push([c[q[0]], c[q[2]], c[q[3]]]);
+            }
+        }
+        m
+    }
+
+    /// Which of `two_blocks` the outline that toolpath `op` of the setup in hand was given goes round, as the
+    /// setup places the model: 'A' for the first block, 'B' for the second. `None` for no outline, or another.
+    fn block_of(j: &Job, op: usize) -> Option<char> {
+        let &[c] = j.ops[op].chains.as_slice() else { return None };
+        let (lo, hi) = j.geometry.chains.get(c)?.bounds()?;
+        let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+        let (r, t) = j.placed_full?;
+        let at = |p: [f64; 3]| [0, 1].map(|i| (0..3).map(|k| r[i][k] * p[k]).sum::<f64>() + t[i]);
+        [('A', [10.0, 10.0, 5.0]), ('B', [50.0, 10.0, 5.0])].into_iter().find(|(_, p)| (at(*p)[0] - mid[0]).hypot(at(*p)[1] - mid[1]) < 3.0).map(|(n, _)| n)
+    }
+
+    /// A job on `two_blocks`: its first setup top up, and its second, in hand, bottom up, with a Contour named
+    /// "A" round the first block's outline as seen from below and one named "B" round the second's.
+    fn blocks_job() -> Job {
+        let mut j = Job { geometry: mesh::geometry(two_blocks()), ..Default::default() };
+        j.place();
+        j.add_setup();
+        assert_eq!((j.active, j.placement.up, j.geometry.chains.len()), (1, Up::Bottom, 2));
+        j.ops = (0..2).map(|c| Op { chains: vec![c], ..Op::new(OpKind::Contour) }).collect();
+        for k in 0..2 {
+            j.ops[k].name = block_of(&j, k).expect("each outline is a block's").to_string();
+        }
+        j.ops.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!([block_of(&j, 0), block_of(&j, 1)], [Some('A'), Some('B')]);
+        j
+    }
+
+    /// Taking an outline out of the drawing, joining its lines and nesting its parts leave the picks of a setup
+    /// that looks at a 3D model from another side as they were: its outlines are traced for that side and
+    /// numbered their own way, and the drawing does not change them. Before 2026-12-19 they were run through
+    /// the drawing's numbers as well, and pointed at another outline, or none.
+    #[test]
+    fn drawing_edits_leave_a_turned_over_setups_picks_alone() {
+        let mut j = blocks_job();
+        let picks = j.ops.iter().map(|o| o.chains.clone()).collect::<Vec<_>>();
+        j.activate(0);
+        assert_eq!(j.source.as_ref().unwrap().chains.len(), 2);
+        j.erase_chain(0);
+        j.join_lines(0.01);
+        j.nest(&nest::Nest { copies: 2, ..Default::default() });
+        assert!(j.source.as_ref().unwrap().chains.len() >= 2, "the part left was nested");
+        j.activate(1);
+        assert_eq!(j.ops.iter().map(|o| o.chains.clone()).collect::<Vec<_>>(), picks);
+        assert_eq!([block_of(&j, 0), block_of(&j, 1)], [Some('A'), Some('B')]);
+    }
+
+    /// A toolpath cut to the setup's own lines stays on them when the drawing's outlines are taken out or read
+    /// again, and is not named as having lost them; nor is one given such a line by hand, which follows it.
+    /// Before 2026-12-19 both were run through the drawing's numbers: one ended on the drawing's outline in
+    /// their place, and reading the drawing again named both as lost.
+    #[test]
+    fn a_setups_own_lines_stay_given_when_the_drawing_changes() {
+        let mut j = plate();
+        j.draw(|g| {
+            g.add_rect([0.0, 0.0], [5.0, 5.0], 0.0);
+        });
+        j.lines = vec![Chain { pts: vec![[0.0, -10.0], [80.0, -10.0]], closed: false }];
+        j.ops = vec![Op { own: vec![0], name: "Own".into(), ..Op::new(OpKind::Contour) }, Op { name: "Picked".into(), ..Op::new(OpKind::Contour) }];
+        j.place();
+        // (the setup's own line comes after the drawing's two outlines)
+        assert_eq!(j.ops[0].chains, vec![2]);
+        j.ops[1].chains = vec![2];
+        j.store_setup();
+        j.erase_chain(0);
+        assert_eq!((j.ops[0].chains.clone(), j.ops[1].chains.clone()), (vec![1], vec![1]));
+        assert!(!j.geometry.chains[1].closed, "still the line");
+        // read again, the drawing as it is: each toolpath still on the line. A pick past the outlines and the
+        // setup's lines points at nothing, and is lost
+        j.ops.push(Op { chains: vec![9], name: "Stale".into(), ..Op::new(OpKind::Contour) });
+        let fresh = j.source.clone().unwrap();
+        let report = j.reload(fresh, 0.0, &mut History::default());
+        // (found: the line given by hand. The toolpath cut to it is told where it is when placed)
+        assert!(report.lost == ["Stale"] && report.found == 1, "{report:?}");
+        assert!(j.ops[2].chains.is_empty());
+        assert_eq!((j.ops[0].chains.clone(), j.ops[1].chains.clone()), (vec![1], vec![1]));
+    }
+
+    /// When the model changes, a setup that looks at it from another side keeps each toolpath on its outline
+    /// where that is found again among the outlines traced from the model as it is now, whether the setup is in
+    /// hand or put away; a toolpath whose outline is gone is named, with its setup, and left with none. Undo
+    /// model change, putting each model back in turn, gives every toolpath back the outline it had. Before
+    /// 2026-12-19 the picks were kept as numbers, which then named other outlines.
+    #[test]
+    fn a_turned_over_setups_picks_are_found_again_when_the_model_changes() {
+        for in_hand in [false, true] {
+            let mut j = blocks_job();
+            let back = if in_hand { 1 } else { 0 };
+            j.activate(back);
+            // the first block taken out of the model a face at a time (it is the first twelve triangles), each
+            // model kept with what its change did, as Undo model change keeps them
+            let (mut kept, mut lost) = (Vec::new(), Vec::new());
+            for _ in 0..6 {
+                let was = j.source.as_ref().unwrap().model.clone().unwrap();
+                let (_, picks) = j.delete_face(0, &mut History::default()).unwrap();
+                lost.extend(picks.lost.clone());
+                kept.push((was, picks));
+            }
+            assert_eq!(j.source.as_ref().unwrap().model.as_ref().unwrap().tris.len(), 12);
+            assert_eq!(lost, vec!["A in Setup 2".to_string()], "in hand: {in_hand}");
+            j.activate(1);
+            assert_eq!(j.geometry.chains.len(), 1, "only the second block, from below");
+            assert!(j.ops[0].chains.is_empty());
+            assert_eq!(block_of(&j, 1), Some('B'), "in hand: {in_hand}");
+            // each model put back in turn: both toolpaths are on their own blocks again
+            j.activate(back);
+            while let Some((m, picks)) = kept.pop() {
+                assert!(j.put_model_back(m, &picks, &mut History::default()).lost.is_empty());
+            }
+            j.activate(1);
+            assert_eq!(j.geometry.chains.len(), 2);
+            assert_eq!([block_of(&j, 0), block_of(&j, 1)], [Some('A'), Some('B')], "in hand: {in_hand}");
+        }
+    }
+
+    /// Putting the model back gives a toolpath that lost its outline the one it had, found by the toolpath's
+    /// key and its setup's view, not by place or name: a setup taken away, a toolpath moved, renamed, or put in
+    /// the place of one deleted, or another setup of the same name looking the same way, does not hand the
+    /// outline to another toolpath. Before 2026-12-19 the picks were kept as numbers, which named another
+    /// outline, or none, until the model was put back.
+    #[test]
+    fn a_lost_outline_is_given_back_to_its_own_toolpath() {
+        // the first block taken out a face at a time, each model kept with what its change did
+        let take_out_a = |j: &mut Job| {
+            let mut kept = Vec::new();
+            for _ in 0..6 {
+                let was = j.source.as_ref().unwrap().model.clone().unwrap();
+                let (_, picks) = j.delete_face(0, &mut History::default()).unwrap();
+                kept.push((was, picks));
+            }
+            assert!(j.ops.iter().find(|o| o.name == "A").unwrap().chains.is_empty());
+            kept
+        };
+        let put_back = |j: &mut Job, mut kept: Vec<(mesh::Mesh, Repicked)>| {
+            let mut lost = Vec::new();
+            while let Some((m, picks)) = kept.pop() {
+                lost.extend(j.put_model_back(m, &picks, &mut History::default()).lost);
+            }
+            lost
+        };
+        // the top setup taken away: the bottom one is first now, and its "A" still gets its outline
+        let mut j = blocks_job();
+        let kept = take_out_a(&mut j);
+        j.remove_setup(0);
+        assert_eq!((j.setups.len(), j.setup_name.as_str()), (1, "Setup 2"));
+        assert!(put_back(&mut j, kept).is_empty());
+        assert_eq!([block_of(&j, 0), block_of(&j, 1)], [Some('A'), Some('B')]);
+        // the toolpaths moved round, and an automatic one put where "A" was: each gets its own, and the new
+        // one none
+        let mut j = blocks_job();
+        let kept = take_out_a(&mut j);
+        j.ops.swap(0, 1);
+        j.ops.insert(1, Op { name: "C".into(), ..Op::new(OpKind::Contour) });
+        put_back(&mut j, kept);
+        assert_eq!([block_of(&j, 0), block_of(&j, 2)], [Some('B'), Some('A')]);
+        assert!(j.ops[1].chains.is_empty(), "{:?}", j.ops[1].chains);
+        // a setup of the same name put in front that looks at the model the same way, with an automatic toolpath
+        // named "A": it is another setup's, and is left alone
+        let mut j = blocks_job();
+        let kept = take_out_a(&mut j);
+        j.store_setup();
+        let mut twin = j.setups[1].clone();
+        twin.ops = vec![Op { name: "A".into(), ..Op::new(OpKind::Contour) }];
+        j.setups.insert(0, twin);
+        j.active = 2;
+        put_back(&mut j, kept);
+        assert_eq!([block_of(&j, 0), block_of(&j, 1)], [Some('A'), Some('B')]);
+        j.activate(0);
+        assert!(j.ops[0].chains.is_empty(), "{:?}", j.ops[0].chains);
+        // "A" deleted and another toolpath named "A" made in its place: the new one is left as it is
+        let mut j = blocks_job();
+        let kept = take_out_a(&mut j);
+        j.ops[0] = Op { name: "A".into(), ..Op::new(OpKind::Contour) };
+        put_back(&mut j, kept);
+        assert!(j.ops[0].chains.is_empty(), "{:?}", j.ops[0].chains);
+        assert_eq!(block_of(&j, 1), Some('B'));
+        // "A" renamed: it is still the toolpath that lost the outline, and gets it back
+        let mut j = blocks_job();
+        let kept = take_out_a(&mut j);
+        j.ops[0].name = "Back".into();
+        put_back(&mut j, kept);
+        assert_eq!([block_of(&j, 0), block_of(&j, 1)], [Some('A'), Some('B')]);
+        // the setup turned in between: what it had was for another view, and is not given back
+        let mut j = blocks_job();
+        let kept = take_out_a(&mut j);
+        j.placement.turn = 90.0;
+        j.place();
+        put_back(&mut j, kept);
+        assert!(j.ops.iter().all(|o| o.chains.is_empty()), "{:?}", j.ops.iter().map(|o| &o.chains).collect::<Vec<_>>());
+    }
+
+    /// Reading the model again finds a turned-over setup's picks among the outlines traced from the new model
+    /// for that side, not through the drawing's numbers; a toolpath whose outline is gone is named, once.
+    #[test]
+    fn reading_the_model_again_finds_a_turned_over_setups_picks() {
+        for in_hand in [false, true] {
+            let mut j = blocks_job();
+            if !in_hand {
+                j.activate(0);
+            }
+            // changed in CAD: the first block is gone, and the second has moved 2 mm along
+            let mut fresh = two_blocks();
+            fresh.tris.drain(..12);
+            for t in &mut fresh.tris {
+                for p in t {
+                    p[0] += 2.0;
+                }
+            }
+            let report = j.reload(mesh::geometry(fresh), 10.0, &mut History::default());
+            assert_eq!((report.lost.clone(), report.found), (vec!["A in Setup 2".to_string()], 1), "in hand: {in_hand}");
+            j.activate(1);
+            assert!(j.ops[0].chains.is_empty());
+            assert_eq!(block_of(&j, 1), Some('B'), "in hand: {in_hand}");
+        }
+    }
+
+    /// The first block taken out of `blocks_job` a face at a time (it is the first twelve triangles), with the
+    /// steps of `history` brought onto each change: each model kept with what its change did, as Undo model
+    /// change keeps them.
+    fn take_out_a(j: &mut Job, history: &mut History) -> Vec<(mesh::Mesh, Repicked)> {
+        (0..6)
+            .map(|_| {
+                let was = j.source.as_ref().unwrap().model.clone().unwrap();
+                let (_, picks) = j.delete_face(0, history).unwrap();
+                (was, picks)
+            })
+            .collect()
+    }
+
+    /// Undoing at the top after the 3D model has changed puts back the picks a setup that looks at the model
+    /// from another side had then, found again among the outlines traced from the model as it is now, as the
+    /// job's own were: the model itself is not undone there, and its change is no step. Before 2026-12-19 the
+    /// steps kept their picks as numbers, which pointed at another outline, or none, once the model had changed.
+    #[test]
+    fn undoing_at_the_top_finds_a_turned_over_setups_picks_on_the_model_as_it_is() {
+        // (the bottom-up setup as it would be taken up, looked at on a copy: taking it up is a change to undo)
+        let below = |j: &Job| {
+            let mut c = j.clone();
+            c.activate(1);
+            c
+        };
+        // (looked at as the window looks at it, its setup in hand put away first, every frame)
+        let look = |h: &mut History, j: &mut Job| {
+            j.store_setup();
+            h.note(j);
+        };
+        for in_hand in [false, true] {
+            let mut j = blocks_job();
+            if !in_hand {
+                j.activate(0);
+            }
+            let mut h = History::default();
+            look(&mut h, &mut j);
+            // (a step to undo to: the second toolpath renamed)
+            match in_hand {
+                true => j.ops[1].name = "Bee".into(),
+                false => j.setups[1].ops[1].name = "Bee".into(),
+            }
+            look(&mut h, &mut j);
+            let mut kept = take_out_a(&mut j, &mut h);
+            look(&mut h, &mut j);
+            // undone at the top: the name, not the model. "B" stays round its block, and "A", whose block is gone,
+            // has no outline, as in the job
+            assert!(h.undo(&mut j), "in hand: {in_hand}");
+            look(&mut h, &mut j);
+            assert!(!h.can_undo(), "in hand: {in_hand}");
+            let c = below(&j);
+            assert_eq!((c.ops[1].name.as_str(), c.geometry.chains.len()), ("B", 1), "in hand: {in_hand}");
+            assert_eq!((c.ops[0].chains.clone(), block_of(&c, 1)), (vec![], Some('B')), "in hand: {in_hand}");
+            // and forward again, nothing lost on the way
+            assert!(h.redo(&mut j), "in hand: {in_hand}");
+            look(&mut h, &mut j);
+            assert!(!h.can_redo(), "in hand: {in_hand}");
+            let c = below(&j);
+            assert_eq!((c.ops[1].name.as_str(), block_of(&c, 1)), ("Bee", Some('B')), "in hand: {in_hand}");
+            // back again and forward again, each step still there
+            assert!(h.undo(&mut j), "in hand: {in_hand}");
+            look(&mut h, &mut j);
+            assert!(h.redo(&mut j), "in hand: {in_hand}");
+            // each model put back in turn: both toolpaths round their own blocks, in the job and in the step
+            while let Some((m, picks)) = kept.pop() {
+                assert!(j.put_model_back(m, &picks, &mut h).lost.is_empty(), "in hand: {in_hand}");
+            }
+            let c = below(&j);
+            assert_eq!((c.ops[1].name.as_str(), [block_of(&c, 0), block_of(&c, 1)]), ("Bee", [Some('A'), Some('B')]), "in hand: {in_hand}");
+            look(&mut h, &mut j);
+            assert!(h.undo(&mut j), "in hand: {in_hand}");
+            look(&mut h, &mut j);
+            assert!(!h.can_undo(), "in hand: {in_hand}");
+            let c = below(&j);
+            assert_eq!((c.ops[1].name.as_str(), [block_of(&c, 0), block_of(&c, 1)]), ("B", [Some('A'), Some('B')]), "in hand: {in_hand}");
+        }
+    }
+
+    /// A step is given back just as it was kept when placing it again moves nothing in it: the copy of the setup
+    /// in hand among the setups, which the window puts away only while it shows the setups (never for a lathe
+    /// job), is left as the step had it, and Undo and Redo give back the job exactly.
+    #[test]
+    fn undoing_gives_back_each_step_just_as_it_was_kept() {
+        let held = |j: &Job| j.setups.iter().map(|s| (s.ops.first().map(|o| o.name.clone()), s.turn.as_ref().map(|t| t.bar))).collect::<Vec<_>>();
+        for lathe in [false, true] {
+            let mut j = plate();
+            if lathe {
+                j.turn = Some(turn::TurnJob::default());
+            }
+            j.ops = vec![Op::new(OpKind::Contour)];
+            j.place();
+            j.store_setup();
+            assert!(j.source.is_some() && j.setups.len() == 1, "lathe: {lathe}");
+            let mut h = History::default();
+            h.note(&mut j);
+            // (changed in hand only, as the window changes a job while it does not show the setups)
+            j.ops[0].name = "In hand".into();
+            if let Some(t) = j.turn.as_mut() {
+                t.bar = 46.0;
+            }
+            h.note(&mut j);
+            assert_ne!(j.setups[0], j.in_hand(), "lathe: {lathe}");
+            let before = j.clone();
+            j.ops[0].name = "Changed".into();
+            if let Some(t) = j.turn.as_mut() {
+                t.bar = 0.001;
+            }
+            h.note(&mut j);
+            let after = j.clone();
+            assert!(h.undo(&mut j), "lathe: {lathe}");
+            assert!(j == before, "lathe: {lathe}: {:?} / {:?}", held(&j), held(&before));
+            assert!(h.redo(&mut j), "lathe: {lathe}");
+            assert!(j == after, "lathe: {lathe}: {:?} / {:?}", held(&j), held(&after));
+        }
+    }
+
+    /// A step kept to undo to gets back its picks through several changes to the model put back in turn, each
+    /// change's record found for it by the key the change before gave it: an outline made smaller twice is not
+    /// found again the other way, from the smaller to the larger, which a toolpath of a step would otherwise
+    /// need.
+    #[test]
+    fn a_step_gets_its_picks_back_through_several_changes_to_the_model() {
+        // three squares one above the other on one centre, 20, 13 and 8 across: from below, the outline of the
+        // largest left
+        let mut m = mesh::Mesh::default();
+        for (half, z) in [(10.0f32, 0.0f32), (6.5, 10.0), (4.0, 20.0)] {
+            let c = [[10.0 - half, 10.0 - half, z], [10.0 + half, 10.0 - half, z], [10.0 + half, 10.0 + half, z], [10.0 - half, 10.0 + half, z]];
+            m.tris.push([c[0], c[1], c[2]]);
+            m.tris.push([c[0], c[2], c[3]]);
+        }
+        let mut j = Job { geometry: mesh::geometry(m), ..Default::default() };
+        j.place();
+        j.add_setup();
+        j.ops = vec![Op { chains: vec![0], ..Op::new(OpKind::Contour) }];
+        let across = |j: &Job| j.geometry.chains.iter().map(|c| c.bounds().map(|(lo, hi)| (hi[0] - lo[0]).round())).collect::<Vec<_>>();
+        assert_eq!(across(&j), vec![Some(20.0)]);
+        let mut h = History::default();
+        h.note(&mut j);
+        // (a step to undo to: the toolpath renamed)
+        j.ops[0].name = "Square".into();
+        h.note(&mut j);
+        // the largest square taken out, then the next: the toolpath on the outline left each time
+        let mut kept = Vec::new();
+        for left in [13.0, 8.0] {
+            let was = j.source.as_ref().unwrap().model.clone().unwrap();
+            let (_, picks) = j.delete_face(0, &mut h).unwrap();
+            assert_eq!((across(&j), j.ops[0].chains.clone(), picks.lost.len()), (vec![Some(left)], vec![0], 0));
+            kept.push((was, picks));
+        }
+        // both put back: the toolpath of the step is on the largest outline again, as the job's is
+        while let Some((m, picks)) = kept.pop() {
+            assert!(j.put_model_back(m, &picks, &mut h).lost.is_empty());
+        }
+        assert_eq!((across(&j), j.ops[0].chains.clone()), (vec![Some(20.0)], vec![0]));
+        assert!(h.undo(&mut j));
+        assert_ne!(j.ops[0].name, "Square");
+        assert_eq!((across(&j), j.ops[0].chains.clone()), (vec![Some(20.0)], vec![0]));
+    }
+
+    /// A toolpath left to find its outlines for itself in a step kept to undo to is left so as the model is put
+    /// back, though the job's toolpath, of which it is a copy, lost the outline it was given since: what was done
+    /// to the job's is not the step's to take. Before this was put right the step's was given that outline.
+    #[test]
+    fn a_steps_toolpath_left_to_find_its_outlines_is_left_so_as_the_model_is_put_back() {
+        let mut j = blocks_job();
+        let a = j.ops[0].chains.clone();
+        let mut h = History::default();
+        h.note(&mut j);
+        // "A" left to find its outlines in a step, then given its block's again: the job's "A" is round the block
+        // taken out below
+        j.ops[0].chains.clear();
+        h.note(&mut j);
+        j.ops[0].chains = a;
+        h.note(&mut j);
+        let mut kept = take_out_a(&mut j, &mut h);
+        assert!(j.ops[0].chains.is_empty());
+        while let Some((m, picks)) = kept.pop() {
+            assert!(j.put_model_back(m, &picks, &mut h).lost.is_empty());
+        }
+        assert_eq!(block_of(&j, 0), Some('A'));
+        assert!(h.undo(&mut j));
+        assert!(j.ops[0].chains.is_empty(), "{:?}", j.ops[0].chains);
+        assert!(h.undo(&mut j));
+        assert_eq!(block_of(&j, 0), Some('A'));
+        assert!(!h.can_undo());
+    }
+
+    /// A toolpath of a step kept to undo to that a change to the model left with no outline is told of as the Undo
+    /// at the top goes back to the step, once, and not once the model is put back: the job's own are told of as
+    /// the model is changed, and the job's "A" here keeps its outline.
+    #[test]
+    fn a_steps_toolpath_left_with_no_outline_is_told_of_as_the_step_is_gone_back_to() {
+        let mut j = blocks_job();
+        let b = j.ops[1].chains.clone();
+        let mut h = History::default();
+        h.note(&mut j);
+        j.ops[0].chains = b;
+        h.note(&mut j);
+        let mut kept = take_out_a(&mut j, &mut h);
+        assert!(kept.iter().all(|(_, picks)| picks.lost.is_empty()));
+        assert_eq!(block_of(&j, 0), Some('B'));
+        assert!(j.take_lost_outlines().is_empty());
+        assert!(h.undo(&mut j));
+        assert!(j.ops[0].chains.is_empty());
+        assert_eq!(j.take_lost_outlines(), vec!["A in Setup 2".to_string()]);
+        assert!(j.take_lost_outlines().is_empty());
+        assert!(h.redo(&mut j));
+        assert!(j.take_lost_outlines().is_empty());
+        // the model put back: the step's "A" has its outline again, and nothing is told
+        while let Some((m, picks)) = kept.pop() {
+            assert!(j.put_model_back(m, &picks, &mut h).lost.is_empty());
+        }
+        assert!(h.undo(&mut j));
+        assert_eq!((block_of(&j, 0), j.take_lost_outlines()), (Some('A'), Vec::<String>::new()));
+    }
+
+    /// Only the setups of the steps kept to undo to with outlines picked have their outlines traced again as the
+    /// model changes, besides the job's own: a step that only tried another side, which let go of its picks, has
+    /// nothing to find again, and tracing a model is slow.
+    #[test]
+    fn only_the_steps_setups_with_outlines_picked_are_traced_again() {
+        let mut j = blocks_job();
+        let mut h = History::default();
+        h.note(&mut j);
+        // the setup in hand tried left side up, which lets go of its picks, then put back bottom up
+        let bottom = j.placement;
+        j.placement.up = Up::Left;
+        j.place();
+        assert!(j.ops.iter().all(|o| o.chains.is_empty()));
+        h.note(&mut j);
+        j.placement = bottom;
+        j.place();
+        h.note(&mut j);
+        assert_eq!(h.past.len(), 2);
+        let views: Vec<View> = j.views_kept(&h).iter().map(|p| j.view_of(p)).collect();
+        assert_eq!(views, vec![j.view_of(&bottom)]);
+    }
+
+    /// What a change to a face of the model records is each for a toolpath there is, in the job or in a step kept
+    /// to undo to: none for the job as it was last looked at, which is the job itself, looked at afresh after.
+    #[test]
+    fn a_face_changed_records_only_toolpaths_there_are() {
+        let mut j = blocks_job();
+        let mut h = History::default();
+        h.note(&mut j);
+        j.ops[1].name = "Bee".into();
+        h.note(&mut j);
+        let mut records = 0;
+        for _ in 0..6 {
+            let (_, picks) = j.delete_face(0, &mut h).unwrap();
+            let keys: Vec<OpKey> = std::iter::once(&j).chain(&h.past).chain(&h.future).flat_map(|s| s.ops.iter().chain(s.setups.iter().flat_map(|s| s.ops.iter()))).map(|o| o.key).collect();
+            for g in &picks.changed {
+                assert!(keys.iter().any(|k| k.is(g.key)), "{g:?}");
+            }
+            records += picks.changed.len();
+        }
+        assert!(records > 0);
+    }
+
+    /// A step kept to undo to with a setup the job no longer has has its picks found again as well, the way that
+    /// setup looks at the model traced for it alone.
+    #[test]
+    fn a_steps_setup_the_job_no_longer_has_has_its_picks_found_again() {
+        let mut j = blocks_job();
+        let mut h = History::default();
+        h.note(&mut j);
+        // the setup that looks from below taken away: the job has only the one top up
+        j.remove_setup(1);
+        assert_eq!((j.setups.len(), j.placement.up), (1, Up::Top));
+        h.note(&mut j);
+        take_out_a(&mut j, &mut h);
+        // undone: the setup from below is back, its "B" round its block as the model is now and its "A" with none
+        assert!(h.undo(&mut j));
+        assert_eq!((j.setups.len(), j.placement.up), (2, Up::Bottom));
+        assert_eq!((j.ops[0].chains.clone(), block_of(&j, 1)), (vec![], Some('B')));
+    }
+
+    /// A change not yet looked at when a face of the model is changed, or the model read again, is a step of its
+    /// own to undo, from before the model changed: it is not lost with the change to the model, nor taken back with
+    /// the reading again.
+    #[test]
+    fn a_change_not_yet_looked_at_is_a_step_of_its_own_as_the_model_changes() {
+        // a face taken out: the renaming undone, with the model left as it is
+        let mut j = blocks_job();
+        let mut h = History::default();
+        h.note(&mut j);
+        j.ops[1].name = "Bee".into();
+        take_out_a(&mut j, &mut h);
+        h.note(&mut j);
+        assert!(h.undo(&mut j));
+        assert_eq!(j.ops[1].name, "B");
+        assert!(!h.can_undo());
+        // the file read again: undone, the renaming stays; undone again, it goes
+        let mut j = blocks_job();
+        let mut h = History::default();
+        h.note(&mut j);
+        j.ops[1].name = "Bee".into();
+        let mut fresh = two_blocks();
+        fresh.tris.drain(..12);
+        let _ = j.reload(mesh::geometry(fresh), 10.0, &mut h);
+        h.note(&mut j);
+        assert!(h.undo(&mut j));
+        assert_eq!(j.ops[1].name, "Bee");
+        assert!(h.undo(&mut j));
+        assert_eq!(j.ops[1].name, "B");
+    }
+
+    /// When the model is put back, each step kept to undo to gets back the picks it had itself, though the job,
+    /// or another step, had the same toolpath on other outlines that the change took to the same ones: each
+    /// toolpath of a step is told apart from the others as the change is recorded.
+    #[test]
+    fn each_step_gets_its_own_picks_back_with_the_model() {
+        let mut j = blocks_job();
+        let (a, b) = (j.ops[0].chains[0], j.ops[1].chains[0]);
+        let mut h = History::default();
+        h.note(&mut j);
+        // "A" round the second block, then round both: three steps, the first with "A" round its own block
+        j.ops[0].chains = vec![b];
+        h.note(&mut j);
+        j.ops[0].chains = vec![a, b];
+        h.note(&mut j);
+        // the first block taken out: "A" is round the second block in the job and in the step before, and has no
+        // outline in the first
+        let mut kept = take_out_a(&mut j, &mut h);
+        assert_eq!(block_of(&j, 0), Some('B'));
+        assert!(h.undo(&mut j));
+        assert_eq!(block_of(&j, 0), Some('B'));
+        assert!(h.undo(&mut j));
+        assert!(j.ops[0].chains.is_empty());
+        assert!(h.redo(&mut j) && h.redo(&mut j));
+        // each model put back in turn: "A" round both blocks in the job, round the second in the step before,
+        // and round the first in the first
+        while let Some((m, picks)) = kept.pop() {
+            assert!(j.put_model_back(m, &picks, &mut h).lost.is_empty());
+        }
+        assert_eq!(j.ops[0].chains, vec![a, b]);
+        assert!(h.undo(&mut j));
+        assert_eq!(j.ops[0].chains, vec![b]);
+        assert!(h.undo(&mut j));
+        assert_eq!(j.ops[0].chains, vec![a]);
+        assert!(!h.can_undo());
+    }
+
+    /// Reading the model again finds the picks of each step kept to undo to on the new model as well: undoing at
+    /// the top afterwards puts a setup that looks at the model from another side back on the outlines the step
+    /// had, found again among those traced from the new model, not on what their old numbers name in it.
+    #[test]
+    fn reading_the_model_again_finds_the_picks_of_each_step_too() {
+        let mut j = blocks_job();
+        let mut h = History::default();
+        h.note(&mut j);
+        // (a step to undo to: the second toolpath renamed)
+        j.ops[1].name = "Bee".into();
+        h.note(&mut j);
+        // changed in CAD: the first block is gone, and the second has moved 2 mm along
+        let mut fresh = two_blocks();
+        fresh.tris.drain(..12);
+        for t in &mut fresh.tris {
+            for p in t {
+                p[0] += 2.0;
+            }
+        }
+        let report = j.reload(mesh::geometry(fresh), 10.0, &mut h);
+        assert_eq!(report.lost, vec!["A in Setup 2".to_string()]);
+        assert_eq!((j.ops[0].chains.clone(), block_of(&j, 1)), (vec![], Some('B')));
+        // reading the file again is a step: undone, then the name undone, "B" is round its block as it is now
+        h.note(&mut j);
+        for name in ["Bee", "B"] {
+            assert!(h.undo(&mut j));
+            assert_eq!((j.ops[1].name.as_str(), j.geometry.chains.len()), (name, 1));
+            assert_eq!((j.ops[0].chains.clone(), block_of(&j, 1)), (vec![], Some('B')), "{name}");
+        }
+    }
+
+    /// A turn of a setup that looks at a model from another side, not placed yet when the setup is left, lets
+    /// go of its picks as placing it would have: they were made on the outlines traced for the turn before.
+    #[test]
+    fn a_turn_not_yet_placed_lets_go_of_the_picks_on_leaving() {
+        let mut j = blocks_job();
+        j.placement.turn = 90.0;
+        j.activate(0);
+        j.activate(1);
+        assert!(j.ops.iter().all(|o| o.chains.is_empty()));
+        // and when another setup is taken away from under it
+        let mut j = blocks_job();
+        j.placement.turn = 90.0;
+        j.remove_setup(0);
+        assert_eq!(j.setup_name, "Setup 2");
+        assert!(j.ops.iter().all(|o| o.chains.is_empty()));
+        // and when the model is read again before it is placed
+        let mut j = blocks_job();
+        j.placement.turn = 180.0;
+        j.reload(mesh::geometry(two_blocks()), 10.0, &mut History::default());
+        assert!(j.ops.iter().all(|o| o.chains.is_empty()));
+    }
+
+    /// A turn is the same turn however it is written: -90, 270 and 630 trace the same outlines, and the picks
+    /// stay. So does a turn kept in a job saved before 2026-12-19, written another way round.
+    #[test]
+    fn a_turn_written_another_way_keeps_the_picks() {
+        let mut j = blocks_job();
+        j.placement.turn = 270.0;
+        j.place();
+        // (turned a quarter, the outlines are traced again: picked again)
+        j.ops[0].chains = vec![0];
+        for turn in [-90.0, 630.0, 270.0] {
+            j.placement.turn = turn;
+            j.place();
+            assert_eq!(j.ops[0].chains, vec![0], "turned {turn}");
+        }
+        j.traced = Some((Up::Bottom, -90_000));
+        j.place();
+        assert_eq!(j.ops[0].chains, vec![0]);
+    }
+
     #[test]
     fn clamps_are_cleared_and_collisions_reported() {
         let mut j = plate();
@@ -8345,7 +9608,8 @@ mod rough_tests {
         // close the holes in the plate's top face
         let top = model.pick([lo[0] as f32 + 50.0, lo[1] as f32 + 8.0], [0.0, 0.0, 1.0], down).unwrap();
         let before = model.tris.len();
-        let closed = j.fill_face_holes(top).unwrap();
+        let (closed, picks) = j.fill_face_holes(top, &mut History::default()).unwrap();
+        assert!(picks.lost.is_empty() && picks.changed.is_empty());
         assert!(closed >= 1, "{closed}");
         let after = j.geometry.model.clone().unwrap();
         assert!(after.tris.len() > before);
@@ -8364,19 +9628,19 @@ mod rough_tests {
         assert_eq!(dips(&j), 0);
         // done twice, there is nothing left to close
         let again = j.geometry.model.as_ref().unwrap().pick([lo[0] as f32 + 50.0, lo[1] as f32 + 8.0], [0.0, 0.0, 1.0], down).unwrap();
-        assert!(j.fill_face_holes(again).is_err_and(|e| e.contains("no holes")));
+        assert!(j.fill_face_holes(again, &mut History::default()).is_err_and(|e| e.contains("no holes")));
         // ---- a face taken out: one side of the pyramid
         let m = j.geometry.model.clone().unwrap();
         let slope = m.pick([lo[0] as f32 + 12.0, lo[1] as f32 + 16.0], [0.0, 0.0, 1.0], down).unwrap();
-        let gone = j.delete_face(slope).unwrap();
+        let (gone, _) = j.delete_face(slope, &mut History::default()).unwrap();
         assert_eq!((gone, j.geometry.model.as_ref().unwrap().tris.len()), (1, m.tris.len() - 1));
         // through the gap the plate's top is what is seen now, where the slope was
         let seen = j.geometry.model.as_ref().unwrap().pick([lo[0] as f32 + 12.0, lo[1] as f32 + 16.0], [0.0, 0.0, 1.0], down).unwrap();
         assert!(j.geometry.model.as_ref().unwrap().tris[seen].iter().all(|p| (p[2] as f64) < plate_top + 1e-3));
         // the whole of a one-face model cannot be taken out
         let mut flat = Job { geometry: Geometry { model: Some(mesh::Mesh { tris: vec![[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 0.0]]], face: Vec::new() }), ..Default::default() }, ..Default::default() };
-        assert!(flat.delete_face(0).is_err_and(|e| e.contains("whole model")));
-        assert!(Job::default().fill_face_holes(0).is_err());
+        assert!(flat.delete_face(0, &mut History::default()).is_err_and(|e| e.contains("whole model")));
+        assert!(Job::default().fill_face_holes(0, &mut History::default()).is_err());
     }
 
     /// Roughing the test block (a plate with a pyramid on it and a hole
@@ -10613,7 +11877,7 @@ mod more_toolpath_tests {
         job.ops.push(Op { chains: vec![slot], side: Side::Inside, diameter: 4.0, name: "Slot".into(), ..Op::new(OpKind::Contour) });
         // ---- the drawing is changed in CAD: the pocket is longer and has moved, a hole has moved 3 mm, another hole is new
         let second = drawing([28.0, 20.0, 50.0, 22.0], &[[10.0, 13.0], [90.0, 10.0]], true);
-        let report = job.reload(second, 0.0);
+        let report = job.reload(second, 0.0, &mut History::default());
         assert!(report.lost.is_empty() && report.found == 4, "{report:?}");
         // each toolpath is on its own feature in the new drawing, wherever that now is in the list
         let g = &job.geometry;
@@ -10634,7 +11898,7 @@ mod more_toolpath_tests {
         assert!(far > 74.0 && far < 75.1, "{far}");
         // ---- a feature taken out of the drawing: its toolpath loses it, and is named
         let third = drawing([28.0, 20.0, 50.0, 22.0], &[[90.0, 10.0]], false);
-        let report = job.reload(third, 0.0);
+        let report = job.reload(third, 0.0, &mut History::default());
         assert_eq!(report.lost, vec!["Drill".to_string()]);
         assert!(job.ops[1].chains.is_empty() && job.ops[0].chains.len() == 1 && job.ops[3].chains.len() == 1);
         // ---- a model changed for another: the toolpaths that work from the model simply run on the new one
@@ -10645,7 +11909,7 @@ mod more_toolpath_tests {
         let before = solid.geometry.model.as_ref().unwrap().tris.len();
         let mut smaller = block.clone();
         smaller.scale(0.5);
-        let report = solid.reload(smaller, top * 0.5);
+        let report = solid.reload(smaller, top * 0.5, &mut History::default());
         assert!(report.lost.is_empty() && solid.geometry.model.as_ref().unwrap().tris.len() == before);
         let (lo, hi) = solid.geometry.model.as_ref().unwrap().bounds().unwrap();
         assert!((hi[0] - lo[0] - 30.0).abs() < 1e-6 && plan(&solid.ops[0], &solid.geometry).note.is_none());

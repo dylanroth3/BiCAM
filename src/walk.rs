@@ -1959,6 +1959,135 @@ mod tests {
         (stage, seen)
     }
 
+    /// The Draw window, on a setup with another side of the 3D model up, says why there is nothing to draw with
+    /// there and offers no tools: the setup's outlines are traced from the model as it lies, not drawn, and are
+    /// numbered their own way. With the top up it has its tools. Before 2026-12-19 it had them on both, and on a
+    /// setup turned over changed the drawing's outlines by the numbers of the traced ones.
+    #[test]
+    fn the_draw_window_is_off_on_a_setup_with_another_side_of_the_model_up() {
+        let cube = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("cube.step");
+        // (its tools by names no other control has)
+        let tools = |seen: &Seen| seen.controls.iter().filter(|c| matches!(c.name.as_str(), "Join lines" | "Nest")).count();
+        // ---- top up: the window's tools ----
+        let (mut stage, seen) = started(Layout::Cam, &cube);
+        assert_eq!(stage.app.walk_job().map(|j| j.placement.up), Some(bicam::cam::Up::Top));
+        let seen = click(&mut stage, &seen, "Draw");
+        assert_eq!(tools(&seen), 2, "top up: {:?}", names(&seen));
+        // ---- turned over, in a setup added for the other side: none, and a note saying why ----
+        let (mut stage, seen) = started(Layout::Cam, &cube);
+        let seen = find_and_click(&mut stage, seen, "Add setup");
+        assert_eq!(stage.app.walk_job().map(|j| j.placement.up), Some(bicam::cam::Up::Bottom));
+        let seen = click(&mut stage, &seen, "Draw");
+        assert_eq!(tools(&seen), 0, "turned over: {:?}", names(&seen));
+        assert!(seen.said.iter().any(|s| s.contains("traced from the model as it lies")), "{:?}", seen.said);
+    }
+
+    /// With the Draw window open and its Mouse on Places shapes, two clicks in the view draw a rectangle in a setup
+    /// with the top up, and nothing in one with another side of the 3D model up, where the window has no tools:
+    /// a click there does what it does with the window shut. Before 2026-12-19 it drew there too, a shape the
+    /// setup did not show.
+    #[test]
+    fn clicks_in_the_view_draw_nothing_on_a_setup_with_another_side_of_the_model_up() {
+        let cube = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("cube.step");
+        let (mut stage, seen) = started(Layout::Cam, &cube);
+        let seen = click(&mut stage, &seen, "Draw");
+        let seen = click(&mut stage, &seen, "Mouse");
+        click(&mut stage, &seen, "Places shapes");
+        // (two corners of a rectangle, clear of the window)
+        let corners = |stage: &mut Stage| {
+            let view = stage.app.walk_view_rect().expect("the view");
+            let window = stage.ctx.memory(|m| m.area_rect(egui::Id::new("Draw"))).expect("the Draw window").expand(90.0);
+            let middle = [0.25f32, 0.5, 0.75].into_iter().flat_map(|x| [0.35f32, 0.65].map(|y| view.lerp_inside(egui::vec2(x, y)))).find(|p| !window.contains(*p)).expect("a place clear of the window");
+            for by in [egui::vec2(-60.0, 40.0), egui::vec2(60.0, -40.0)] {
+                press(stage, middle + by);
+            }
+        };
+        let drawn = |stage: &Stage| stage.app.walk_job().unwrap().drawing_len();
+        assert_eq!(drawn(&stage), 1);
+        corners(&mut stage);
+        assert_eq!(drawn(&stage), 2, "top up, two clicks draw a rectangle");
+        // the same two clicks in a setup for the other side, the window left as it was
+        stage.app.walk_change_job(|j| j.add_setup());
+        stage.settle().unwrap();
+        assert_eq!(stage.app.walk_job().map(|j| j.placement.up), Some(bicam::cam::Up::Bottom));
+        corners(&mut stage);
+        assert_eq!(drawn(&stage), 2, "turned over, they draw nothing");
+    }
+
+    /// The Draw window lists the drawing's own outlines, and not a setup's own lines after them, which its tools
+    /// cannot change. Before 2026-12-19 it listed both.
+    #[test]
+    fn the_draw_window_lists_the_drawings_outlines_only() {
+        let cube = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("cube.step");
+        let (mut stage, _) = started(Layout::Cam, &cube);
+        stage.app.walk_change_job(|j| {
+            j.lines = vec![bicam::cam::Chain { pts: vec![[0.0, -10.0], [20.0, -10.0]], closed: false }];
+            j.place();
+        });
+        let seen = stage.settle().unwrap();
+        assert_eq!(stage.app.walk_job().map(|j| (j.geometry.chains.len(), j.drawing_len())), Some((2, 1)));
+        let seen = click(&mut stage, &seen, "Draw");
+        assert!(seen.said.iter().any(|s| s == "Outlines (1)"), "{:?}", seen.said);
+    }
+
+    /// The steps of TESTING.md on `samples/two_offsets.nc`, a program for two parts, made again as a job with a
+    /// setup for each: the top of the second part, taken out in its own setup, goes from that part and leaves the
+    /// first as it was, and Undo model change puts it back; and in a setup added for that part's other side, a
+    /// Contour given its outline stays on it when Whole model has the setup work on both parts. Before 2026-12-19
+    /// a face of the first part was taken out, and the Contour was on the first part's outline.
+    #[test]
+    fn each_part_of_a_program_on_two_offsets_is_changed_and_picked_on_its_own() {
+        use bicam::cam::{Op, OpKind};
+        let (mut stage, _) = started(Layout::Cam, &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("two_offsets.nc"));
+        stage.app.walk_change_job(|j| j.activate(1));
+        stage.settle().unwrap();
+        let only = stage.app.walk_job().unwrap().placement.only.expect("the second setup has its own part, of several");
+        // how many triangles of the model are the second part's, and how many are not
+        let parts = |stage: &Stage| {
+            let j = stage.app.walk_job().unwrap();
+            let tris = &j.source.as_ref().unwrap().model.as_ref().unwrap().tris;
+            let second = tris.iter().filter(|t| (only.0[0]..=only.1[0]).contains(&(t.iter().map(|p| p[0] as f64).sum::<f64>() / 3.0))).count();
+            (second, tris.len() - second)
+        };
+        let was = parts(&stage);
+        assert!(was.0 > 0 && was.1 > 0, "{was:?}");
+        // ---- the top of the part shown, taken out ----
+        let top = {
+            let m = stage.app.walk_job().unwrap().geometry.model.as_ref().unwrap();
+            let high = m.bounds().unwrap().1[2];
+            (0..m.tris.len()).find(|k| m.tris[*k].iter().all(|p| (p[2] as f64 - high).abs() < 1e-3)).expect("a level top")
+        };
+        stage.app.walk_change_face(top, 2).unwrap();
+        stage.settle().unwrap();
+        let now = parts(&stage);
+        assert!(now.0 < was.0 && now.1 == was.1, "the second part's top is gone, and the first part is as it was: {was:?} {now:?}");
+        assert_eq!(stage.app.walk_put_model_back().as_deref(), Some("Put the model back"));
+        stage.settle().unwrap();
+        assert_eq!(parts(&stage), was);
+        // ---- its other side, with a Contour round it, then the whole model ----
+        stage.app.walk_change_job(|j| {
+            j.add_setup();
+            let round = (0..j.geometry.chains.len()).max_by(|a, b| j.geometry.chains[*a].area().abs().total_cmp(&j.geometry.chains[*b].area().abs())).unwrap();
+            j.ops = vec![Op { chains: vec![round], ..Op::new(OpKind::Contour) }];
+        });
+        // (the button is in the Placement window)
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cam_branch", "cam_place")), true));
+        let seen = stage.settle().unwrap();
+        // where on the model the Contour's outline is, as the setup places it, but for its zero
+        let on = |stage: &Stage| {
+            let j = stage.app.walk_job().unwrap();
+            let &[c] = j.ops[0].chains.as_slice() else { return None };
+            let ((lo, hi), (_, t)) = (j.geometry.chains[c].bounds()?, j.placed_full?);
+            Some([lo[0] - t[0], lo[1] - t[1], hi[0] - t[0], hi[1] - t[1]].map(|v| v.round() as i64))
+        };
+        let (at, shown) = (on(&stage), stage.app.walk_job().unwrap().geometry.chains.len());
+        assert!(at.is_some());
+        find_and_click(&mut stage, seen, "Whole model");
+        let j = stage.app.walk_job().unwrap();
+        assert!(j.placement.only.is_none() && j.geometry.chains.len() > shown, "both parts' outlines: {} and {shown}", j.geometry.chains.len());
+        assert_eq!(on(&stage), at);
+    }
+
     /// A right click on a toolpath in the CAM layout's list brings up a menu that does, for that toolpath, what
     /// the small buttons over the list do for the selected one: on a mill's list and on a lathe's.
     #[test]

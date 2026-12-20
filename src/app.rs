@@ -496,6 +496,19 @@ fn left_uncut(notes: &[String], name: &str, k: usize) -> Option<String> {
     })
 }
 
+/// What Undo does after the job's drawing or 3D model is read again from its file, said by the Reload button and by
+/// the note on what a reload lost. A model is not kept in the undo steps, being big: Undo puts back the drawing's
+/// outlines and the toolpaths' picks of them, but not the model, nor a pick of an outline traced for another side
+/// that the model as it is now does not have. (Before 2026-12-19 both said it put the old drawing back, model or
+/// not)
+fn undo_after_reload(model: bool) -> &'static str {
+    if model {
+        "Undo puts back the drawing's outlines and the toolpaths' picks of them, but not the old model: to get that back, use Replace with the old file"
+    } else {
+        "Undo puts the old drawing back"
+    }
+}
+
 /// What of a job's toolpaths does not agree with the drawing, or with each other's tools, as notes for the job.
 fn against_drawing(job: &bicam::cam::Job) -> impl Iterator<Item = String> {
     let tools = bicam::cam::drawing::shared_numbers(job).into_iter().map(|n| format!("Tools: {}", n));
@@ -505,9 +518,11 @@ fn against_drawing(job: &bicam::cam::Job) -> impl Iterator<Item = String> {
 /// Add the Draw window's shape to a job; lettering can bring the toolpath that engraves it.
 fn draw_into(job: &mut bicam::cam::Job, d: &DrawState) {
     use bicam::cam::{Op, OpKind, Pattern, Side};
-    let before = job.geometry.chains.len();
+    // (counted from the drawing's own outlines, which a setup that shows them has first, before its own lines.
+    // Before 2026-12-19 they were counted from after those lines, and the lettering's toolpath was given them)
+    let before = job.drawing_len();
     job.draw(|g| draw_shape(g, d));
-    let after = job.geometry.chains.len();
+    let after = job.drawing_len();
     if d.shape == 7 && d.engrave > 0 && after > before {
         let chains: Vec<usize> = (before..after).collect();
         let depth = d.engrave_depth.max(0.01);
@@ -744,10 +759,28 @@ impl CamState {
         state
     }
 
+    /// The file was drawn in other units, `to` millimetres to each (File units, under Properties): the drawing and
+    /// model are resized, and the part placed again.
+    fn set_units(&mut self, to: f64) {
+        // (the models kept for Undo model change are the old size)
+        if (to / self.job.scale - 1.0).abs() > 1e-12 {
+            self.model_before.clear();
+        }
+        self.job.set_scale(to);
+        self.pending_scale = None;
+        self.placed();
+    }
+
     /// Back one change to the job, or forward again. The view stays where it is.
     fn undo(&mut self, forward: bool) -> bool {
+        let scale = self.job.scale;
         let done = if forward { self.history.redo(&mut self.job) } else { self.history.undo(&mut self.job) };
         if done {
+            // (a change of the file's units undone or done again resizes the model: the models kept for Undo model
+            // change are the size it was, and are let go of, as choosing the units lets go of them)
+            if (self.job.scale - scale).abs() > 1e-12 {
+                self.model_before.clear();
+            }
             self.changes += 1;
             self.placed();
             self.refit = false;
@@ -5120,7 +5153,7 @@ impl App {
                 let lost = if report.lost.is_empty() { String::new() } else { format!(". Check the Geometry of: {}", report.lost.join(", ")) };
                 self.status = Some((format!("Read {name} again: {} outlines, was {}{}", report.outlines.1, report.outlines.0, lost), 0.0));
                 if !report.lost.is_empty() {
-                    self.error = Some(format!("{name} was read again, but these toolpaths were on outlines that are no longer in it:\n\n{}\n\nChoose their outlines again under Geometry. Undo puts the old drawing back.", report.lost.join("\n")));
+                    self.error = Some(format!("{name} was read again, but these toolpaths were on outlines that are no longer in it:\n\n{}\n\nChoose their outlines again under Geometry. {}.", report.lost.join("\n"), undo_after_reload(was_model)));
                 }
             }
             Err(e) => self.error = Some(format!("Could not read {}:\n{}", path.display(), e)),
@@ -5138,7 +5171,8 @@ impl App {
             egui::Frame::none().fill(ui.visuals().warn_fg_color.gamma_multiply(0.18)).rounding(4.0).inner_margin(6.0).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("{name} has changed since it was read.")).strong());
-                    if ui.button("Reload").on_hover_text("Read the file again. The toolpaths and all their settings stay; each is put on the outlines it had, found again by where they are and how big, even if they have moved or changed a little. Undo puts the old drawing back").clicked() {
+                    let model = state.job.source.as_ref().unwrap_or(&state.job.geometry).model.is_some();
+                    if ui.button("Reload").on_hover_text(format!("Read the file again. The toolpaths and all their settings stay; each is put on the outlines it had, found again by where they are and how big, even if they have moved or changed a little. {}", undo_after_reload(model))).clicked() {
                         state.file_cmd = Some(1);
                     }
                     if ui.button("Ignore").on_hover_text("Carry on with the drawing as it was read. You are not asked again until the file changes again").clicked() {
@@ -5254,6 +5288,13 @@ impl App {
         egui::Window::new("Draw").open(&mut open).default_width(330.0).resizable(true).show(ctx, |ui| { scale_to(ui, [330.0, 0.0]);
             if state.job.turn.is_some() {
                 ui.label("A lathe job is made from its profile. Switch the job to Mill to draw, then back to Lathe.");
+                return;
+            }
+            // (its outlines are not the drawing's, and numbered their own way: before 2026-12-19 the window changed
+            // the drawing's outlines by the numbers of these)
+            if !state.job.shows_drawing() {
+                ui.label("This setup has another side of the 3D model up. Its outlines are traced from the model as it lies, not drawn, and a shape drawn here would not show in it.");
+                ui.label("Draw in a setup with the top up. To give a toolpath one of this setup's outlines, click it in the view.");
                 return;
             }
             let num = |ui: &mut egui::Ui, v: &mut f64, prefix: &str, tip: &str| {
@@ -5438,8 +5479,10 @@ impl App {
             }
             ui.separator();
             // ---- what is there, and changing it ---------------------------------------------
+            // (the drawing's own outlines, which the setup has first: not the lines of the setup's own after them,
+            // which the drawing does not hold, and nothing here changes)
             let g = &state.job.geometry;
-            let (count, points) = (g.chains.len(), g.holes.iter().filter(|h| h.chain.is_none()).count());
+            let (count, points) = (state.job.drawing_len().min(g.chains.len()), g.holes.iter().filter(|h| h.chain.is_none()).count());
             ui.strong(format!("Outlines ({count}){}", if points > 0 { format!(", and {points} point{}", if points == 1 { "" } else { "s" }) } else { String::new() }));
             if count == 0 {
                 ui.weak("Nothing drawn yet.");
@@ -8077,7 +8120,9 @@ impl App {
             }
             // ---- drawing with the mouse: what is being drawn so far, shown over the part -------
             let d = &mut self.draw;
-            let drawing = self.draw_open && d.mouse != 0 && !turning && doc.cam.is_some();
+            // (not in a setup with another side of the model up, which the Draw window does not draw on: a click
+            // there picks an outline for the toolpath, as it does with the window shut)
+            let drawing = self.draw_open && d.mouse != 0 && !turning && doc.cam.as_ref().is_some_and(|c| c.job.shows_drawing());
             doc.preview.draw_plane = None;
             doc.preview.ghost.clear();
             if let (true, Some(c)) = (drawing, doc.cam.as_ref()) {
@@ -8114,7 +8159,11 @@ impl App {
                     if snap > 1e-9 { [(p[0] / snap).round() * snap, (p[1] / snap).round() * snap] } else { p }
                 };
                 d.hover = r.hover_at.map(&land);
-                if d.mouse == 2 {
+                // (a line of the setup's own, after the drawing's outlines, is no outline of the drawing's to change)
+                let own_line = r.clicked_wire.is_some_and(|k| k >= c.job.drawing_len());
+                if own_line && matches!(d.mouse, 2 | 3) {
+                    d.said = "That line is the setup's own, not the drawing's: the Draw window does not change it".to_string();
+                } else if d.mouse == 2 {
                     if let Some(k) = r.clicked_wire {
                         d.sel = k;
                     }
@@ -8323,24 +8372,44 @@ impl App {
                     self.status = Some(("Add a toolpath first, then pick faces for it".into(), 0.0));
                 } else {
                     match c.job.outline_face(tri) {
-                        Ok((made, level, edge)) => {
+                        Ok(face) => {
                             let top = c.job.top;
                             let op = &mut c.job.ops[sel];
-                            op.chains.extend(made.iter().copied());
+                            // (outlines a turned-over setup has traced may be given already: given once)
+                            for k in &face.outlines {
+                                if !op.chains.contains(k) {
+                                    op.chains.push(*k);
+                                }
+                            }
                             // a level face says how deep a flat toolpath goes to reach it
-                            let said = match level {
+                            let said = match face.level {
                                 Some(z) if !op.kind.is_3d() && top - z > 1e-6 => {
                                     op.depth = top - z;
                                     format!(", and {} set to cut down to it, {:.2} mm deep", op.name, top - z)
                                 }
                                 _ => String::new(),
                             };
-                            c.face_marks.extend(edge);
+                            c.face_marks.extend(face.edge);
                             c.tab = 1;
                             // (the drawing has new outlines: the view's copy of it is made again)
                             c.wires = None;
                             c.posted = None;
-                            self.status = Some((format!("Picked a face: {} outline{} added to the drawing and given to {}{}", made.len(), if made.len() == 1 { "" } else { "s" }, c.job.ops[sel].name, said), 0.0));
+                            let n = face.outlines.len();
+                            let s = if n == 1 { "" } else { "s" };
+                            let name = &c.job.ops[sel].name;
+                            self.status = Some((
+                                if face.added {
+                                    format!("Picked a face: {n} outline{s} added to the drawing and given to {name}{said}")
+                                } else {
+                                    let left = match face.left_out {
+                                        0 => String::new(),
+                                        1 => ". A hole in it is not one of this side's outlines, and is left out".to_string(),
+                                        k => format!(". {k} holes in it are not among this side's outlines, and are left out"),
+                                    };
+                                    format!("Picked a face: {n} of the outlines traced for this side, its edge{}, given to {name}{said}{left}", if n > 1 { " and holes" } else { "" })
+                                },
+                                0.0,
+                            ));
                         }
                         Err(why) => self.status = Some((why, 0.0)),
                     }
@@ -9035,22 +9104,7 @@ impl App {
                                 state.pending_scale = Some(new_scale);
                             }
                             if let (Some(to), false) = (state.pending_scale, dragging) {
-                                let k = to / state.job.scale;
-                                // the drawing as it came in is resized, then placed again
-                                if state.job.source.is_none() {
-                                    state.job.place();
-                                }
-                                if let Some(src) = state.job.source.as_mut() {
-                                    src.scale(k);
-                                }
-                                // (the models kept for Undo model change are the old size)
-                                if (k - 1.0).abs() > 1e-12 {
-                                    state.model_before.clear();
-                                }
-                                state.job.scale = to;
-                                state.pending_scale = None;
-                                state.job.place();
-                                state.placed();
+                                state.set_units(to);
                             }
                             ui.weak(format!("Drawing: {}", g_summary));
                             for note in &state.job.geometry.notes {
@@ -10494,12 +10548,18 @@ impl App {
                 }
                 if state.job.geometry.model.is_some() {
                     ui.horizontal(|ui| {
-                        ui.toggle_value(&mut state.pick_face, "Pick faces on the model").on_hover_text("While this is on, a click on the model in the view picks the face under the pointer: its edge, seen from above, is added to the drawing as outlines and given to this toolpath. A 3D toolpath is then kept to that face; a flat one is set to cut down to it. Turn the view to get at a face that is hidden");
+                        // (a setup with another side of the model up has outlines of its own, and none are added)
+                        let (gives, becomes) = if state.job.shows_drawing() {
+                            ("its edge, seen from above, is added to the drawing as outlines and given to this toolpath", "The face's edge becomes outlines of the drawing, given to this toolpath")
+                        } else {
+                            ("this toolpath is given the outlines traced for this side that follow the face's edge, and a face whose edge is not one of them is refused", "The outlines traced for this side that follow the face's edge are given to this toolpath")
+                        };
+                        ui.toggle_value(&mut state.pick_face, "Pick faces on the model").on_hover_text(format!("While this is on, a click on the model in the view picks the face under the pointer: {gives}. A 3D toolpath is then kept to that face; a flat one is set to cut down to it. Turn the view to get at a face that is hidden"));
                         if state.pick_face {
                             egui::ComboBox::from_id_salt("cam_face_action").width(118.0)
                                 .selected_text(match state.face_action { 1 => "closes its holes", 2 => "deletes it", _ => "for this toolpath" })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut state.face_action, 0, "for this toolpath").on_hover_text("The face's edge becomes outlines of the drawing, given to this toolpath");
+                                    ui.selectable_value(&mut state.face_action, 0, "for this toolpath").on_hover_text(becomes);
                                     ui.selectable_value(&mut state.face_action, 1, "closes its holes").on_hover_text("Changes the model: every hole in the face clicked is covered over, level with the face, so that 3D toolpaths pass over it instead of going down into it. For drilled holes and small openings that are to be made later, or not by milling");
                                     ui.selectable_value(&mut state.face_action, 2, "deletes it").on_hover_text("Changes the model: the face clicked is taken out of it. For a stray surface that came with the file, or something the toolpaths should not see. What was behind it shows through");
                                 });
@@ -15300,6 +15360,101 @@ impl App {
 #[cfg(test)]
 mod draw_tests {
     use super::*;
+
+    /// A change of the file's units undone with the Undo at the top gives the model its size back, in the job and
+    /// in the view, and lets go of the models kept for Undo model change, as choosing the units does: they are the
+    /// size the units made the model. Before 2026-12-19 the model stayed at the new size and they were kept.
+    #[test]
+    fn undoing_the_file_units_gives_the_model_back_and_lets_go_of_the_kept_ones() {
+        let cube = bicam::cam::step::load(include_str!("../samples/cube.step")).unwrap().mesh;
+        let mut job = bicam::cam::Job { geometry: bicam::cam::mesh::geometry(cube), ..Default::default() };
+        job.place();
+        let mut s = CamState::new(job);
+        let across = |s: &CamState| s.model.as_ref().and_then(|m| m.bounds()).map_or(0.0, |(lo, hi)| hi[0] - lo[0]);
+        assert!((across(&s) - 25.4).abs() < 0.01);
+        s.history.note(&mut s.job);
+        s.set_units(25.4);
+        s.history.note(&mut s.job);
+        assert!((across(&s) - 25.4 * 25.4).abs() < 0.05);
+        // (a face changed at that size: the model before it kept for Undo model change)
+        let kept = s.job.source.as_ref().and_then(|g| g.model.clone()).unwrap();
+        s.model_before.push((kept, Default::default()));
+        assert!(s.undo(false));
+        assert!((s.job.scale - 1.0).abs() < 1e-12 && (across(&s) - 25.4).abs() < 0.01, "{}", across(&s));
+        assert!(s.model_before.is_empty());
+    }
+
+    /// Choosing the file's units lets go of the models kept for Undo model change, which are the size the old units
+    /// made the model; choosing the units it already has keeps them.
+    #[test]
+    fn choosing_the_file_units_lets_go_of_the_models_kept_at_the_old_size() {
+        let cube = bicam::cam::step::load(include_str!("../samples/cube.step")).unwrap().mesh;
+        let mut job = bicam::cam::Job { geometry: bicam::cam::mesh::geometry(cube), ..Default::default() };
+        job.place();
+        let mut s = CamState::new(job);
+        // (a face changed at this size, the model before it kept for Undo model change)
+        let kept = s.job.source.as_ref().unwrap_or(&s.job.geometry).model.clone().unwrap();
+        s.model_before.push((kept, Default::default()));
+        s.set_units(1.0);
+        assert_eq!(s.model_before.len(), 1);
+        s.set_units(25.4);
+        assert!(s.model_before.is_empty());
+    }
+
+    /// Lettering drawn with a toolpath to engrave it gives that toolpath the letters, not the lines of the setup's
+    /// own after the drawing's outlines. Before 2026-12-19 the letters were counted from after those lines, and the
+    /// toolpath was given one of them in place of the first letter.
+    #[test]
+    fn lettering_engraved_is_given_its_letters_not_a_setups_own_lines() {
+        use bicam::cam::{Chain, Geometry, Job};
+        let plate = Chain { pts: vec![[0.0, 0.0], [80.0, 0.0], [80.0, 40.0], [0.0, 40.0]], closed: true };
+        let mut job = Job { geometry: Geometry { chains: vec![plate], ..Default::default() }, ..Default::default() };
+        job.lines = vec![Chain { pts: vec![[0.0, -10.0], [80.0, -10.0]], closed: false }];
+        job.place();
+        draw_into(&mut job, &DrawState { shape: 7, at: [10.0, 10.0], ..Default::default() });
+        let op = job.ops.last().unwrap();
+        assert!(op.name.starts_with("Engrave"), "{}", op.name);
+        let letters = job.drawing_len();
+        assert!(letters > 2 && op.chains.len() == letters - 1 && op.chains.iter().all(|&c| (1..letters).contains(&c)), "{:?} of {letters}", op.chains);
+    }
+
+    /// Undo after a 3D model is read again from its file puts back the drawing's outlines and the picks of them, but
+    /// not the old model, which is not kept, nor a pick of an outline traced for another side that the new model
+    /// does not have: the Reload button and the note on what a reload lost say so. For a drawing, Undo puts the old
+    /// drawing back, as they say. Before 2026-12-19 both said Undo put the old drawing back, model or not.
+    #[test]
+    fn what_undo_does_after_a_reload_is_said_as_it_is() {
+        let cube = bicam::cam::step::load(include_str!("../samples/cube.step")).unwrap().mesh;
+        let mut job = bicam::cam::Job { geometry: bicam::cam::mesh::geometry(cube.clone()), ..Default::default() };
+        job.place();
+        // (a Contour on the cube's outline in each of two setups, the second with the cube's bottom up)
+        let contour = || vec![bicam::cam::Op { name: "Contour".into(), chains: vec![0], ..bicam::cam::Op::new(bicam::cam::OpKind::Contour) }];
+        job.ops = contour();
+        job.add_setup();
+        job.ops = contour();
+        job.activate(0);
+        let mut s = CamState::new(job);
+        s.history.note(&mut s.job);
+        // (the file saved again with the cube twice the size, too big for its outline to be taken for the old one)
+        let mut bigger = cube;
+        bigger.scale(2.0);
+        let top = bigger.bounds().map_or(0.0, |(_, hi)| hi[2]);
+        let report = s.job.reload(bicam::cam::mesh::geometry(bigger), top, &mut s.history);
+        assert_eq!((report.lost.len(), s.job.ops[0].chains.len(), s.job.setups[1].ops[0].chains.len()), (2, 0, 0), "{:?}", report.lost);
+        s.history.note(&mut s.job);
+        let across = |s: &CamState| (s.job.geometry.model.as_ref().and_then(|m| m.bounds()).map_or(0.0, |(lo, hi)| hi[0] - lo[0]), s.job.geometry.chains[0].bounds().map_or(0.0, |(lo, hi)| hi[0] - lo[0]));
+        assert!((across(&s).0 - 50.8).abs() < 0.01 && (across(&s).1 - 50.8).abs() < 0.2, "{:?}", across(&s));
+        assert!(s.undo(false));
+        // the outline is the old file's again, with the toolpath on it, and the model the new file's
+        assert_eq!(s.job.ops[0].chains, [0]);
+        assert!((across(&s).0 - 50.8).abs() < 0.01 && (across(&s).1 - 25.4).abs() < 0.2, "{:?}", across(&s));
+        // the toolpath in the setup with the bottom up was on an outline traced from the old model: it stays without
+        // one, and is named
+        assert!(s.job.setups[1].ops[0].chains.is_empty() && s.undo_said.as_ref().is_some_and(|u| u.contains("Contour in Setup 2")), "{:?}", s.undo_said);
+        let said = undo_after_reload(true);
+        assert!(said.contains("picks of them, but not the old model") && said.contains("Replace with the old file"), "{said}");
+        assert_eq!(undo_after_reload(false), "Undo puts the old drawing back");
+    }
 
     /// Switching a job from any machine to any other and back loses nothing: a lathe's toolpaths, a wire's
     /// settings, each cutting head's settings and the milling toolpaths are all as they were left.

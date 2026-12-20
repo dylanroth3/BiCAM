@@ -848,6 +848,56 @@ through before running one: the changes of station above all.
 - [ ] **On the machine (when you are ready):** cut one in scrap or wax first, and try it in the vise: does it
   rest on the jaw tops and the angled faces, with a gap under it?
 
+## 0q. Changing the model and picking outlines, put right (new 2026-12-19)
+
+Checked by automated tests of the engine and of the window; not clicked
+through by hand.
+
+- [ ] **File units and Undo:** open `samples/cube.step` and click
+      **Properties**: the line under **File units** says Drawing: 25.4 x 25.4
+      mm. Set File units to **inch**: it says 645.2 x 645.2, and the model in
+      the view is as big as its outline. **Undo** at the top of the Toolpaths
+      panel: 25.4 x 25.4 again, the model with it. Set **inch** again: 645.2,
+      and the model is still as big as its outline, not 25 times bigger.
+- [ ] **A face changed on one part:** open `samples/two_offsets.nc` and click
+      the G55 setup (in **Placement**, Part says **Its own, of several**).
+      Turn on **Pick faces on the model** in a toolpath's Geometry tab, set
+      the list beside it to **deletes it** and click the top of that part:
+      its top goes, and the G54 part is as it was. **Undo model change**
+      brings it back.
+- [ ] **Whole model keeps the picks:** in the same job, with G55 picked,
+      **Add setup** (it comes bottom up, with that part alone). Add a
+      Contour and click that part's outline in the view, so the Contour is
+      not Automatic. In **Placement**, click **Whole model**: the Contour is
+      still on that part's outline, not on the other part's.
+- [ ] **A face picked with another side up:** open `samples/cube.step`,
+      **Add setup** (bottom up) and add a Contour. Turn on **Pick faces on
+      the model** and click the face on top: the status line says "Picked a
+      face: 1 of the outlines traced for this side", and the Contour has the
+      cube's outline. Back in Setup 1, Draw lists no more outlines than
+      before. In Setup 2 again, turn the view and click the sloped face: a
+      note says its edge is not one of this setup's outlines, and the
+      Contour keeps what it had.
+- [ ] **Draw with another side up:** in that Setup 2, open **Draw**: it says
+      the setup has another side of the model up, and has no tools. A click
+      in the view picks an outline, as it does with Draw shut. Click Setup
+      1: Draw has its tools again.
+- [ ] **A setup's own lines:** open `samples/plate.dxf`. In **Dovetail prep**
+      set 6 mm **Under the part**, choose a 45 degree dovetail cutter (see
+      section 0p) and press **Add the prep setup**. In that setup, add a
+      Contour and click one of the dovetail's lines in the view. In Draw,
+      add a Rectangle: the Contour is still on the dovetail's line. Draw's
+      Outlines list has the drawing's outlines only, not the dovetail's
+      lines.
+- [ ] **What Reload says:** copy `samples/cube.step` to another folder and
+      open the copy. Open it in a text editor as well, add an empty line at
+      the end and save it: within a few seconds the Toolpaths panel says the
+      file has changed since it was read. Hold the pointer over **Reload** in
+      that note: the tip says Undo puts back the drawing's outlines and the
+      toolpaths' picks of them, but not the old model, and to use Replace
+      with the old file for that. The same with a copy of
+      `samples/plate.dxf`: the tip says Undo puts the old drawing back.
+
 ## 0o. Tools from Fusion 360 and from a spreadsheet (new 2026-12-17)
 
 - [ ] **A Fusion 360 library:** in Fusion's tool library, Export a library (.json or .tools). In BiCAM: Machine,

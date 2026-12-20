@@ -341,6 +341,15 @@ impl Mesh {
         }
         Some((lo, hi))
     }
+
+    /// Make it `k` times the size, about the origin.
+    pub fn scale(&mut self, k: f64) {
+        for t in &mut self.tris {
+            for p in t.iter_mut() {
+                *p = [(p[0] as f64 * k) as f32, (p[1] as f64 * k) as f32, (p[2] as f64 * k) as f32];
+            }
+        }
+    }
 }
 
 /// What tidying a model up found and did.

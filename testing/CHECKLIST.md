@@ -926,6 +926,19 @@ through by hand.
       **Placement** press **Click a face or feature** and click a top corner
       of the cube: the zero is on it. In **Properties** set File units to
       **inch**: the zero is still on that corner of the bigger cube.
+- [ ] **Face marks:** open `samples/cube.step`, add a Contour, turn on
+      **Pick faces on the model** and click the top face: its edge is
+      marked. In **Properties** set File units to **inch**: the marks are
+      gone, not left at the small cube's size. Pick the face again and
+      click **Add setup**: gone again.
+- [ ] **Rounds corner and a setup's own line:** in the `samples/plate.dxf`
+      job with the Dovetail prep setup (above), open **Draw**, set Mouse to
+      **Rounds corner** and click one of the dovetail's lines: Draw says the
+      line is the setup's own, and no corner of the plate is rounded.
+- [ ] **Mirror about the middle:** open `samples/plate.dxf`. In
+      **Placement** set X0 Y0 to the part's centre and turn the part 90
+      degrees. In **Draw** choose a hole in the Outlines list and press
+      **Mirror left-right**: the hole stays where it is.
 
 ## 0o. Tools from Fusion 360 and from a spreadsheet (new 2026-12-17)
 

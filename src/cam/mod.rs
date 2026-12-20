@@ -2936,6 +2936,13 @@ impl Job {
         self.place();
     }
 
+    /// The middle of an outline of the drawing as it was drawn, which a change to the drawing turns, scales or
+    /// mirrors it about (see `draw`): not the middle of the outline as placed, which is somewhere else once the
+    /// part is turned, turned over or its zero moved.
+    pub fn drawn_middle(&self, index: usize) -> [f64; 2] {
+        self.source.as_ref().unwrap_or(&self.geometry).chain_box(index).map_or([0.0, 0.0], |(lo, size)| [lo[0] + size[0] / 2.0, lo[1] + size[1] / 2.0])
+    }
+
     /// Change the drawing the job is made from, as it was drawn, and place the part again. Outlines the change
     /// adds go after the drawing's own, and so in front of the lines of a setup's own (`lines`), which come after
     /// however many outlines the drawing has: a toolpath given one of those lines by hand is moved along with it.
@@ -9477,6 +9484,27 @@ mod setup_tests {
         let (mut j, on_line) = plate_and_own_line();
         j.set_scale(2.0);
         assert!(on_line(&j) && j.lines[0].pts == [[0.0, -20.0], [160.0, -20.0]], "{:?} {:?}", j.ops[0].chains, j.lines[0].pts);
+    }
+
+    /// An outline mirrored about its own middle stays where it is, however the part is placed: the middle is the
+    /// outline's as drawn, where the change is made. Until 2026-12-20 the Draw window took the middle of the outline
+    /// as placed, and with the part turned and its zero moved the outline went somewhere else.
+    #[test]
+    fn an_outline_is_changed_about_its_middle_as_drawn_however_the_part_is_placed() {
+        let mut j = plate();
+        j.draw(|g| {
+            g.add_rect([100.0, 20.0], [20.0, 10.0], 0.0);
+        });
+        j.placement.turn = 90.0;
+        j.placement.origin = OriginXY::PartCentre;
+        j.place();
+        let k = j.drawing_len() - 1;
+        let placed = |j: &Job| j.geometry.chain_box(k).map(|(lo, size)| [lo[0] + size[0] / 2.0, lo[1] + size[1] / 2.0]).unwrap();
+        let (mid, was) = (j.drawn_middle(k), placed(&j));
+        assert!((mid[0] - was[0]).hypot(mid[1] - was[1]) > 10.0, "{mid:?} {was:?}");
+        j.draw(|g| g.transform_chain(k, |q| [2.0 * mid[0] - q[0], q[1]], 1.0, true));
+        let now = placed(&j);
+        assert!((now[0] - was[0]).hypot(now[1] - was[1]) < 1e-9, "{was:?} {now:?}");
     }
 
     /// A plate drawn, with a line of the setup's own after it, given by hand to the first of two toolpaths; the

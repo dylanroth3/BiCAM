@@ -309,8 +309,15 @@ pub struct Preview {
     /// The handle being dragged.
     clamp_grab: Option<(usize, u8)>,
     /// How the CAM job has placed the part: where it stands is this matrix times where it was drawn, plus
-    /// this shift. The 3D view looks at the part as it was drawn, so that a change to the setup's zero or
-    /// its axes moves the axes over a part that stays still, and not the part under axes that stay still.
+    /// this shift. The 3D view looks at the setup as it stands on the machine, Z up and the tool above the
+    /// part: a setup that brings another side of the part up shows it turned over. It goes round with the
+    /// part as the setup turns it about the vertical (`view_turn`), and what it looks at stays the same place
+    /// on the part as the part is placed afresh, so that a turn about Z or a change to the setup's zero moves
+    /// the axes over a part that stays still, and not the part under axes that stay still. It is the same view
+    /// with the solid shown as without. (Before 2026-12-19 the view was held to the part as it was drawn every
+    /// way round while the solid was not shown, and a setup cut from the bottom came up with its vise above it
+    /// and its tool underneath; and with the solid shown it was square to the axes, so that showing the solid
+    /// swung the view round on a setup turned about Z)
     pub scene: Option<([[f64; 3]; 3], [f64; 3])>,
     scene_seen: Option<([[f64; 3]; 3], [f64; 3])>,
     /// Only edges are wanted: pointing near the end of one does not take its corner.
@@ -580,8 +587,7 @@ fn compare_color(d: f32, tol: f32) -> [f32; 3] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_solid_smooth(painter: &egui::Painter, st: &Stock, project: impl Fn(V3) -> Pos2, w: V3, dark: bool, smooth: f32, tint: bool, compare: Option<(&[f32], f32)>) {
-    const LIGHT: [f32; 3] = [-0.37, -0.48, 0.80];
+fn draw_solid_smooth(painter: &egui::Painter, st: &Stock, project: impl Fn(V3) -> Pos2, w: V3, dark: bool, light: [f32; 3], smooth: f32, tint: bool, compare: Option<(&[f32], f32)>) {
     let uncut: [f32; 3] = if dark { [112.0, 126.0, 146.0] } else { [150.0, 164.0, 184.0] };
     let fresh: [f32; 3] = [214.0, 219.0, 226.0];
     let crash: [f32; 3] = [228.0, 62.0, 52.0];
@@ -634,7 +640,7 @@ fn draw_solid_smooth(painter: &egui::Painter, st: &Stock, project: impl Fn(V3) -
             let gx = (hs[j * nx + ir] - hs[j * nx + il]) / ((ir - il).max(1) as f32 * cell);
             let gy = (hs[jr * nx + i] - hs[jl * nx + i]) / ((jr - jl).max(1) as f32 * cell);
             let len = (gx * gx + gy * gy + 1.0).sqrt();
-            let lit = 0.42 + 0.58 * ((-gx * LIGHT[0] - gy * LIGHT[1] + LIGHT[2]) / len).max(0.0);
+            let lit = 0.42 + 0.58 * ((-gx * light[0] - gy * light[1] + light[2]) / len).max(0.0);
             let (c, r) = (cut[k].clamp(0.0, 1.0), red[k].clamp(0.0, 1.0));
             // a spot softened into a wall takes the colour of the cut beside it
             let mut by = st.by[k];
@@ -686,7 +692,7 @@ fn draw_solid_smooth(painter: &egui::Painter, st: &Stock, project: impl Fn(V3) -
     // the two sides of the block that face the viewer
     let bottom = st.bottom;
     let wall = [fresh[0] * 0.86, fresh[1] * 0.86, fresh[2] * 0.88];
-    let lit_side = |n: [f32; 2]| 0.42 + 0.58 * (n[0] * LIGHT[0] + n[1] * LIGHT[1]).max(0.0);
+    let lit_side = |n: [f32; 2]| 0.42 + 0.58 * (n[0] * light[0] + n[1] * light[1]).max(0.0);
     let xy = |i: usize, j: usize| [st.origin[0] + (i as f64 + 0.5) * st.cell, st.origin[1] + (j as f64 + 0.5) * st.cell];
     if w[0].abs() > 1e-6 {
         let i = if near_x { nx - 1 } else { 0 };
@@ -760,13 +766,12 @@ fn shade(c: [f32; 3], k: f32) -> Color32 {
 
 /// Paint the stock as a shaded height field. Cells are drawn far to near
 /// (painter's algorithm), which is exact for a height field seen from above.
-/// `w` points from the scene towards the viewer.
-fn draw_solid(painter: &egui::Painter, st: &Stock, project: impl Fn(V3) -> Pos2, w: V3, dark: bool, tint: bool) {
-    const LIGHT: [f32; 3] = [-0.37, -0.48, 0.80];
+/// `w` points from the scene towards the viewer, and `light` to where the light comes from.
+fn draw_solid(painter: &egui::Painter, st: &Stock, project: impl Fn(V3) -> Pos2, w: V3, dark: bool, light: [f32; 3], tint: bool) {
     let uncut: [f32; 3] = if dark { [112.0, 126.0, 146.0] } else { [150.0, 164.0, 184.0] };
     let fresh: [f32; 3] = [214.0, 219.0, 226.0];
     let crash: [f32; 3] = [228.0, 62.0, 52.0];
-    let lit = |n: [f32; 3]| 0.42 + 0.58 * (n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]).max(0.0);
+    let lit = |n: [f32; 3]| 0.42 + 0.58 * (n[0] * light[0] + n[1] * light[1] + n[2] * light[2]).max(0.0);
     let (nx, ny, cell) = (st.nx, st.ny, st.cell);
     let (ox, oy) = (st.origin[0], st.origin[1]);
     let bottom = st.bottom as f32;
@@ -971,8 +976,8 @@ fn draw_head_leaning(painter: &egui::Painter, project: impl Fn(V3) -> Pos2, tip:
 
 /// Draw a rotating tool to scale: cutting end, shank and holder, as a shaded
 /// solid standing on `tip` and pointing along the unit vector `axis`.
-fn draw_tool(painter: &egui::Painter, project: impl Fn(V3) -> Pos2, w: V3, tip: V3, axis: V3, shape: ToolShape, body: &ToolBody) {
-    const LIGHT: [f32; 3] = [-0.37, -0.48, 0.80];
+#[allow(clippy::too_many_arguments)]
+fn draw_tool(painter: &egui::Painter, project: impl Fn(V3) -> Pos2, w: V3, light: [f32; 3], tip: V3, axis: V3, shape: ToolShape, body: &ToolBody) {
     const FLUTE: [f32; 3] = [226.0, 190.0, 88.0];
     const SHANK: [f32; 3] = [182.0, 186.0, 194.0];
     const HOLDER: [f32; 3] = [98.0, 102.0, 112.0];
@@ -1046,7 +1051,7 @@ fn draw_tool(painter: &egui::Painter, project: impl Fn(V3) -> Pos2, w: V3, tip: 
                 continue;
             }
             let depth = (a0[0] + b1[0]) * w[0] + (a0[1] + b1[1]) * w[1] + (a0[2] + b1[2]) * w[2];
-            let lit = 0.45 + 0.55 * (n[0] as f32 * LIGHT[0] + n[1] as f32 * LIGHT[1] + n[2] as f32 * LIGHT[2]).max(0.0);
+            let lit = 0.45 + 0.55 * (n[0] as f32 * light[0] + n[1] as f32 * light[1] + n[2] as f32 * light[2]).max(0.0);
             faces.push((depth, [project(a0), project(a1), project(b1), project(b0)], shade(base, lit)));
         }
     }
@@ -1148,7 +1153,7 @@ fn draw_lathe_tool(painter: &egui::Painter, project: impl Fn(V3) -> Pos2, view: 
     let edge = Stroke::new(1.0_f32, Color32::from_rgb(60, 62, 70));
     if form == LatheTool::Axial {
         // round, on its own axis, which is the spindle's: drawn as the solid it is, from whichever side it is seen
-        draw_tool(painter, &project, view, tip, [toward, 0.0, 0.0], shape, body);
+        draw_tool(painter, &project, view, model_light(0.0), tip, [toward, 0.0, 0.0], shape, body);
         return;
     }
     if form.along_the_spindle() {
@@ -1167,7 +1172,7 @@ fn draw_lathe_tool(painter: &egui::Painter, project: impl Fn(V3) -> Pos2, view: 
         let length = (dia * 5.0).clamp(25.0, 120.0);
         let round = ToolBody { flute_len: 0.5, shank_dia: dia, stickout: length, holder_dia: dia + 16.0, holder_len: 28.0, ..ToolBody::guess(ToolShape::new(dia, ToolKind::Flat)) };
         let start = [tip[0] + front * toward, tip[1] + out[1] * centre, tip[2] + out[2] * centre];
-        draw_tool(painter, &project, view, start, [toward, 0.0, 0.0], ToolShape::new(dia, ToolKind::Flat), &round);
+        draw_tool(painter, &project, view, model_light(0.0), start, [toward, 0.0, 0.0], ToolShape::new(dia, ToolKind::Flat), &round);
         let size = (dia * 0.45).clamp(2.0, 9.0);
         let points = match form {
             LatheTool::BarBlade => {
@@ -1341,8 +1346,8 @@ fn draw_lathe(painter: &egui::Painter, st: &LatheStock, project: impl Fn(V3) -> 
 /// is an exact back-to-front order for a grid of cubes in a parallel view.
 /// Each visible face is shaded by the direction of the surface around it
 /// rather than its own axis, so curved shapes do not look faceted.
-fn draw_voxels(painter: &egui::Painter, vx: &VoxelStock, project: impl Fn(V3) -> Pos2, w: V3, dark: bool, smooth: f32, tint: bool) {
-    const LIGHT: [f32; 3] = [-0.37, -0.48, 0.80];
+#[allow(clippy::too_many_arguments)]
+fn draw_voxels(painter: &egui::Painter, vx: &VoxelStock, project: impl Fn(V3) -> Pos2, w: V3, dark: bool, light: [f32; 3], smooth: f32, tint: bool) {
     let uncut: [f32; 3] = if dark { [112.0, 126.0, 146.0] } else { [150.0, 164.0, 184.0] };
     let fresh: [f32; 3] = [214.0, 219.0, 226.0];
     let [nx, ny, nz] = vx.n;
@@ -1452,7 +1457,7 @@ fn draw_voxels(painter: &egui::Painter, vx: &VoxelStock, project: impl Fn(V3) ->
                         if len < 1e-3 {
                             0.8
                         } else {
-                            0.42 + 0.58 * ((gx * LIGHT[0] + gy * LIGHT[1] + gz * LIGHT[2]) / len).max(0.0)
+                            0.42 + 0.58 * ((gx * light[0] + gy * light[1] + gz * light[2]) / len).max(0.0)
                         }
                     });
                     // the colour of cut metal here: that of the tool that took the cell
@@ -1495,11 +1500,37 @@ fn draw_voxels(painter: &egui::Painter, vx: &VoxelStock, project: impl Fn(V3) ->
     painter.add(Shape::mesh(mesh));
 }
 
+/// Where the light comes from on a model, the fixtures, the solid cut from the stock and the tool: up and to the
+/// left, towards the viewer of the usual view. (A lathe's solid keeps a light of its own, the same: no setup turns
+/// the view there)
+const MODEL_LIGHT: [f64; 3] = [-0.37, -0.48, 0.80];
+
+/// The light in a view turned about the vertical by `turn` radians to stay on the part (see
+/// `Preview::view_turn`): it goes round with the view, so that the part keeps its shading as a setup turns it
+/// about Z, with the solid shown or not, and it stays above, so that a part turned over is lit from above as it
+/// lies.
+fn model_light(turn: f64) -> [f32; 3] {
+    let ((sin, cos), l) = (turn.sin_cos(), MODEL_LIGHT);
+    [(cos * l[0] - sin * l[1]) as f32, (sin * l[0] + cos * l[1]) as f32, l[2] as f32]
+}
+
+/// How far a setup has turned the part about the vertical, in radians, counter-clockwise seen from above: its
+/// Turned, read from how the part stands, `m` times where it was drawn. A line across the part as drawn that
+/// still lies flat says it by where it points now: the part's own Y, or its X where its Y stands upright, as
+/// it does with the front or the back of the part up. (`cam::Job::place` turns the part about the vertical
+/// after bringing its side up, and each side is brought up about X or about Y, which leaves that line flat)
+fn turned_about_z(m: &[[f64; 3]; 3]) -> f64 {
+    let (x, y) = ([m[0][0], m[1][0]], [m[0][1], m[1][1]]);
+    if y[0].hypot(y[1]) > 0.5 {
+        (-y[0]).atan2(y[1])
+    } else {
+        x[1].atan2(x[0])
+    }
+}
+
 /// Paint a triangle model as a shaded solid: faces turned away are left out,
 /// the rest are drawn far to near. `w` points from the scene towards the viewer.
-fn draw_model(painter: &egui::Painter, model: &bicam::cam::mesh::Mesh, project: impl Fn(V3) -> Pos2, w: V3, dark: bool, turned: Option<[[f64; 3]; 3]>, tint: Option<[f32; 3]>) {
-    // the light stays where it is over the part as it was drawn, however the setup has turned it since
-    let light = { let l = [-0.37f64, -0.48, 0.80]; match turned { Some(m) => [0, 1, 2].map(|k| (m[k][0] * l[0] + m[k][1] * l[1] + m[k][2] * l[2]) as f32), None => [l[0] as f32, l[1] as f32, l[2] as f32] } };
+fn draw_model(painter: &egui::Painter, model: &bicam::cam::mesh::Mesh, project: impl Fn(V3) -> Pos2, w: V3, dark: bool, light: [f32; 3], tint: Option<[f32; 3]>) {
     // (the part in its grey; anything else, such as a fixture, in the colour it is given)
     let base: [f32; 3] = tint.unwrap_or(if dark { [203.0, 208.0, 217.0] } else { [176.0, 183.0, 196.0] });
     let wf = [w[0] as f32, w[1] as f32, w[2] as f32];
@@ -1895,23 +1926,29 @@ impl Preview {
             ViewMode::Front => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
             ViewMode::Side => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
             ViewMode::Iso => {
-                let (sy, cy) = self.yaw.sin_cos();
+                // the setup is looked at as it stands on the machine, Z up and the tool above it, whichever side
+                // of the part it has up; and the view goes round with the part as the setup turns it about the
+                // vertical: see `scene`. (The solid kept as a height field can be looked at no other way up, and
+                // any way round; and two setups cut from the bottom do not come up one the right way up and the
+                // other with its vise and tool underneath)
+                let (sy, cy) = (self.yaw + self.view_turn()).sin_cos();
                 let (se, ce) = self.elev.sin_cos();
-                let (r, u) = ([cy, sy, 0.0], [-sy * se, cy * se, ce]);
-                // the view is held to the part as it was drawn, not to the axes: see `scene`.
-                // (not with the solid shown: the cut stock is looked at as it stands on the machine, Z up and the
-                // tool above it. Kept as a height field it can be looked at no other way; and kept as a true solid,
-                // for a tool that cuts under an overhang, it is shown the same, so that two setups cut from the
-                // bottom do not come up one the right way up and the other with its vise and tool underneath)
-                match self.scene.filter(|_| !self.solid) {
-                    Some((m, _)) => {
-                        let turn = |v: V3| [0, 1, 2].map(|k| m[k][0] * v[0] + m[k][1] * v[1] + m[k][2] * v[2]);
-                        (turn(r), turn(u))
-                    }
-                    None => (r, u),
-                }
+                ([cy, sy, 0.0], [-sy * se, cy * se, ce])
             }
         }
+    }
+
+    /// How far the 3D view is turned about the vertical, in radians, to stay on the part as the setup turns it
+    /// about Z: the part stays still on the screen, and the axes are what is seen to move. With the solid shown
+    /// as without, so that showing it leaves the view where it is.
+    fn view_turn(&self) -> f64 {
+        self.scene.map_or(0.0, |s| turned_about_z(&s.0))
+    }
+
+    /// Where the light comes from on all that is drawn, in the view as it is: see `model_light`. (The views from
+    /// above, the front and the side look along the axes, and the light stays over them)
+    fn light(&self) -> [f32; 3] {
+        model_light(if self.mode == ViewMode::Iso { self.view_turn() } else { 0.0 })
     }
 
     fn fit(&mut self, bounds: Option<(V3, V3)>, rect: Rect) {
@@ -3421,6 +3458,8 @@ impl Preview {
         }
 
         let (r, u) = self.basis();
+        // (one light on all that is drawn: the model, the fixtures, the cut solid and the tool)
+        let light = self.light();
         let (target, zoom, center) = (self.target, self.zoom, rect.center());
         let project = move |p: V3| -> Pos2 {
             let d = [p[0] - target[0], p[1] - target[1], p[2] - target[2]];
@@ -3513,7 +3552,7 @@ impl Preview {
                 [r[1] * u[2] - r[2] * u[1], r[2] * u[0] - r[0] * u[2], r[0] * u[1] - r[1] * u[0]]
             };
             for (_, _, shape, _) in &self.fixtures {
-                draw_model(&painter, shape, &project, wv, dark, self.scene.filter(|_| self.mode == ViewMode::Iso).map(|s| s.0), Some(if dark { [226.0, 150.0, 70.0] } else { [214.0, 138.0, 58.0] }));
+                draw_model(&painter, shape, &project, wv, dark, light, Some(if dark { [226.0, 150.0, 70.0] } else { [214.0, 138.0, 58.0] }));
             }
         }
 
@@ -3524,7 +3563,7 @@ impl Preview {
                 [r[1] * u[2] - r[2] * u[1], r[2] * u[0] - r[0] * u[2], r[0] * u[1] - r[1] * u[0]]
             };
             if self.model_style < 2 {
-                draw_model(&painter, model, &project, wv, dark, self.scene.filter(|_| self.mode == ViewMode::Iso).map(|s| s.0), None);
+                draw_model(&painter, model, &project, wv, dark, light, None);
             }
             if let (Some(edges), true) = (&self.model_edges, self.model_style > 0) {
                 let wf = [wv[0] as f32, wv[1] as f32, wv[2] as f32];
@@ -3630,7 +3669,7 @@ impl Preview {
                         r[2] * u[0] - r[0] * u[2],
                         r[0] * u[1] - r[1] * u[0],
                     ];
-                    draw_voxels(&painter, vx, project, w, dark, self.smooth, self.tool_colors);
+                    draw_voxels(&painter, vx, project, w, dark, light, self.smooth, self.tool_colors);
                     let mut note = format!("Removed {:.1} cm3", vx.removed_volume() / 1000.0);
                     if !caught_up {
                         note.push_str("   cutting...");
@@ -3726,9 +3765,9 @@ impl Preview {
                         compared = Some((dev, [left, deep, if all > 0 { right as f32 / all as f32 * 100.0 } else { 0.0 }]));
                     }
                     if self.smooth > 0.02 || compared.is_some() {
-                        draw_solid_smooth(&painter, st, project, w, dark, self.smooth.max(0.03), self.tool_colors && compared.is_none(), compared.as_ref().map(|c| (c.0.as_slice(), self.compare_tol)));
+                        draw_solid_smooth(&painter, st, project, w, dark, light, self.smooth.max(0.03), self.tool_colors && compared.is_none(), compared.as_ref().map(|c| (c.0.as_slice(), self.compare_tol)));
                     } else {
-                        draw_solid(&painter, st, project, w, dark, self.tool_colors);
+                        draw_solid(&painter, st, project, w, dark, light, self.tool_colors);
                     }
                     compare_stats = compared.map(|c| c.1);
                     let mut note = format!("Removed {:.1} cm3", st.removed_volume() / 1000.0);
@@ -4117,7 +4156,7 @@ impl Preview {
                 self.lathe_drawn = Some((form, toward));
                 draw_lathe_tool(&painter, project, view, p, ax, shape, &body, form, toward, bore);
             } else {
-                draw_tool(&painter, project, view, p, ax, shape, &body);
+                draw_tool(&painter, project, view, light, p, ax, shape, &body);
                 // the machine's head above it, where the tool stands upright
                 if let (Some(head), true, true) = (&self.head, self.show_machine, ax[2] > 0.9999 && sg.mode != MODE_LIVE_AXIAL) {
                     if let Some(wrong) = draw_head(&painter, project, p, head, sg.tool, dark) {
@@ -4518,7 +4557,9 @@ impl Preview {
                         (1, false) => (0.0, 0.0),
                         (_, true) => (0.0, FRAC_PI_2),
                         (_, false) => (0.0, -FRAC_PI_2),
-                    });
+                    })
+                    // (along the axis as it is shown: the view is turned by this much more, to stay on the part)
+                    .map(|(yaw, elev)| (yaw - self.view_turn(), elev));
                 }
             }
             if !centre_drawn {
@@ -4709,7 +4750,8 @@ impl Preview {
                 let (_, name, (yaw, elev)) = FACES[k];
                 if hit.on_hover_text(format!("Look at the part from the {}", name.to_lowercase())).clicked() {
                     self.mode = ViewMode::Iso;
-                    self.yaw = yaw;
+                    // (at the face as it is shown: the view is turned by this much more, to stay on the part)
+                    self.yaw = yaw - self.view_turn();
                     self.elev = elev;
                     self.auto_fit = true;
                     self.fit_pending = true;
@@ -4761,6 +4803,78 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
+    /// The 3D view shows a setup as it stands on the machine, Z up, whichever side of the part the setup has up,
+    /// and goes round with the part as the setup turns it about the vertical: a turn about Z leaves every place
+    /// on the part where it was on the screen, and the light on it where it was, and it is the axes that move.
+    /// The view is the same with the solid shown. Before 2026-12-19 the view was held to the part as it was
+    /// drawn every way round while the solid was not shown, and a setup cut from the bottom came up with its
+    /// vise above it and its tool underneath; and with the solid shown it was square to the axes, so that
+    /// showing the solid swung the view round on a setup turned about Z.
+    #[test]
+    fn the_3d_view_keeps_z_up_and_goes_round_with_the_part_about_the_vertical() {
+        use super::{dot, model_light, Preview, ViewMode, V3};
+        use bicam::cam::{Job, Up};
+        let cube = bicam::cam::step::load(include_str!("../samples/cube.step")).unwrap().mesh;
+        let mut job = Job { geometry: bicam::cam::mesh::geometry(cube), ..Default::default() };
+        job.place();
+        let mut p = Preview::default();
+        assert!(p.mode == ViewMode::Iso && p.scene.is_none());
+        let plain = |yaw: f64, elev: f64| -> (V3, V3) {
+            let ((sy, cy), (se, ce)) = (yaw.sin_cos(), elev.sin_cos());
+            ([cy, sy, 0.0], [-sy * se, cy * se, ce])
+        };
+        let near = |a: (V3, V3), b: (V3, V3)| (0..3).all(|k| (a.0[k] - b.0[k]).abs() < 1e-9 && (a.1[k] - b.1[k]).abs() < 1e-9);
+        assert!(near(p.basis(), plain(p.yaw, p.elev)));
+        // where a place on the part as drawn is on the screen, from what the view looks at; and how a face of
+        // the part as drawn that looks along `n` is lit
+        let on_screen = |p: &Preview, q: V3| {
+            let (m, _) = p.scene.unwrap();
+            let at = [0, 1, 2].map(|k| dot(m[k], q));
+            let (r, u) = p.basis();
+            (dot(at, r), dot(at, u))
+        };
+        let lit = |p: &Preview, n: V3| {
+            let (m, _) = p.scene.unwrap();
+            let l = p.light();
+            dot([0, 1, 2].map(|k| dot(m[k], n)), [l[0] as f64, l[1] as f64, l[2] as f64])
+        };
+        let places: [V3; 3] = [[10.0, 0.0, 0.0], [0.0, 7.0, 3.0], [-4.0, 5.0, 12.0]];
+        for up in Up::ALL {
+            let mut unturned: Option<(Vec<(f64, f64)>, Vec<f64>)> = None;
+            for turn in [0.0f64, 90.0, 37.5, 180.0, 270.0] {
+                job.placement.up = up;
+                job.placement.turn = turn;
+                job.place();
+                p.scene = job.placed_full;
+                assert!(p.scene.is_some());
+                p.solid = false;
+                let (r, u) = p.basis();
+                // Z is up: across the screen is level, and up the screen is upwards
+                assert!(r[2].abs() < 1e-12 && u[2] > 0.3, "{up:?} turned {turn}: {r:?} {u:?}");
+                // and the view has gone round with the part
+                assert!(near((r, u), plain(p.yaw + turn.to_radians(), p.elev)), "{up:?} turned {turn}: {r:?} {u:?}");
+                // every place on the part, and the light on it, is where it was with no turn
+                let now = (places.iter().map(|q| on_screen(&p, *q)).collect::<Vec<_>>(), places.iter().map(|n| lit(&p, *n)).collect::<Vec<_>>());
+                assert!(p.light()[2] > 0.7, "the light is above: {:?}", p.light());
+                match &unturned {
+                    None => unturned = Some(now),
+                    Some(was) => {
+                        assert!(was.0.iter().zip(&now.0).all(|(a, b)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6), "{up:?} turned {turn}: {:?} {:?}", was.0, now.0);
+                        assert!(was.1.iter().zip(&now.1).all(|(a, b)| (a - b).abs() < 1e-5), "{up:?} turned {turn}: {:?} {:?}", was.1, now.1);
+                    }
+                }
+                // with the solid shown the view and the light are the same: showing it does not swing the view
+                let light = p.light();
+                p.solid = true;
+                assert!(near(p.basis(), (r, u)) && p.light() == light, "{up:?} turned {turn}, solid");
+            }
+        }
+        // the views along the axes keep the light over the axes
+        p.solid = false;
+        p.mode = ViewMode::Top;
+        assert_eq!(p.light(), model_light(0.0));
+    }
+
     /// A lathe's tool is drawn by what it is: a drill on the centre line, a boring bar along the spindle with
     /// its insert turned outwards, a turning tool from the side. Every one of them used to be drawn as a
     /// turning tool standing up from the part.

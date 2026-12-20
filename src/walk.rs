@@ -2512,9 +2512,10 @@ mod tests {
 
     /// Played through, the dovetail's solid is the one that is shown without playing it: the approach the program
     /// begins with, made from nowhere known, is not cut into it on the way. Before 2026-12-18 playing the prep
-    /// setup left a groove across the dovetail's face from the zero to where the first tool begins. And with the
-    /// solid shown the setup is looked at as it stands on the machine, Z up, as one cut with plain tools is:
-    /// before then it came up with its vise and its tool underneath.
+    /// setup left a groove across the dovetail's face from the zero to where the first tool begins. And the setup
+    /// is looked at as it stands on the machine, Z up, as one cut with plain tools is, with the solid shown or not:
+    /// before then the solid came up with its vise and its tool underneath, and before 2026-12-19 so did the
+    /// setup with the solid not shown.
     #[test]
     fn the_dovetail_s_solid_is_the_same_played_or_not() {
         use bicam::cam::dovetail::{self, Dovetail};
@@ -2534,8 +2535,8 @@ mod tests {
         });
         stage.settle().unwrap();
         assert_eq!(stage.app.walk_job().map(|j| (j.setup_name.clone(), j.ops.len())), Some(("Dovetail prep".to_string(), 3)));
-        // (held to the part as it was drawn until the solid is shown: the setup is cut from the bottom)
-        assert_eq!(stage.app.walk_view_up().map(|u| u[2] < 0.0), Some(true));
+        // (the setup is cut from the bottom, and is looked at Z up before the solid is shown as after)
+        assert_eq!(stage.app.walk_view_up().map(|u| u[2] > 0.0), Some(true), "the setup is shown upside down");
         stage.app.walk_show_solid();
         // (the solid is cut a little each frame, for as long as a frame may take: so until it is no longer changing,
         // however slowly this machine gets there with the other tests running beside this one)

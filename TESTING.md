@@ -345,8 +345,14 @@ Check these by hand:
       Top. About Z +90 changes Turned. On a flat drawing the X and Y
       quarter turns are greyed and 180 turns it over.
 - [ ] In the 3D view the model does not move or change shade when the
-      zero is picked, the axes are turned, or the setup is changed: only
-      the zero mark, the grid and the axis ball move.
+      zero is picked, the axes are turned about Z, or Turned is changed:
+      only the zero mark, the grid, the vise and the axis ball move.
+- [ ] Turn the axes about X or Y, change Side up, or click a setup with
+      another side up: the model turns over on the screen, so that the
+      side being cut is on top, with Z pointing up and the tool above it.
+      That is so with **Solid** off as well as on.
+- [ ] On a setup with Turned at 30, press **Solid** and press it again:
+      the view does not swing round.
 - [ ] On `samples/cube.step`, give a Contour of the first setup an outline
       by clicking it, then **Add setup** (it comes bottom up) and give a
       Contour there an outline too. Click the first setup, then the second:

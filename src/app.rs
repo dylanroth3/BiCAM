@@ -10414,7 +10414,8 @@ impl App {
                     if (state.job.stock, state.job.placement) != before {
                         state.replace = true;
                     }
-                    // (the view stays on the part through all of these: the axes are what is seen to move)
+                    // (the view stays on the part through all of these, turning over with it where another side comes
+                    // up, and is not fitted again: see `Preview::scene`)
                     let refit_was = state.refit;
                     let mut same_part = true;
                     match act {

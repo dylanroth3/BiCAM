@@ -2013,6 +2013,38 @@ mod tests {
         assert_eq!(drawn(&stage), 2, "turned over, they draw nothing");
     }
 
+    /// With the solid shown, a job with no toolpaths yet shows the stock it is cut from, whole: nothing has been
+    /// taken off it. So it does in a setup with another side of the model up and turned about Z, where this was
+    /// met. Before 2026-12-20 the solid was drawn only where the program had a move to cut it with: showing it on
+    /// such a job took the model away and put nothing in its place.
+    #[test]
+    fn the_solid_of_a_job_with_no_toolpaths_is_its_stock_whole() {
+        let cube = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples").join("cube.step");
+        let (mut stage, _) = started(Layout::Cam, &cube);
+        assert_eq!(stage.app.walk_job().map(|j| j.ops.len()), Some(0));
+        assert_eq!(stage.app.walk_solid(), None, "no solid before it is shown");
+        let whole = |stage: &mut Stage| {
+            for _ in 0..6 {
+                stage.frame(Vec::new()).unwrap();
+            }
+            stage.app.walk_solid()
+        };
+        stage.app.walk_show_solid();
+        let solid = whole(&mut stage);
+        assert!(solid.is_some_and(|s| s.0 == 0 && s.1 == 0 && s.2.abs() < 1e-9), "top up: {solid:?}");
+        // (a setup added, which comes bottom up, and turned 30 degrees)
+        stage.app.walk_change_job(|j| {
+            j.add_setup();
+            j.placement.turn = 30.0;
+            j.place();
+        });
+        stage.settle().unwrap();
+        assert_eq!(stage.app.walk_job().map(|j| (j.placement.up, j.ops.len())), Some((bicam::cam::Up::Bottom, 0)));
+        let solid = whole(&mut stage);
+        assert!(solid.is_some_and(|s| s.0 == 0 && s.1 == 0 && s.2.abs() < 1e-9), "bottom up and turned: {solid:?}");
+        assert_eq!(stage.app.walk_view_up().map(|u| u[2] > 0.0), Some(true));
+    }
+
     /// Templates > Find features adds no toolpaths in a setup with another side of the 3D model up: with its window
     /// left open from a setup with the top up, Add toolpaths is off there and a line says why, and back with the
     /// top up it adds them, on the drawing's outlines. Before 2026-12-19 it added them on the turned-over setup,

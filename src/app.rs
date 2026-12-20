@@ -11250,7 +11250,7 @@ impl App {
                     if op.kind == OpKind::Contour && op.side != Side::On {
                         param_label(ui, "Lead arcs");
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut op.lead).range(0.0..=100.0).speed(0.1).max_decimals(2).suffix(" mm")).on_hover_text("Come onto a closed outline, and leave it, on a quarter circle of this radius from off the part, so the tool does not dwell on the finished wall. 0 for none. Where there is no room the radius is made smaller, or the lead left out with a note");
+                            ui.add(egui::DragValue::new(&mut op.lead).range(0.0..=100.0).speed(0.1).max_decimals(2).suffix(" mm")).on_hover_text("Come onto a closed outline, and leave it, on a quarter circle of this radius from off the part, so the tool does not dwell on the finished wall. 0 for none. Where there is no room the radius is made smaller, or the lead left out with a note. Round the outside of a part the arcs are put where the tool comes down off the stock, when there is such a place");
                             if op.lead <= 0.0 {
                                 ui.weak("none");
                             }

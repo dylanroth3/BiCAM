@@ -3686,8 +3686,11 @@ impl Preview {
                 }
             } else if segs.iter().any(|s| s.kind == MoveKind::Extrude) {
                 solid_note = Some(("Solid view shows material removal; it does not apply to 3D-printing programs".into(), false));
-            } else if !segs.is_empty() {
-                // nothing playing: show the finished part
+            } else if !segs.is_empty() || self.stock_box.is_some() {
+                // nothing playing: show the finished part. (And with nothing to cut yet, a job with no toolpaths
+                // say, the stock the job is cut from, whole: until 2026-12-20 the solid was drawn only where there
+                // was a move to cut it with, and showing it on such a job took the model away and put nothing in
+                // its place)
                 let desired = if sim_active { sim_idx } else { segs.len() };
                 let caught_up = self.update_stock(a, rev, desired);
                 let unsure = self.unsure_until(segs);
@@ -3770,7 +3773,7 @@ impl Preview {
                         draw_solid(&painter, st, project, w, dark, light, self.tool_colors);
                     }
                     compare_stats = compared.map(|c| c.1);
-                    let mut note = format!("Removed {:.1} cm3", st.removed_volume() / 1000.0);
+                    let mut note = if segs.is_empty() { "Nothing is cut yet: this is the stock as it starts".to_string() } else { format!("Removed {:.1} cm3", st.removed_volume() / 1000.0) };
                     if !caught_up {
                         note.push_str("   cutting...");
                         ui.ctx().request_repaint();

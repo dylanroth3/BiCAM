@@ -3997,6 +3997,80 @@ pub struct Lead {
     pub to: [f64; 2],
 }
 
+/// Where beside the stock a tool may come down: off the stock, and clear of whatever holds it. A job says
+/// this of each of its toolpaths (see `plan_oriented`), for choosing where a contour round the outside of a
+/// part begins: its lead-in had better come down in the open than in stock that is still there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Open {
+    /// The stock's footprint: its box, and for a round bar standing upright its middle and radius.
+    pub stock: ([f64; 2], [f64; 2]),
+    pub bar: Option<([f64; 2], f64)>,
+    /// The tool's radius.
+    pub r: f64,
+    /// Where the middle of the tool may not be at all: each holding device the toolpath goes deep enough to
+    /// meet, grown by the tool and by how far tools are to stay away, with everything behind it; and what
+    /// the stock sits on, where the tool at its lowest would be in it.
+    pub held: Vec<([f64; 2], [f64; 2])>,
+}
+
+impl Open {
+    /// What `job` knows of where the tool of `op` may come down. `None` when it does not know where its stock is.
+    pub fn of(job: &Job, op: &Op) -> Option<Open> {
+        let stock = job.stock_box.map(|(lo, hi)| ([lo[0], lo[1]], [hi[0], hi[1]])).or(job.geometry.stock_xy)?;
+        let r = (op.diameter / 2.0).max(0.01);
+        let (lowest, keep) = (job.top - op.depth.max(0.0), job.hold_clear.max(0.0));
+        let grow = r + keep + 0.05;
+        const FAR: f64 = 1e9;
+        let held = job
+            .clamps
+            .iter()
+            .filter_map(|c| {
+                let (lo, hi) = c.span(job.top);
+                if c.fixture {
+                    // what the stock sits on is under the cut, not beside it: in the way only of a tool that would go into it
+                    return (lowest < hi[2] - 1e-6).then(|| ([lo[0] - r, lo[1] - r], [hi[0] + r, hi[1] + r]));
+                }
+                if lowest >= hi[2] + keep {
+                    return None;
+                }
+                let (mut a, mut b) = ([lo[0] - grow, lo[1] - grow], [hi[0] + grow, hi[1] + grow]);
+                // Behind a clamp, off the stock, is where its heel and its stud stand, and behind a jaw the rest
+                // of the vise. The job knows nothing of either: so nothing out that way is open, however far.
+                for k in 0..2 {
+                    if lo[k] <= stock.0[k] + 1e-6 {
+                        a[k] = -FAR;
+                    }
+                    if hi[k] >= stock.1[k] - 1e-6 {
+                        b[k] = FAR;
+                    }
+                }
+                Some((a, b))
+            })
+            .collect();
+        Some(Open { stock, bar: job.round_stock(), r, held })
+    }
+
+    /// Whether a holding device, or what is behind one, is in the way of the middle of the tool at `q`.
+    pub fn held_at(&self, q: [f64; 2]) -> bool {
+        self.held.iter().any(|(lo, hi)| q[0] > lo[0] && q[0] < hi[0] && q[1] > lo[1] && q[1] < hi[1])
+    }
+
+    /// How far the edge of the tool is from the stock with its middle at `q`, seen from above: nothing or more
+    /// when the whole tool is off the stock, less than nothing when some of it is over the stock.
+    pub fn gap(&self, q: [f64; 2]) -> f64 {
+        let off = match self.bar {
+            Some((c, radius)) => (q[0] - c[0]).hypot(q[1] - c[1]) - radius,
+            None => {
+                let (lo, hi) = self.stock;
+                let (dx, dy) = ((lo[0] - q[0]).max(q[0] - hi[0]), (lo[1] - q[1]).max(q[1] - hi[1]));
+                if dx <= 0.0 && dy <= 0.0 { dx.max(dy) } else { dx.max(0.0).hypot(dy.max(0.0)) }
+            }
+        };
+        off - self.r
+    }
+}
+
+
 /// One move of a path once curves have been found in it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Move {
@@ -4064,6 +4138,252 @@ pub fn fit_arcs(pts: &[[f64; 2]], tol: f64) -> Vec<Move> {
 }
 
 const RESOLUTION: usize = 420;
+
+/// The longest straight of a closed path: the point it begins at.
+fn longest_straight(path: &Path2) -> usize {
+    let n = path.pts.len();
+    (0..n)
+        .max_by(|a, b| {
+            let l = |k: usize| (path.pts[(k + 1) % n][0] - path.pts[k][0]).hypot(path.pts[(k + 1) % n][1] - path.pts[k][1]);
+            l(*a).total_cmp(&l(*b))
+        })
+        .unwrap_or(0)
+}
+
+/// A place on a closed path, `t` of the way along the stretch that begins at its point `seg`: where it is,
+/// and the way the path heads there.
+fn place_on(path: &Path2, seg: usize, t: f64) -> ([f64; 2], [f64; 2]) {
+    let n = path.pts.len();
+    let (a, b) = (path.pts[seg % n], path.pts[(seg + 1) % n]);
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+    // (the middle is worked out as it always was, to the last figure: programs made before this could be
+    // begun anywhere else come out the same)
+    let at = if t == 0.5 { [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0] } else { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] };
+    (at, [(b[0] - a[0]) / len, (b[1] - a[1]) / len])
+}
+
+/// A closed path begun at such a place: the place first, then the path's own points round to it again.
+fn begin_at(path: &mut Path2, seg: usize, t: f64) {
+    let n = path.pts.len();
+    let mut pts = vec![place_on(path, seg, t).0];
+    pts.extend((1..=n).map(|k| path.pts[(seg + k) % n]));
+    path.pts = pts;
+}
+
+/// How far the middle of a tool is from the outlines a path goes round, as nearly as can be told: from the
+/// map of distances where that settles it, and from the outlines themselves where a place is too near to
+/// call or lies out beyond the map. The map alone is good only to a cell or so (a quarter of a millimetre on
+/// a part 100 mm across), which on the wall of a part is a mark: and a lead is just what comes that near,
+/// most of all one put where the tool comes down off the stock, since the place chosen is often the last one
+/// before the lead would touch some other corner of the part.
+struct Off<'a> {
+    field: &'a Field,
+    chains: &'a [&'a Chain],
+    /// How far out from the outlines the map was made to reach.
+    reach: f64,
+    /// Which side of the outlines the tool belongs on.
+    outside: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a place has been measured against the outlines themselves (`Off::dist`), which is the
+    /// slow way: for a test of what looking round a job for somewhere to come down costs.
+    static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Off<'_> {
+    /// How far `q` is from the nearest of the outlines, whichever side of it.
+    fn dist(&self, q: [f64; 2]) -> f64 {
+        #[cfg(test)]
+        MEASURED.with(|m| m.set(m.get() + 1));
+        self.chains
+            .iter()
+            .flat_map(|c| {
+                let n = c.pts.len();
+                (0..if c.closed { n } else { n.saturating_sub(1) }).map(move |i| seg_dist2(q, c.pts[i], c.pts[(i + 1) % n]))
+            })
+            .fold(f64::MAX, f64::min)
+            .sqrt()
+    }
+
+    /// Whether `q` is inside the outlines: even-odd, as the map has it.
+    fn inside(&self, q: [f64; 2]) -> bool {
+        let mut crossings = 0;
+        for c in self.chains.iter().filter(|c| c.closed) {
+            let n = c.pts.len();
+            for i in 0..n {
+                let (a, b) = (c.pts[i], c.pts[(i + 1) % n]);
+                if (a[1] > q[1]) != (b[1] > q[1]) && a[0] + (q[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) < q[0] {
+                    crossings += 1;
+                }
+            }
+        }
+        crossings % 2 == 1
+    }
+
+    /// Whether the middle of the tool at `q` is on its own side of the outlines and `want` or more from
+    /// them: to 0.02 mm, which is as near as a path itself is drawn.
+    fn clear(&self, q: [f64; 2], want: f64) -> bool {
+        const DRAWN: f64 = 0.02;
+        let d = self.field.at(q);
+        // the map holds the distance at the grid point nearest `q`: within 0.71 of a cell of the distance at `q`
+        let unsure = 0.75 * self.field.cell;
+        let own = if self.outside { d } else { -d };
+        if d > 1e8 {
+            // out beyond the map: outside every outline, and as far from them as the map reaches at the least
+            if !self.outside {
+                return false;
+            }
+            if self.reach + 2.5 * self.field.cell >= want {
+                return true;
+            }
+        } else if own >= want + unsure {
+            return true;
+        } else if own < want - unsure - DRAWN || (own < unsure && self.inside(q) == self.outside) {
+            return false;
+        }
+        self.dist(q) >= want - DRAWN
+    }
+
+    /// The same all the way along a straight move, looked at every 0.15 mm.
+    fn clear_along(&self, a: [f64; 2], b: [f64; 2], want: f64) -> bool {
+        let n = (((b[0] - a[0]).hypot(b[1] - a[1]) / 0.15).ceil() as usize).clamp(1, 4000);
+        (0..=n).all(|k| self.clear([a[0] + (b[0] - a[0]) * k as f64 / n as f64, a[1] + (b[1] - a[1]) * k as f64 / n as f64], want))
+    }
+}
+
+/// The radii lead arcs are tried at: as big as asked for, else half, else a quarter.
+fn lead_radii(asked: f64) -> [f64; 3] {
+    [asked, asked / 2.0, asked / 4.0]
+}
+
+/// Lead arcs of `radius` at `start` on a closed path, where it heads `dir`: a quarter circle either side, on
+/// the side away from the part. (The path goes clockwise round the outside and the other way inside: either
+/// way, off the part is to the left.)
+fn arcs_at(start: [f64; 2], dir: [f64; 2], radius: f64) -> Lead {
+    let left = [-dir[1], dir[0]];
+    let centre = [start[0] + left[0] * radius, start[1] + left[1] * radius];
+    Lead { from: [centre[0] - dir[0] * radius, centre[1] - dir[1] * radius], centre, to: [centre[0] + dir[0] * radius, centre[1] + dir[1] * radius] }
+}
+
+/// The way onto a closed path at `start`, where it heads `dir`, and off it again: as big as asked for if
+/// there is room, else half, else a quarter; with how many times it had to be halved. `None` when there is
+/// not room even for that. `off` is how far from the outlines the path was drawn.
+fn lead_arcs(start: [f64; 2], dir: [f64; 2], asked: f64, near: &Off, off: f64) -> Option<(Lead, usize)> {
+    let (field, outside) = (near.field, near.outside);
+    let left = [-dir[1], dir[0]];
+    // The tool is to come no nearer the part along its lead than the path itself is where the two meet (a path
+    // is drawn from the map of distances, and is only as true as that).
+    let want = off.min(near.dist(start));
+    lead_radii(asked).into_iter().enumerate().find_map(|(halved, radius)| {
+        let lead = arcs_at(start, dir, radius);
+        let Lead { from, centre, to } = lead;
+        let round = |t: f64| [centre[0] + radius * (t.cos() * dir[0] - t.sin() * left[0]), centre[1] + radius * (t.cos() * dir[1] - t.sin() * left[1])];
+        // The far half of the circle the two arcs are half of, from where the tool comes down round to where it
+        // lifts off: room is wanted there as it always was, by the map of distances.
+        let far = (0..=16).all(|k| {
+            let d = field.at(round(std::f64::consts::PI * (1.0 + k as f64 / 16.0)));
+            if outside { d >= off - field.cell } else { -d >= off - field.cell }
+        });
+        // Where the tool goes is looked at closely: along the near half, by way of the start, and straight back
+        // across from where it lifts off to where it comes down, at depth, from one pass to the next. (Until
+        // 2026-12-20 only the far half was looked at: arcs begun just short of an inside corner had both their
+        // ends clear of the part and could cut into it between them.)
+        let steps = ((std::f64::consts::PI * radius / 0.15).ceil() as usize).clamp(16, 1000);
+        (far && (0..=steps).all(|k| near.clear(round(std::f64::consts::PI * k as f64 / steps as f64), want)) && near.clear_along(to, from, want)).then_some((lead, halved))
+    })
+}
+
+/// Where a closed path round the outside of a part had better begin, for its tool to come down in the
+/// open: a place where the whole tool is off the stock at both ends of its lead (failing that, where it
+/// comes down), as far off it as can be, and nowhere near what holds the stock. `usual` is where the path
+/// would begin otherwise (see `place_on`). `shapes` says every lead that might be made at a place, given the
+/// way the path heads there, before any is looked at for room: where the tool comes down, where it lifts
+/// off, and how many times smaller than was asked. `lead_at` makes the lead there, saying which of those it
+/// came to; it is told whether the place is some other than the usual one. `None` when the usual place is
+/// as good as any: so a job whose stock is close round its part, or stands well off it all round, is cut
+/// just as it was before stock was looked at.
+fn begin_in_the_open<E: Copy>(
+    path: &Path2,
+    usual: (usize, f64),
+    open: &Open,
+    shapes: &dyn Fn([f64; 2], [f64; 2]) -> Vec<([f64; 2], [f64; 2], usize)>,
+    lead_at: &dyn Fn([f64; 2], [f64; 2], bool) -> Option<(E, [f64; 2], [f64; 2], usize)>,
+) -> Option<(usize, f64, E)> {
+    // a hundredth of a millimetre of the tool over the stock's edge is none
+    const TOUCH: f64 = 0.01;
+    type Key = (u8, std::cmp::Reverse<usize>, i64);
+    let n = path.pts.len();
+    // How good a place is: with the tool off the stock at both ends of the lead, or only where it comes down,
+    // or neither; then the lead as big as was asked rather than smaller; then how far off the stock, to the
+    // nearest tenth of a millimetre. No place at all where a holding device is in the way: at either end,
+    // where the path begins, or between the two ends, which the tool crosses at depth from one pass to the next.
+    let rate = |from: [f64; 2], to: [f64; 2], start: [f64; 2], smaller: usize| -> Option<Key> {
+        if open.held_at(start) || (0..=8).any(|k| open.held_at([from[0] + (to[0] - from[0]) * k as f64 / 8.0, from[1] + (to[1] - from[1]) * k as f64 / 8.0])) {
+            return None;
+        }
+        let (down, up) = (open.gap(from), open.gap(to));
+        let (class, room) = if down >= -TOUCH && up >= -TOUCH { (2u8, down.min(up)) } else if down >= -TOUCH { (1, down) } else { (0, down) };
+        Some((class, std::cmp::Reverse(smaller), (room * 10.0).round() as i64))
+    };
+    // (with no room for a lead where the path usually begins, that is said, as it always was)
+    let (at, dir) = place_on(path, usual.0, usual.1);
+    let (_, from, to, smaller) = lead_at(at, dir, false)?;
+    let was = rate(from, to, at, smaller);
+    if was.is_some_and(|w| w.0 == 2) {
+        return None;
+    }
+    // better than the usual place, that is: and still in the stock only if the usual place is where something holds it
+    let worth = |key: Key| Some(key) > was && (key.0 >= 1 || was.is_none());
+    let lens: Vec<f64> = (0..n).map(|k| (path.pts[(k + 1) % n][0] - path.pts[k][0]).hypot(path.pts[(k + 1) % n][1] - path.pts[k][1])).collect();
+    let around: f64 = lens.iter().sum();
+    // how far round the path each of its points is
+    let mut gone = Vec::with_capacity(n);
+    let mut so_far = 0.0;
+    for len in &lens {
+        gone.push(so_far);
+        so_far += len;
+    }
+    let usual_at = gone[usual.0 % n] + lens[usual.0 % n] * usual.1;
+    // the places tried: along a straight a step apart, none nearer its ends than half a millimetre; on a
+    // shorter stretch (one of the chords a curve is made of) its middle. A path of thousands of chords is
+    // tried at every few of them.
+    let step = (around / 1500.0).max(0.2);
+    let every = n / 3000 + 1;
+    let mut best: Option<(Key, f64, usize, f64, E)> = None;
+    for seg in (0..n).step_by(every) {
+        let len = lens[seg];
+        if len < 1e-6 {
+            continue;
+        }
+        let edge = (len / 2.0).min(0.5);
+        let count = ((len - 2.0 * edge) / step).ceil() as usize;
+        for k in 0..=count {
+            let along = if count == 0 { len / 2.0 } else { edge + (len - 2.0 * edge) * k as f64 / count as f64 };
+            let t = if count == 0 { 0.5 } else { along / len };
+            let (at, dir) = place_on(path, seg, t);
+            // (of places as good as each other, the one nearest where the path would have begun)
+            let far = (gone[seg] + along - usual_at).abs();
+            let far = far.min(around - far);
+            let wins = |key: Key, best: &Option<(Key, f64, usize, f64, E)>| worth(key) && best.as_ref().is_none_or(|b| key > b.0 || (key == b.0 && far < b.1));
+            // The best this place could come to, whichever of its leads there turns out to be room for. Whether
+            // there is room is the slow thing to find out, and is not found out for a place that could not be
+            // chosen anyway: in a job with stock standing well off its part all round, that is every place.
+            let Some(hope) = shapes(at, dir).into_iter().filter_map(|(from, to, smaller)| rate(from, to, at, smaller)).max() else { continue };
+            if !wins(hope, &best) {
+                continue;
+            }
+            let Some((lead, from, to, smaller)) = lead_at(at, dir, true) else { continue };
+            let Some(key) = rate(from, to, at, smaller) else { continue };
+            if wins(key, &best) {
+                best = Some((key, far, seg, t, lead));
+            }
+        }
+    }
+    best.map(|(_, _, seg, t, lead)| (seg, t, lead))
+}
+
 
 fn oriented(mut c: Chain, ccw: bool) -> Path2 {
     if (c.area() > 0.0) != ccw {
@@ -6441,7 +6761,8 @@ pub fn plan_oriented(op: &Op, job: &Job, left: Option<&crate::stock::Stock>) -> 
         }
         return p;
     }
-    let mut p = plan_with(op, &job.geometry, left);
+    let open = Open::of(job, op);
+    let mut p = plan_for(op, &job.geometry, left, open.as_ref());
     // ---- swarf cutting: a wall that leans, cut with the side of a tool leaned to match ------
     if op.kind == OpKind::Contour && op.draft > 0.01 && job.rotary == RotaryAxes::Five && op.side != Side::On && op.chamfer <= 1e-6 && !p.paths.is_empty() {
         let lean = op.draft.clamp(0.0, 45.0).to_radians();
@@ -6693,7 +7014,14 @@ fn add_dogbones(p: &mut Plan, op: &Op, g: &Geometry) {
 }
 
 pub fn plan_with(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Plan {
-    let p = plan_whole(op, g, left);
+    plan_for(op, g, left, None)
+}
+
+/// Plan a toolpath for a job that knows where a tool may come down beside its stock (`open`): a contour
+/// round the outside of a part then begins where its lead-in comes down in the open, if there is such a
+/// place and it would not have begun there anyway.
+pub fn plan_for(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>, open: Option<&Open>) -> Plan {
+    let p = plan_whole(op, g, left, open);
     let moves = moves_in(&p);
     if p.note.is_none() && moves > if op.kind.is_3d() { MOST_MOVES } else { MOST_FLAT } {
         return too_many(moves, if op.kind.is_3d() { "Step over, and Step down where it has one" } else { "Depth, Step down and Stepover" });
@@ -6739,8 +7067,8 @@ fn too_many(moves: usize, check: &str) -> Plan {
     Plan { note: Some(format!("About {about} moves in one toolpath is out of all reason: check {check}")), ..Default::default() }
 }
 
-fn plan_whole(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Plan {
-    let mut p = plan_single(op, g, left);
+fn plan_whole(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>, open: Option<&Open>) -> Plan {
+    let mut p = plan_single(op, g, left, open);
     if op.kind.is_3d() || p.note.is_some() {
         return p;
     }
@@ -6832,7 +7160,7 @@ fn plan_whole(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Plan
 }
 
 /// One copy of a toolpath, where it is drawn.
-fn plan_single(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Plan {
+fn plan_single(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>, open: Option<&Open>) -> Plan {
     let left = left.filter(|_| op.rest_stock);
     if op.kind == OpKind::Surface {
         return plan_surface(op, g, left);
@@ -6955,43 +7283,39 @@ fn plan_single(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Pla
                     return p;
                 };
                 let outside = op.side == Side::Outside;
+                // the control's compensation comes on along a straight move onto the path and goes off along
+                // another (further down): those take the place of lead arcs
+                let straight = op.comp != CutComp::Computed && !chamfer && op.tabs == 0;
+                // Where the job says a tool may come down. Only for a path round the outside, and only as it is
+                // drawn: its mirror image, and each copy of it, lies somewhere else, where the same place on the
+                // outline need not be in the open.
+                let open = open.filter(|_| outside && !matches!(op.mirror, 1 | 2) && op.rep_x.clamp(1, 200) * op.rep_y.clamp(1, 200) * op.rep_round.clamp(1, 360) == 1);
                 // climb milling with a right-hand spindle: clockwise round the outside, the other way inside
                 for c in field.contours(if outside { off } else { -off }) {
                     let mut path = oriented(c, !outside);
                     let mut lead = None;
                     if op.lead > 1e-6 && path.closed && path.pts.len() > 2 {
+                        let near = Off { field: &field, chains: &chains, reach: off, outside };
+                        let arcs = |start: [f64; 2], dir: [f64; 2]| lead_arcs(start, dir, op.lead, &near, off);
                         // start in the middle of the longest straight, where the path does not turn
-                        let n = path.pts.len();
-                        let long = (0..n).max_by(|a, b| {
-                            let l = |k: usize| (path.pts[(k + 1) % n][0] - path.pts[k][0]).hypot(path.pts[(k + 1) % n][1] - path.pts[k][1]);
-                            l(*a).total_cmp(&l(*b))
-                        }).unwrap_or(0);
-                        let (a, b) = (path.pts[long], path.pts[(long + 1) % n]);
-                        let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
-                        let dir = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
-                        let start = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
-                        let mut pts = vec![start];
-                        pts.extend((1..=n).map(|k| path.pts[(long + k) % n]));
-                        path.pts = pts;
-                        // the path goes clockwise round the outside and the other way inside:
-                        // either way, off the part is to the left
-                        let left = [-dir[1], dir[0]];
-                        // as big as asked for if there is room, else half, else a quarter
-                        for radius in [op.lead, op.lead / 2.0, op.lead / 4.0] {
-                            let centre = [start[0] + left[0] * radius, start[1] + left[1] * radius];
-                            let (from, to) = ([centre[0] - dir[0] * radius, centre[1] - dir[1] * radius], [centre[0] + dir[0] * radius, centre[1] + dir[1] * radius]);
-                            // all the way round both arcs the tool keeps its distance from the part
-                            let clear = (0..=16).all(|k| {
-                                let t = std::f64::consts::PI * (1.0 + k as f64 / 16.0);
-                                let q = [centre[0] + radius * (t.cos() * dir[0] - t.sin() * left[0]), centre[1] + radius * (t.cos() * dir[1] - t.sin() * left[1])];
-                                let d = field.at(q);
-                                if outside { d >= off - field.cell } else { -d >= off - field.cell }
-                            });
-                            if clear {
-                                lead = Some(Lead { from, centre, to });
-                                break;
-                            }
-                        }
+                        let long = longest_straight(&path);
+                        // ... unless the tool would come down in the stock there, and somewhere round the outline it
+                        // would not. Until 2026-12-20 the stock was never looked at: a part turned in its stock, or
+                        // any part with a good deal more stock on one side than another, had its tool come straight
+                        // down into the thick of it at every pass.
+                        let better = open.filter(|_| !straight).and_then(|open| {
+                            begin_in_the_open(
+                                &path,
+                                (long, 0.5),
+                                open,
+                                &|start, dir| lead_radii(op.lead).into_iter().enumerate().map(|(smaller, radius)| (arcs_at(start, dir, radius).from, arcs_at(start, dir, radius).to, smaller)).collect(),
+                                &|start, dir, _| arcs(start, dir).map(|(l, smaller)| (l, l.from, l.to, smaller)),
+                            )
+                        });
+                        let (seg, t) = better.map_or((long, 0.5), |(seg, t, _)| (seg, t));
+                        let (start, dir) = place_on(&path, seg, t);
+                        begin_at(&mut path, seg, t);
+                        lead = better.map(|(_, _, l)| l).or_else(|| arcs(start, dir).map(|(l, _)| l));
                         if lead.is_none() {
                             p.warnings.push("No room for the lead arcs on one outline: the tool goes straight down there".into());
                         }
@@ -7008,6 +7332,9 @@ fn plan_single(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Pla
                     // ---- the control's cutter compensation: on along a straight move onto the path
                     // from off the part, off along another away from it -------------------------
                     let reach = op.lead.max(op.diameter).max(1.0);
+                    // how far the middle of the tool is from the outline once it is on the path, whoever allows for its radius
+                    let real = r + op.leave.max(0.0);
+                    let near = Off { field: &field, chains: &chains, reach: off, outside };
                     let mut leads = Vec::with_capacity(p.paths.len());
                     for path in p.paths.iter_mut() {
                         let n = path.pts.len();
@@ -7015,24 +7342,32 @@ fn plan_single(op: &Op, g: &Geometry, left: Option<&crate::stock::Stock>) -> Pla
                             leads.push(None);
                             continue;
                         }
-                        // begin in the middle of the longest straight, where the path does not turn
-                        let long = (0..n).max_by(|a, b| {
-                            let l = |k: usize| (path.pts[(k + 1) % n][0] - path.pts[k][0]).hypot(path.pts[(k + 1) % n][1] - path.pts[k][1]);
-                            l(*a).total_cmp(&l(*b))
-                        }).unwrap_or(0);
-                        let (a, b) = (path.pts[long], path.pts[(long + 1) % n]);
-                        let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
-                        let dir = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
-                        let start = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
-                        // (a path already begun in mid-straight for lead arcs begins there still)
-                        if (path.pts[0][0] - start[0]).hypot(path.pts[0][1] - start[1]) > 1e-9 {
-                            let mut pts = vec![start];
-                            pts.extend((1..=n).map(|k| path.pts[(long + k) % n]));
-                            path.pts = pts;
-                        }
                         // off the part is to the left, either way round: in from behind, out ahead
-                        let left = [-dir[1], dir[0]];
-                        leads.push(Some(([start[0] + (left[0] - dir[0]) * reach, start[1] + (left[1] - dir[1]) * reach], [start[0] + (left[0] + dir[0]) * reach, start[1] + (left[1] + dir[1]) * reach])));
+                        let ends = |start: [f64; 2], dir: [f64; 2]| {
+                            let left = [-dir[1], dir[0]];
+                            ([start[0] + (left[0] - dir[0]) * reach, start[1] + (left[1] - dir[1]) * reach], [start[0] + (left[0] + dir[0]) * reach, start[1] + (left[1] + dir[1]) * reach])
+                        };
+                        // begin in the middle of the longest straight, where the path does not turn
+                        let long = longest_straight(path);
+                        // ... unless the tool would come down in the stock there, and somewhere round the outline it would
+                        // not (see the lead arcs above). Anywhere else than the usual place, the tool is to keep off the part
+                        // all the way: along the move its radius comes to be allowed for on, along the one it stops being
+                        // on, and straight across from the end of that to the start of the first, which it goes at depth
+                        // from one pass to the next.
+                        let better = open.and_then(|open| {
+                            begin_in_the_open(path, (long, 0.5), open, &|start, dir| vec![(ends(start, dir).0, ends(start, dir).1, 0)], &|start, dir, other| {
+                                let (from, to) = ends(start, dir);
+                                let on = [start[0] - dir[1] * (real - off), start[1] + dir[0] * (real - off)];
+                                (!other || (near.clear_along(from, on, real) && near.clear_along(on, to, real) && near.clear_along(to, from, real))).then_some(((from, to), from, to, 0))
+                            })
+                        });
+                        let (seg, t) = better.map_or((long, 0.5), |(seg, t, _)| (seg, t));
+                        let (start, dir) = place_on(path, seg, t);
+                        // (a path already begun there for lead arcs begins there still)
+                        if (path.pts[0][0] - start[0]).hypot(path.pts[0][1] - start[1]) > 1e-9 {
+                            begin_at(path, seg, t);
+                        }
+                        leads.push(Some(ends(start, dir)));
                     }
                     p.comp_leads = leads;
                     // the straight moves take the place of lead arcs
@@ -12956,5 +13291,392 @@ mod more_toolpath_tests {
         // on a machine that cannot lean the tool it is an ordinary contour
         j.rotary = RotaryAxes::Four;
         assert!(plan_oriented(&op, &j, None).paths5.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    use crate::gcode::interp::MoveKind;
+
+    /// The cube sample turned 30 degrees in its stock: the stock is then a block square to the axes, 34.7 mm
+    /// across, that the cube touches with its four corners, with a corner piece of stock 11 mm deep against
+    /// the middle of each of its sides. The user's job of 2026-12-20.
+    fn turned_cube() -> Job {
+        let mut j = Job { geometry: mesh::geometry(step::load(include_str!("../../samples/cube.step")).unwrap().mesh), ..Default::default() };
+        j.stock = StockDef { side: 0.0, top: 1.0, bottom: 0.0, ..Default::default() };
+        j.placement.turn = 30.0;
+        j.place();
+        j
+    }
+
+    fn contour() -> Op {
+        Op { tool: 1, diameter: 6.0, depth: 26.0, step_down: 2.5, lead: 3.0, ..Op::new(OpKind::Contour) }
+    }
+
+    /// How far the edge of a 6 mm tool is from a job's stock, seen from above, with its middle at `q`.
+    fn gap(j: &Job, q: [f64; 2]) -> f64 {
+        let (lo, hi) = j.stock_box.unwrap();
+        let (dx, dy) = ((lo[0] - q[0]).max(q[0] - hi[0]), (lo[1] - q[1]).max(q[1] - hi[1]));
+        (if dx <= 0.0 && dy <= 0.0 { dx.max(dy) } else { dx.max(0.0).hypot(dy.max(0.0)) }) - 3.0
+    }
+
+    /// How near the middle of the tool comes to a job's outlines anywhere on a lead's two arcs.
+    fn nearest(j: &Job, l: &Lead, start: [f64; 2]) -> f64 {
+        let radius = (l.from[0] - l.centre[0]).hypot(l.from[1] - l.centre[1]);
+        let angle = |q: [f64; 2]| (q[1] - l.centre[1]).atan2(q[0] - l.centre[0]);
+        // counter-clockwise from where it comes down, by the start, to where it lifts off: half a turn
+        let (a, by) = (angle(l.from), angle(start));
+        assert!(((by - a).rem_euclid(std::f64::consts::TAU) - std::f64::consts::FRAC_PI_2).abs() < 0.05, "the start is not a quarter turn on from where the tool comes down");
+        (0..=200)
+            .map(|k| {
+                let t = a + std::f64::consts::PI * k as f64 / 200.0;
+                let q = [l.centre[0] + radius * t.cos(), l.centre[1] + radius * t.sin()];
+                j.geometry.chains.iter().flat_map(|c| (0..c.pts.len()).map(move |i| seg_dist2(q, c.pts[i], c.pts[(i + 1) % c.pts.len()]))).fold(f64::MAX, f64::min).sqrt()
+            })
+            .fold(f64::MAX, f64::min)
+    }
+
+    /// A contour round a part with a good deal more stock on some sides than others begins where its tool
+    /// comes down off the stock. Until 2026-12-20 it always began in the middle of its longest straight: on
+    /// the cube turned in its stock that is against the thick of a corner piece, and the tool came straight
+    /// down into it, almost the whole of it over the stock, at every one of its eleven passes.
+    #[test]
+    fn a_contour_begins_where_its_tool_comes_down_off_the_stock() {
+        let mut j = turned_cube();
+        let op = contour();
+        // as it was: by the drawing alone, the lead comes down 5.7 mm in over the stock's edge
+        let was = plan(&op, &j.geometry);
+        let usual = was.leads[0].unwrap();
+        assert!(gap(&j, usual.from) < -5.0 && gap(&j, usual.to) < -2.0, "{} {}", gap(&j, usual.from), gap(&j, usual.to));
+        // for the job, which knows where its stock is, it comes down and lifts off with the whole tool off it
+        let p = plan_oriented(&op, &j, None);
+        let l = p.leads[0].unwrap();
+        assert!(gap(&j, l.from) >= 2.0 && gap(&j, l.to) >= 2.0, "{} {}", gap(&j, l.from), gap(&j, l.to));
+        // the lead is as big as was asked for, and nowhere on it does the tool cut into the part
+        assert!(((l.from[0] - l.centre[0]).hypot(l.from[1] - l.centre[1]) - 3.0).abs() < 1e-9);
+        assert!(nearest(&j, &l, p.paths[0].pts[0]) > 3.0 - 0.05, "{}", nearest(&j, &l, p.paths[0].pts[0]));
+        // the path is the same path, begun somewhere else: as long, and of as many points
+        let round = |p: &Plan| { let q = &p.paths[0].pts; (0..q.len()).map(|i| (q[(i + 1) % q.len()][0] - q[i][0]).hypot(q[(i + 1) % q.len()][1] - q[i][1])).sum::<f64>() };
+        assert!(p.paths.len() == 1 && p.paths[0].pts.len() == was.paths[0].pts.len() && (round(&p) - round(&was)).abs() < 1e-6, "{} {}", round(&p), round(&was));
+        // and so in the program: every move straight down at feed is with the tool off the stock
+        j.ops = vec![op];
+        let posted = post(&j);
+        assert!(posted.notes.is_empty(), "{:?}", posted.notes);
+        let a = crate::gcode::analyze(&posted.text, &crate::gcode::interp::Options { dialect: crate::gcode::reference::Dialect::Fanuc, rapid_rate: 5000.0 });
+        let downs: Vec<_> = a.segments.iter().filter(|s| s.kind != MoveKind::Rapid && (s.from[0] - s.to[0]).abs() < 1e-9 && (s.from[1] - s.to[1]).abs() < 1e-9 && s.to[2] < s.from[2] - 1e-9).collect();
+        assert_eq!(downs.len(), 11);
+        for s in &downs {
+            assert!(gap(&j, [s.to[0], s.to[1]]) >= 2.0, "line {}: {:?} is {} from the stock", s.line + 1, s.to, gap(&j, [s.to[0], s.to[1]]));
+        }
+    }
+
+    /// A job whose stock is close round its part, or stands well off it all round, is cut just as it was:
+    /// the usual place is in the open already, or nowhere is. And so is a mirror image, or a toolpath
+    /// repeated, whose copies lie where the same place on the outline need not be open.
+    #[test]
+    fn a_contour_begins_where_it_always_did_when_nowhere_else_is_better() {
+        for side in [0.0, 2.0, 10.0] {
+            let mut j = Job { geometry: mesh::geometry(step::load(include_str!("../../samples/cube.step")).unwrap().mesh), ..Default::default() };
+            j.stock = StockDef { side, top: 1.0, bottom: 0.0, ..Default::default() };
+            j.place();
+            assert_eq!(plan_oriented(&contour(), &j, None), plan(&contour(), &j.geometry), "side {side}");
+        }
+        let j = turned_cube();
+        for op in [Op { mirror: 1, mirror_at: 17.0, ..contour() }, Op { rep_x: 2, rep_dx: 60.0, ..contour() }, Op { side: Side::On, ..contour() }, Op { lead: 0.0, ..contour() }] {
+            assert_eq!(plan_oriented(&op, &j, None), plan(&op, &j.geometry), "{} {} {:?} {}", op.mirror, op.rep_x, op.side, op.lead);
+        }
+    }
+
+    /// The straight moves the control's compensation comes on and goes off along are placed the same way.
+    #[test]
+    fn a_contour_compensated_by_the_control_comes_down_off_the_stock_too() {
+        let j = turned_cube();
+        for comp in [CutComp::Control, CutComp::Wear] {
+            let op = Op { comp, ..contour() };
+            let was = plan(&op, &j.geometry).comp_leads[0].unwrap();
+            assert!(gap(&j, was.0) < -1.0, "{comp:?}: {}", gap(&j, was.0));
+            let p = plan_oriented(&op, &j, None);
+            let (from, to) = p.comp_leads[0].unwrap();
+            assert!(p.leads[0].is_none() && gap(&j, from) >= 0.0 && gap(&j, to) >= 0.0, "{comp:?}: {} {}", gap(&j, from), gap(&j, to));
+            // the path begins where the two moves meet it, and nowhere along them is the tool nearer the part
+            // than it is on the path: 3 mm from the outline with the radius allowed for either way
+            let start = p.paths[0].pts[0];
+            let dir = { let q = p.paths[0].pts[1]; let len = (q[0] - start[0]).hypot(q[1] - start[1]); [(q[0] - start[0]) / len, (q[1] - start[1]) / len] };
+            let on = if comp == CutComp::Control { [start[0] - dir[1] * 3.0, start[1] + dir[0] * 3.0] } else { start };
+            for end in [from, to] {
+                for k in 0..=50 {
+                    let q = [end[0] + (on[0] - end[0]) * k as f64 / 50.0, end[1] + (on[1] - end[1]) * k as f64 / 50.0];
+                    let d = j.geometry.chains.iter().flat_map(|c| (0..c.pts.len()).map(move |i| seg_dist2(q, c.pts[i], c.pts[(i + 1) % c.pts.len()]))).fold(f64::MAX, f64::min).sqrt();
+                    assert!(d > 3.0 - 0.12, "{comp:?}: {d} at {q:?}");
+                }
+            }
+        }
+    }
+
+    /// Nothing is open where a clamp stands, or behind it, off the stock, where its heel and its stud are;
+    /// nor anywhere out past a vise's jaws. A jaw the cut does not go down to is in nobody's way.
+    #[test]
+    fn a_contour_does_not_begin_by_a_clamp_or_behind_a_jaw() {
+        let j = turned_cube();
+        let (lo, hi) = j.stock_box.unwrap();
+        let free = plan_oriented(&contour(), &j, None);
+        let (l, start) = (free.leads[0].unwrap(), free.paths[0].pts[0]);
+        // a strap on the stock where the path would begin, half of it out over the stock's edge
+        let mut strapped = j.clone();
+        strapped.clamps.push(Clamp { name: "strap".into(), at: [start[0] - 8.0, start[1] - 8.0], size: [16.0, 16.0], height: 20.0, drop: 0.0, ..Default::default() });
+        let open = Open::of(&strapped, &contour()).unwrap();
+        assert!(open.held_at(l.from) && open.held_at(l.to) && open.held_at(start));
+        // (and as far out behind it as you like)
+        let out = [start[0] - (lo[0] + hi[0]) / 2.0, start[1] - (lo[1] + hi[1]) / 2.0];
+        let behind = if out[0].abs() > out[1].abs() { [start[0] + 500.0 * out[0].signum(), start[1]] } else { [start[0], start[1] + 500.0 * out[1].signum()] };
+        assert!(open.held_at(behind), "{behind:?} {:?}", open.held);
+        let p = plan_oriented(&contour(), &strapped, None);
+        let (m, begun) = (p.leads[0].unwrap(), p.paths[0].pts[0]);
+        assert!(!open.held_at(m.from) && !open.held_at(m.to) && !open.held_at(begun));
+        assert!(gap(&j, m.from) >= 2.0 && gap(&j, m.to) >= 2.0 && (begun[0] - start[0]).hypot(begun[1] - start[1]) > 15.0, "{} {} {begun:?} {start:?}", gap(&j, m.from), gap(&j, m.to));
+        // a vise with its jaws along the two sides of the stock the path would begin beside one of: longer than the
+        // stock, their tops 5 mm down from the top of it
+        let (across, along) = if start[0] < lo[0] || start[0] > hi[0] { (0, 1) } else { (1, 0) };
+        let mut vised = j.clone();
+        for (name, far) in [("fixed jaw", false), ("moving jaw", true)] {
+            let (mut at, mut size) = ([0.0; 2], [0.0; 2]);
+            (at[across], size[across]) = (if far { hi[across] } else { lo[across] - 30.0 }, 30.0);
+            (at[along], size[along]) = (lo[along] - 20.0, hi[along] - lo[along] + 40.0);
+            vised.clamps.push(Clamp { name: name.into(), at, size, height: -5.0, drop: 20.0, ..Default::default() });
+        }
+        let jaws = Open::of(&vised, &contour()).unwrap();
+        assert!(jaws.held_at(l.from) && jaws.held_at(l.to), "the path would not have begun beside a jaw");
+        let p = plan_oriented(&contour(), &vised, None);
+        let v = p.leads[0].unwrap();
+        for q in [v.from, v.to] {
+            // off the stock past one of the sides no jaw is on, and between the jaws
+            assert!(gap(&j, q) >= 0.0 && (q[along] < lo[along] - 3.0 || q[along] > hi[along] + 3.0) && q[across] > lo[across] + 3.0 && q[across] < hi[across] - 3.0, "{q:?} in {lo:?} {hi:?}");
+        }
+        // a cut that stops above the jaws begins where it would with no vise at all: beside one of them
+        let shallow = Op { depth: 3.0, ..contour() };
+        let over = plan_oriented(&shallow, &vised, None);
+        assert_eq!(over, plan_oriented(&shallow, &j, None));
+        assert!((over.paths[0].pts[0][0] - start[0]).hypot(over.paths[0].pts[0][1] - start[1]) < 1e-9);
+    }
+
+    /// What a job says is open: off its stock, a block or a round bar, by the tool's radius.
+    #[test]
+    fn the_open_is_off_the_stock_by_the_whole_tool() {
+        let block = Open { stock: ([0.0, 0.0], [100.0, 60.0]), bar: None, r: 3.0, held: vec![] };
+        assert!((block.gap([110.0, 30.0]) - 7.0).abs() < 1e-9 && (block.gap([103.0, 30.0])).abs() < 1e-9 && (block.gap([50.0, 30.0]) + 33.0).abs() < 1e-9);
+        // (past a corner, the distance to the corner)
+        assert!((block.gap([103.0, 64.0]) - 2.0).abs() < 1e-9);
+        let bar = Open { bar: Some(([50.0, 30.0], 30.0)), ..block.clone() };
+        // (the corner of the bar's box is no part of the bar)
+        assert!((bar.gap([80.0, 60.0]) - (30.0 * 2f64.sqrt() - 30.0 - 3.0)).abs() < 1e-9 && bar.gap([80.0, 60.0]) > 0.0 && block.gap([80.0, 60.0]) < 0.0);
+    }
+
+    /// A square cut from a round bar begins by one of its corners, where the bar is thinnest about it: the
+    /// corner of the bar's box is no part of the bar. And where there is no place with the tool off the bar
+    /// at both ends of the lead, it begins where the tool comes down off it at least.
+    #[test]
+    fn a_square_in_a_round_bar_begins_by_a_corner() {
+        let cut = |side: f64| {
+            let mut j = Job { geometry: mesh::geometry(step::load(include_str!("../../samples/cube.step")).unwrap().mesh), ..Default::default() };
+            j.stock = StockDef { shape: StockShape::Round, side, top: 1.0, bottom: 0.0, ..Default::default() };
+            j.place();
+            let (c, radius) = j.round_stock().unwrap();
+            // how far the edge of the tool is from the bar
+            let gap = move |q: [f64; 2]| (q[0] - c[0]).hypot(q[1] - c[1]) - radius - 3.0;
+            let (was, p) = (plan(&contour(), &j.geometry).leads[0].unwrap(), plan_oriented(&contour(), &j, None).leads[0].unwrap());
+            (gap(was.from), gap(p.from), gap(p.to))
+        };
+        // (a bar is as big as goes round the corners of its part, and then by what is asked all round)
+        // a bar 36.9 mm across: against the middle of a side the tool would come down over it, by a corner it is well off it
+        let (was, down, up) = cut(0.5);
+        assert!(was < -2.0 && down > 2.0 && up > 2.0, "{was} {down} {up}");
+        // a bar 42.9 mm across: the tool can come down off it by a corner, and cannot lift off clear of it anywhere
+        let (was, down, up) = cut(3.5);
+        assert!(was < -5.0 && down >= -0.01 && up < -0.5, "{was} {down} {up}");
+        // a bar 55.9 mm across: nowhere is open, and it begins where it always did
+        let (was, down, _) = cut(10.0);
+        assert!(was < -10.0 && (down - was).abs() < 1e-9, "{was} {down}");
+    }
+
+    /// The lead arcs keep the tool off the part all the way along them, to a few hundredths of a millimetre:
+    /// they are measured against the outline itself. Before 2026-12-20 only the far half of their circle was
+    /// looked at, and that by the map of distances: arcs begun just past a shallow inside corner had both
+    /// their ends clear of the part and cut more than a millimetre into it between them.
+    #[test]
+    fn lead_arcs_do_not_cut_into_the_part_beside_an_inside_corner() {
+        // a block with a shallow V in its top edge
+        let part = Chain { pts: vec![[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [20.0, 22.0], [0.0, 30.0]], closed: true };
+        let field = Field::new(&[&part], 3.0, RESOLUTION).unwrap();
+        let path = oriented(field.contours(3.0).remove(0), false);
+        let n = path.pts.len();
+        // the point of the path in the V: its lowest above the middle of the block
+        let k = (0..n).filter(|k| (path.pts[*k][0] - 20.0).abs() < 1.0 && path.pts[*k][1] > 15.0).min_by(|a, b| path.pts[*a][1].total_cmp(&path.pts[*b][1])).unwrap();
+        let len = (path.pts[(k + 1) % n][0] - path.pts[k][0]).hypot(path.pts[(k + 1) % n][1] - path.pts[k][1]);
+        assert!(len > 10.0, "{len}");
+        let far = |q: [f64; 2]| (0..5).map(|i| seg_dist2(q, part.pts[i], part.pts[(i + 1) % 5])).fold(f64::MAX, f64::min).sqrt();
+        let near = Off { field: &field, chains: &[&part], reach: 3.0, outside: true };
+        // (the ends of arcs of the full 6 mm are clear of the part at a place, which is all that used to be asked)
+        let ends_clear = |start: [f64; 2], dir: [f64; 2]| far(arcs_at(start, dir, 6.0).from) > 3.0 && far(arcs_at(start, dir, 6.0).to) > 3.0;
+        // Half a millimetre past it there is no room for arcs at all: those of 6 mm cut 1.3 mm into the other
+        // side of the V, and the smallest that are tried, of 1.5 mm, still 0.07 mm.
+        let (start, dir) = place_on(&path, k, 0.5 / len);
+        assert!(ends_clear(start, dir));
+        assert_eq!(lead_arcs(start, dir, 6.0, &near, 3.0), None);
+        // Two millimetres past it arcs of 6 mm cut 0.3 mm into the other side, and those of 3 mm are clear.
+        let (start, dir) = place_on(&path, k, 2.0 / len);
+        assert!(ends_clear(start, dir));
+        let (l, halved) = lead_arcs(start, dir, 6.0, &near, 3.0).unwrap();
+        assert_eq!(halved, 1, "arcs of the full 6 mm cut into the part");
+        let radius = (l.from[0] - l.centre[0]).hypot(l.from[1] - l.centre[1]);
+        let a = (l.from[1] - l.centre[1]).atan2(l.from[0] - l.centre[0]);
+        for i in 0..=400 {
+            let t = a + std::f64::consts::PI * i as f64 / 400.0;
+            let q = [l.centre[0] + radius * t.cos(), l.centre[1] + radius * t.sin()];
+            assert!(far(q) > 3.0 - 0.03, "{} at {q:?} with arcs of {radius}", far(q));
+        }
+        // Every place along the two sides of the V, a quarter of a millimetre apart: whatever arcs are made
+        // there keep off the part, and so does the way straight back across between their ends.
+        for seg in [(k + n - 1) % n, k] {
+            let len = (path.pts[(seg + 1) % n][0] - path.pts[seg][0]).hypot(path.pts[(seg + 1) % n][1] - path.pts[seg][1]);
+            for step in 1..(len / 0.25) as usize {
+                let (start, dir) = place_on(&path, seg, step as f64 * 0.25 / len);
+                let Some((l, _)) = lead_arcs(start, dir, 6.0, &near, 3.0) else { continue };
+                let radius = (l.from[0] - l.centre[0]).hypot(l.from[1] - l.centre[1]);
+                let a = (l.from[1] - l.centre[1]).atan2(l.from[0] - l.centre[0]);
+                let round = (0..=400).map(|i| far([l.centre[0] + radius * (a + std::f64::consts::PI * i as f64 / 400.0).cos(), l.centre[1] + radius * (a + std::f64::consts::PI * i as f64 / 400.0).sin()])).fold(f64::MAX, f64::min);
+                let across = (0..=400).map(|i| far([l.to[0] + (l.from[0] - l.to[0]) * i as f64 / 400.0, l.to[1] + (l.from[1] - l.to[1]) * i as f64 / 400.0])).fold(f64::MAX, f64::min);
+                assert!(round > 3.0 - 0.03 && across > 3.0 - 0.03, "{round} {across} with arcs of {radius} at {start:?}");
+            }
+        }
+        // in the middle of a long straight, where a path begins if nothing else is said, they are as they were
+        let long = longest_straight(&path);
+        let (start, dir) = place_on(&path, long, 0.5);
+        assert_eq!(lead_arcs(start, dir, 6.0, &near, 3.0).unwrap().1, 0);
+        // and inside an outline, which a tool goes round the other way: in a hole 40 mm across there is room for
+        // arcs of 6 mm, and the tool on them keeps inside the hole and off its wall
+        let hole = Chain { pts: (0..180).map(|i| [20.0 * (i as f64 * 2.0).to_radians().cos(), 20.0 * (i as f64 * 2.0).to_radians().sin()]).collect(), closed: true };
+        let field = Field::new(&[&hole], 3.0, RESOLUTION).unwrap();
+        let path = oriented(field.contours(-3.0).remove(0), true);
+        let (start, dir) = place_on(&path, longest_straight(&path), 0.5);
+        let near = Off { field: &field, chains: &[&hole], reach: 3.0, outside: false };
+        let (l, halved) = lead_arcs(start, dir, 6.0, &near, 3.0).unwrap();
+        assert_eq!(halved, 0);
+        assert!(l.from[0].hypot(l.from[1]) < 17.0 && l.centre[0].hypot(l.centre[1]) < 17.0 && l.to[0].hypot(l.to[1]) < 17.0, "{l:?}");
+        // (arcs of 20 mm have no room in it: they are made smaller, as they always were)
+        assert!(lead_arcs(start, dir, 20.0, &near, 3.0).is_some_and(|(_, halved)| halved > 0));
+        // a tool on the wrong side of an outline is not clear of it, however far from it
+        assert!(near.clear([0.0, 0.0], 3.0) && !near.clear([25.0, 0.0], 3.0) && !near.clear([500.0, 0.0], 3.0));
+        // (nor however little is wanted, as for the point of a chamfer cutter: less than the map can tell apart)
+        let ring = |radius: f64| (0..360).map(move |a| [radius * (a as f64).to_radians().cos(), radius * (a as f64).to_radians().sin()]);
+        assert!(ring(20.03).all(|q| !near.clear(q, 0.04)) && ring(19.9).all(|q| near.clear(q, 0.04)));
+        let near = Off { outside: true, ..near };
+        assert!(!near.clear([0.0, 0.0], 3.0) && near.clear([25.0, 0.0], 3.0) && near.clear([500.0, 0.0], 3.0) && !near.clear([22.9, 0.0], 3.0) && near.clear([23.0, 0.0], 3.0));
+        assert!(ring(19.97).all(|q| !near.clear(q, 0.04)) && ring(20.1).all(|q| near.clear(q, 0.04)));
+    }
+
+    /// Between one pass and the next the tool goes straight back across at depth, from where it lifted off to
+    /// where it comes down. Nothing of the part is to stand in its way there: a boss in the middle of the
+    /// lead arcs' circle is clear of the arcs themselves, all the way round, and right in the way of that.
+    #[test]
+    fn lead_arcs_are_not_made_round_a_boss_the_tool_would_cross_between_them() {
+        let block = Chain { pts: vec![[0.0, 0.0], [60.0, 0.0], [60.0, 30.0], [0.0, 30.0]], closed: true };
+        // a boss 2 mm square, 15 mm off the middle of the block's top edge
+        let boss = Chain { pts: vec![[29.0, 44.0], [31.0, 44.0], [31.0, 46.0], [29.0, 46.0]], closed: true };
+        let field = Field::new(&[&block, &boss], 3.0, RESOLUTION).unwrap();
+        let near = Off { field: &field, chains: &[&block, &boss], reach: 3.0, outside: true };
+        // Arcs of 12 mm from the middle of the top edge have the boss in the middle of their circle: 10 mm and
+        // more from the tool all the way round, and under it as it goes back across. Arcs of 6 mm end on the
+        // boss. Arcs of 3 mm are clear of it.
+        let (start, dir) = ([30.0, 33.0], [1.0, 0.0]);
+        let round = arcs_at(start, dir, 12.0);
+        assert!((0..=64).all(|k| near.clear([round.centre[0] + 12.0 * (k as f64 * std::f64::consts::TAU / 64.0).cos(), round.centre[1] + 12.0 * (k as f64 * std::f64::consts::TAU / 64.0).sin()], 3.0)));
+        assert_eq!(lead_arcs(start, dir, 12.0, &near, 3.0).map(|(l, halved)| (l.centre, halved)), Some(([30.0, 36.0], 2)));
+        // with no boss there, they are as big as was asked
+        let field = Field::new(&[&block], 3.0, RESOLUTION).unwrap();
+        assert_eq!(lead_arcs(start, dir, 12.0, &Off { field: &field, chains: &[&block], reach: 3.0, outside: true }, 3.0).map(|(_, halved)| halved), Some(0));
+    }
+
+    /// A lead put where the tool comes down off the stock does not touch the part anywhere, by so much as
+    /// the map of distances is coarse (a fifth of a millimetre here). The place chosen is the nearest of
+    /// several as good, and that is often the last one before the lead would run into some other corner: here
+    /// an ear at the end of the block's top edge, which the lead-in of the nearest place passes over. Of a
+    /// path the control moves off the outline, the map says nothing at all out where the tool is, since it
+    /// reaches no further than the path.
+    #[test]
+    fn a_lead_put_somewhere_else_does_not_touch_another_corner_of_the_part() {
+        // A tall block with an ear at the left end of its top edge, and its bottom right corner cut off so that
+        // its left side is the longest straight: a path round it begins half way up that side. The stock is
+        // flush with the top of the ear and 20 mm thick on the other three sides: the only places in the open
+        // are along the top, and the nearest of them to where the path would begin is beside the ear.
+        let part = Chain { pts: vec![[0.0, 0.0], [50.0, 0.0], [60.0, 10.0], [60.0, 80.0], [6.0, 80.0], [3.0, 82.0], [0.0, 80.0]], closed: true };
+        let g = Geometry { chains: vec![part.clone()], ..Default::default() };
+        let bare = Open { stock: ([-20.0, -20.0], [80.0, 82.0]), bar: None, r: 3.0, held: vec![] };
+        let far = |q: [f64; 2]| (0..part.pts.len()).map(|i| seg_dist2(q, part.pts[i], part.pts[(i + 1) % part.pts.len()])).fold(f64::MAX, f64::min).sqrt();
+        let along = |a: [f64; 2], b: [f64; 2]| (0..=400).map(|k| far([a[0] + (b[0] - a[0]) * k as f64 / 400.0, a[1] + (b[1] - a[1]) * k as f64 / 400.0])).fold(f64::MAX, f64::min);
+        let op = Op { depth: 5.0, ..contour() };
+        // with nothing known of the stock the path begins half way up the left side, in the thick of it
+        let usual = plan_for(&op, &g, None, None);
+        assert!((usual.paths[0].pts[0][0] + 3.0).abs() < 0.05 && (usual.paths[0].pts[0][1] - 40.0).abs() < 0.5 && bare.gap(usual.leads[0].unwrap().from) < -3.0, "{:?}", usual.paths[0].pts[0]);
+        // (With the radius allowed for in the program the path goes round the tip of the ear, 3 mm off it, and
+        // beginning up there is best of all, with the most room. So for the lead arcs something stands over the
+        // ear, a clamp say, that keeps the tool from coming down any further left than 4.3.)
+        let over = plan_for(&op, &g, None, Some(&bare));
+        assert!((over.paths[0].pts[0][0] - 3.0).abs() < 1.0 && (over.paths[0].pts[0][1] - 85.0).abs() < 0.1 && bare.gap(over.leads[0].unwrap().from) > 2.0, "{:?}", over.paths[0].pts[0]);
+        let open = Open { held: vec![([-1e9, 75.0], [4.3, 1e9])], ..bare.clone() };
+        // lead arcs
+        let p = plan_for(&op, &g, None, Some(&open));
+        let (l, start) = (p.leads[0].unwrap(), p.paths[0].pts[0]);
+        assert!(open.gap(l.from) >= 0.0 && open.gap(l.to) >= 0.0 && (start[1] - 83.0).abs() < 0.05 && start[0] > 6.0, "{l:?} {start:?}");
+        let a = (l.from[1] - l.centre[1]).atan2(l.from[0] - l.centre[0]);
+        let nearest = (0..=400).map(|k| far([l.centre[0] + 3.0 * (a + std::f64::consts::PI * k as f64 / 400.0).cos(), l.centre[1] + 3.0 * (a + std::f64::consts::PI * k as f64 / 400.0).sin()])).fold(f64::MAX, f64::min);
+        assert!(nearest > 3.0 - 0.03 && along(l.to, l.from) > 3.0 - 0.03, "{nearest} {}", along(l.to, l.from));
+        // (and no further along the edge than it need be: the first place the ear is out of reach of)
+        assert!(start[0] < 9.0, "{start:?}");
+        // The control's straight moves, the path being the outline itself (which has no way round the tip of the
+        // ear but a sharp corner: nothing need stand over it). Such a path would begin half way down the right
+        // side (it is begun once for lead arcs, which leaves the left side in two halves, and then again): so
+        // the ear is at the right end of the top edge, and it is the move off the path that passes over it.
+        let part = Chain { pts: vec![[0.0, 0.0], [50.0, 0.0], [60.0, 10.0], [60.0, 80.0], [57.0, 82.0], [54.0, 80.0], [0.0, 80.0]], closed: true };
+        let g = Geometry { chains: vec![part.clone()], ..Default::default() };
+        let far = |q: [f64; 2]| (0..part.pts.len()).map(|i| seg_dist2(q, part.pts[i], part.pts[(i + 1) % part.pts.len()])).fold(f64::MAX, f64::min).sqrt();
+        let along = |a: [f64; 2], b: [f64; 2]| (0..=400).map(|k| far([a[0] + (b[0] - a[0]) * k as f64 / 400.0, a[1] + (b[1] - a[1]) * k as f64 / 400.0])).fold(f64::MAX, f64::min);
+        let op = Op { comp: CutComp::Control, ..op };
+        let usual = plan_for(&op, &g, None, None);
+        assert!((usual.paths[0].pts[0][0] - 60.0).abs() < 0.05 && (usual.paths[0].pts[0][1] - 45.0).abs() < 0.5, "{:?}", usual.paths[0].pts[0]);
+        let p = plan_for(&op, &g, None, Some(&bare));
+        let ((from, to), start) = (p.comp_leads[0].unwrap(), p.paths[0].pts[0]);
+        assert!(bare.gap(from) >= 0.0 && bare.gap(to) >= 0.0 && (start[1] - 80.0).abs() < 0.05 && start[0] > 51.0 && start[0] < 52.5, "{from:?} {to:?} {start:?}");
+        let on = [start[0], start[1] + 3.0];
+        let nearest = along(from, on).min(along(on, to)).min(along(to, from));
+        assert!(nearest > 3.0 - 0.03, "{nearest}");
+    }
+
+    /// Where stock stands well off a part all round there is nowhere to come down in the open, and nothing is
+    /// measured against the part to find that out: a contour is planned as quickly as it was before stock was
+    /// looked at. (Measuring a lead against the outline itself is slow, and a path is tried at a thousand
+    /// places and more: on a part of some thousands of lines that came to seconds.)
+    #[test]
+    fn a_part_deep_in_its_stock_costs_nothing_to_look_round() {
+        let part = Chain { pts: (0..3600).map(|i| [100.0 * (i as f64 * 0.1).to_radians().cos(), 100.0 * (i as f64 * 0.1).to_radians().sin()]).collect(), closed: true };
+        let g = Geometry { chains: vec![part], ..Default::default() };
+        let op = Op { depth: 5.0, ..contour() };
+        let measured = |open: Option<&Open>| {
+            MEASURED.with(|m| m.set(0));
+            let p = plan_for(&op, &g, None, open);
+            (p, MEASURED.with(|m| m.get()))
+        };
+        let (plain, once) = measured(None);
+        // stock 30 mm off the part all round: nowhere is the tool off it
+        let deep = Open { stock: ([-130.0, -130.0], [130.0, 130.0]), bar: None, r: 3.0, held: vec![] };
+        let (looked, twice) = measured(Some(&deep));
+        assert_eq!((&plain.paths[0].pts, &plain.leads), (&looked.paths[0].pts, &looked.leads));
+        // (the lead where the path usually begins is made twice over: once to see how good a place it is)
+        assert!(once > 0 && once < 200 && twice <= 2 * once, "{once} {twice}");
+        // stock flush with the part at its right: the places that might do are measured, and no others
+        let flush = Open { stock: ([-130.0, -130.0], [100.0, 130.0]), bar: None, r: 3.0, held: vec![] };
+        let (moved, thrice) = measured(Some(&flush));
+        assert!(moved.paths[0].pts[0][0] > 100.0 && flush.gap(moved.leads[0].unwrap().from) >= 0.0, "{:?}", moved.paths[0].pts[0]);
+        assert!(thrice < 40 * once, "{once} {thrice}");
     }
 }

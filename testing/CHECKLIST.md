@@ -353,6 +353,20 @@ Check these by hand:
       That is so with **Solid** off as well as on.
 - [ ] On a setup with Turned at 30, press **Solid** and press it again:
       the view does not swing round.
+- [ ] **Solid before any toolpath** (fixed 2026-12-20): on
+      `samples/cube.step` with no toolpaths, press **Solid**: the stock is
+      shown whole, as a block, and a note in the corner of the view says
+      nothing is cut yet. Before, the model went and nothing came in its
+      place. Press **Solid** again: the model is back.
+- [ ] **A Contour's lead arcs off the stock** (fixed 2026-12-20): on
+      `samples/cube.step`, set **Turned** to 30 in **Placement**, and add a
+      Contour round the cube to the full depth with **Lead arcs** at 3. The
+      two arcs are by a corner of the cube that touches the edge of the
+      stock, outside the stock, not against the middle of a side. Press
+      **Solid** and play it: the tool comes down beside the stock at every
+      pass, and no notch is left in any of the four corner pieces. Before,
+      it came straight down into a corner piece at every pass. Set
+      **Turned** back to 0: the arcs are in the middle of a side again.
 - [ ] On `samples/cube.step`, give a Contour of the first setup an outline
       by clicking it, then **Add setup** (it comes bottom up) and give a
       Contour there an outline too. Click the first setup, then the second:

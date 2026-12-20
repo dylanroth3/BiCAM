@@ -308,6 +308,8 @@ struct CamState {
     /// file is read again or its units change, which leave these models the old file's or the old size.
     model_before: Vec<(bicam::cam::mesh::Mesh, bicam::cam::Repicked)>,
     face_marks: Vec<Vec<[f64; 3]>>,
+    /// How the part stood when those edges were marked (see `stands`): they are where it was then.
+    face_marks_at: Option<Stands>,
     /// The steps the job has been through, for undo and redo, and when it was last looked at.
     history: bicam::cam::History,
     history_checked: f64,
@@ -494,6 +496,18 @@ fn left_uncut(notes: &[String], name: &str, k: usize) -> Option<String> {
         let rest = n.strip_prefix(&format!("Not cut: {} ({}): ", name, k + 1))?;
         Some(if rest.starts_with("lifts over") || rest.starts_with("goes round") { "STOCK LEFT UNCUT".to_string() } else { rest.split(", at ").next().unwrap_or(rest).to_uppercase() })
     })
+}
+
+/// How a part stands, for telling whether it still stands so: the setup in hand, the size the File units give it
+/// (as bits, to be compared exactly), and how it is turned and moved.
+type Stands = (usize, u64, Option<([[f64; 3]; 3], [f64; 3])>);
+
+/// Whether a click in the view, with the Draw window's Mouse on `mouse`, is on a line of the setup's own, which
+/// comes after the `drawing`'s outlines and is no outline of the drawing's to change: with Mouse on choosing an
+/// outline (2), trimming (3) or rounding a corner (4). `wire` is the line clicked, if one was. (Rounding was left
+/// out until 2026-12-20: a click on a dovetail's line rounded the nearest corner of the drawing, however far off)
+fn own_line_clicked(mouse: usize, wire: Option<usize>, drawing: usize) -> bool {
+    matches!(mouse, 2..=4) && wire.is_some_and(|k| k >= drawing)
 }
 
 /// What Undo does after the job's drawing or 3D model is read again from its file, said by the Reload button and by
@@ -754,7 +768,7 @@ impl CamState {
         // where the part sits and what it is cut from, worked out from the job's own settings
         job.place();
         job.store_setup();
-        let mut state = Box::new(Self { job, sel: 0, from_program: false, recreate_notes: Vec::new(), stations: Vec::new(), station_summaries: Vec::new(), opened: Vec::new(), station_shown: None, forget: false, kept_turn: None, kept_wire: None, kept_torch: Vec::new(), model_info: None, scan: Default::default(), show_hit: None, look_at: None, pick_zero: false, pick_station: None, station_grid: (2, 1, 0.0, 0.0), pick_axis: 0, axis_said: String::new(), clamp_said: String::new(), hold_cmd: None, hold_lib_open: false, hold_tab: 1, hold_lib_tab: 1, hold_lib_find: String::new(), zero_sets: 0, zero_where: 0, posted: None, notes: Vec::new(), summary: Vec::new(), tab: 0, model: None, model_edges: None, wires: None, pending_scale: None, refit: false, replace: false, post_cmd: None, post_name: String::new(), feed_gain: None, history: Default::default(), history_checked: 0.0, undo_said: None, changes: 0, changes_saved: 0, job_path: None, posted_text: 0, file_checked: -10.0, file_time: None, file_changed: None, file_cmd: None, pick_face: false, face_action: 0, model_before: Vec::new(), face_marks: Vec::new() });
+        let mut state = Box::new(Self { job, sel: 0, from_program: false, recreate_notes: Vec::new(), stations: Vec::new(), station_summaries: Vec::new(), opened: Vec::new(), station_shown: None, forget: false, kept_turn: None, kept_wire: None, kept_torch: Vec::new(), model_info: None, scan: Default::default(), show_hit: None, look_at: None, pick_zero: false, pick_station: None, station_grid: (2, 1, 0.0, 0.0), pick_axis: 0, axis_said: String::new(), clamp_said: String::new(), hold_cmd: None, hold_lib_open: false, hold_tab: 1, hold_lib_tab: 1, hold_lib_find: String::new(), zero_sets: 0, zero_where: 0, posted: None, notes: Vec::new(), summary: Vec::new(), tab: 0, model: None, model_edges: None, wires: None, pending_scale: None, refit: false, replace: false, post_cmd: None, post_name: String::new(), feed_gain: None, history: Default::default(), history_checked: 0.0, undo_said: None, changes: 0, changes_saved: 0, job_path: None, posted_text: 0, file_checked: -10.0, file_time: None, file_changed: None, file_cmd: None, pick_face: false, face_action: 0, model_before: Vec::new(), face_marks: Vec::new(), face_marks_at: None });
         state.placed();
         state
     }
@@ -793,8 +807,25 @@ impl CamState {
         done
     }
 
+    /// How the part stands: in which setup, at what size, and turned and moved how.
+    fn stands(&self) -> Stands {
+        (self.job.active, self.job.scale.to_bits(), self.job.placed_full)
+    }
+
+    /// Mark the edge of a face picked on the model, to show it in the view.
+    fn mark_face(&mut self, edge: Vec<Vec<[f64; 3]>>) {
+        self.face_marks.extend(edge);
+        self.face_marks_at = Some(self.stands());
+    }
+
     /// The part has been placed afresh: everything worked out from where it was is stale.
     fn placed(&mut self) {
+        // (edges marked on the model are where it stood then: in another setup, at another size, or turned or moved,
+        // they would be left behind in the air, and go. Until 2026-12-20 they stayed through a change of the File
+        // units, its Undo and Redo, and a click on another setup, till Clear marks)
+        if !self.face_marks.is_empty() && self.face_marks_at != Some(self.stands()) {
+            self.face_marks.clear();
+        }
         self.model = self.job.geometry.model.clone().map(std::rc::Rc::new);
         self.model_edges = self.model.as_ref().map(|m| std::rc::Rc::new(m.feature_edges(28.0)));
         self.wires = None;
@@ -5513,9 +5544,11 @@ impl App {
             });
             if count > 0 {
                 let k = d.sel;
-                let mid = g.chain_box(k).map_or([0.0, 0.0], |(lo, size)| [lo[0] + size[0] / 2.0, lo[1] + size[1] / 2.0]);
+                // (changes are made to the drawing as it was drawn, which the placed part is worked out from: so about
+                // the outline's middle as drawn. Until 2026-12-20 it was the middle of the outline as placed, and
+                // with the part turned or its zero moved the outline went somewhere else as it turned)
+                let mid = state.job.drawn_middle(k);
                 let closed = g.chains[k].closed;
-                // (changes are made to the drawing as it was drawn, which the placed part is worked out from)
                 egui::Grid::new("draw_change").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
                     if ui.button("Move").on_hover_text("Move the chosen outline by this much").clicked() {
                         let by = d.shift;
@@ -8166,9 +8199,7 @@ impl App {
                     if snap > 1e-9 { [(p[0] / snap).round() * snap, (p[1] / snap).round() * snap] } else { p }
                 };
                 d.hover = r.hover_at.map(&land);
-                // (a line of the setup's own, after the drawing's outlines, is no outline of the drawing's to change)
-                let own_line = r.clicked_wire.is_some_and(|k| k >= c.job.drawing_len());
-                if own_line && matches!(d.mouse, 2 | 3) {
+                if own_line_clicked(d.mouse, r.clicked_wire, c.job.drawing_len()) {
                     d.said = "That line is the setup's own, not the drawing's: the Draw window does not change it".to_string();
                 } else if d.mouse == 2 {
                     if let Some(k) = r.clicked_wire {
@@ -8396,7 +8427,7 @@ impl App {
                                 }
                                 _ => String::new(),
                             };
-                            c.face_marks.extend(face.edge);
+                            c.mark_face(face.edge);
                             c.tab = 1;
                             // (the drawing has new outlines: the view's copy of it is made again)
                             c.wires = None;
@@ -15401,6 +15432,54 @@ mod draw_tests {
         assert!(s.undo(true));
         assert!((s.job.scale - 25.4).abs() < 1e-12 && (across(&s) - 25.4 * 25.4).abs() < 0.05, "{}", across(&s));
         assert!(s.model_before.is_empty());
+    }
+
+    /// The edges marked of a face picked go when the part no longer stands as it did: at another size, with the
+    /// change of size undone or done again, and in another setup. A change that leaves the part where it is keeps
+    /// them. Until 2026-12-20 they stayed where the part had been, till Clear marks.
+    #[test]
+    fn the_edges_marked_of_a_face_go_when_the_part_stands_otherwise() {
+        let cube = bicam::cam::step::load(include_str!("../samples/cube.step")).unwrap().mesh;
+        let mut job = bicam::cam::Job { geometry: bicam::cam::mesh::geometry(cube), ..Default::default() };
+        job.place();
+        let mut s = CamState::new(job);
+        let edge = || vec![vec![[0.0, 0.0, 25.4], [25.4, 0.0, 25.4], [25.4, 25.4, 25.4]]];
+        s.mark_face(edge());
+        // placed again as it stands, and a setting changed and undone: they stay
+        s.placed();
+        s.history.note(&mut s.job);
+        s.job.clearance += 1.0;
+        s.history.note(&mut s.job);
+        assert!(s.undo(false));
+        assert_eq!(s.face_marks.len(), 1);
+        // the File units, their Undo and their Redo: each leaves the part another size
+        s.history.note(&mut s.job);
+        s.set_units(25.4);
+        s.history.note(&mut s.job);
+        assert!(s.face_marks.is_empty(), "the File units");
+        s.mark_face(edge());
+        assert!(s.undo(false) && s.face_marks.is_empty(), "Undo of the File units");
+        s.mark_face(edge());
+        assert!(s.undo(true) && s.face_marks.is_empty(), "Redo of the File units");
+        // another setup
+        s.mark_face(edge());
+        s.job.add_setup();
+        s.placed();
+        assert!(s.face_marks.is_empty(), "another setup");
+    }
+
+    /// A click on a line of the setup's own is left alone by the Draw window with its Mouse on choosing, trimming
+    /// or rounding a corner; a click on an outline of the drawing's, or on nothing, is not. Rounding was left out
+    /// until 2026-12-20.
+    #[test]
+    fn a_click_on_a_setups_own_line_is_left_alone_by_the_draw_window() {
+        // (a drawing of 3 outlines: the lines of the setup's own are 3 and after)
+        for mouse in [2, 3, 4] {
+            assert!(own_line_clicked(mouse, Some(3), 3) && own_line_clicked(mouse, Some(5), 3), "mouse {mouse}");
+            assert!(!own_line_clicked(mouse, Some(2), 3) && !own_line_clicked(mouse, None, 3), "mouse {mouse}");
+        }
+        // (placing shapes, or off: a click is no click on a line)
+        assert!(!own_line_clicked(1, Some(3), 3) && !own_line_clicked(0, Some(3), 3));
     }
 
     /// Choosing the file's units lets go of the models kept for Undo model change, which are the size the old units

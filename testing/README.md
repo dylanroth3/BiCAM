@@ -12,9 +12,9 @@ program, not for cutting metal.
 
 | File | For |
 |---|---|
-| `BiCAM-0.1.0-x86_64.AppImage` | Linux. Make it executable and run it. `--install` puts it in the menu with its icon. |
-| `bicam-0.1.0-windows-x86_64.exe` | Windows, the program by itself. Cross-built on Linux; never run on Windows. |
-| `BiCAM-0.1.0-windows-x86_64.zip` | Windows, the program with the guide and the samples. |
+| `BiCAM-0.2.0-x86_64.AppImage` | Linux. Make it executable and run it. `--install` puts it in the menu with its icon. |
+| `bicam-0.2.0-windows-x86_64.exe` | Windows, the program by itself. Cross-built on Linux; never run on Windows. |
+| `BiCAM-0.2.0-windows-x86_64.zip` | Windows, the program with the guide and the samples. |
 | `MAC.md` | Why there is no Mac `.dmg` here, and how to build one on a Mac. |
 
 ## programs: NC programs to open

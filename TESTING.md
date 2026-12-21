@@ -370,13 +370,15 @@ Check these by hand:
 - [ ] **Lead arcs and the machine's vice** (fixed 2026-12-20): on
       `samples/cube.step`, set the Stock's **Extra on sides** to 8 and
       **Turned** to 90 in **Placement**, and add a Contour round the cube
-      20 deep with **Lead arcs** at 10. The two arcs are at the front of
-      the cube, out past the front edge of the stock. Open **Machine**,
-      tick **Check the job against this machine** and **A vice**: the arcs
-      are now at the right of the cube, between the jaws, and nothing
-      under the list says the tool runs into a jaw. Set the Contour's
-      depth to 12, which stops above the jaws: the arcs are at the front
-      again.
+      20 deep with **Lead arcs** at 10. The two arcs are out past one
+      edge of the stock (the part is shown as it was drawn and the axes
+      turned, so go by the stock, not by front and right). Open
+      **Machine**, tick **Check the job against this machine** and **A
+      vice**: the vice is drawn with a jaw against that edge and one
+      against the edge opposite, the arcs have moved to an edge with no
+      jaw, between the jaws, and nothing under the list says the tool
+      runs into a jaw. Set the Contour's depth to 12, which stops above
+      the jaws: the arcs are back at the first edge.
 - [ ] On `samples/cube.step`, give a Contour of the first setup an outline
       by clicking it, then **Add setup** (it comes bottom up) and give a
       Contour there an outline too. Click the first setup, then the second:

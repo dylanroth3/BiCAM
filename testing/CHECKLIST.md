@@ -367,6 +367,16 @@ Check these by hand:
       pass, and no notch is left in any of the four corner pieces. Before,
       it came straight down into a corner piece at every pass. Set
       **Turned** back to 0: the arcs are in the middle of a side again.
+- [ ] **Lead arcs and the machine's vice** (fixed 2026-12-20): on
+      `samples/cube.step`, set the Stock's **Extra on sides** to 8 and
+      **Turned** to 90 in **Placement**, and add a Contour round the cube
+      20 deep with **Lead arcs** at 10. The two arcs are at the front of
+      the cube, out past the front edge of the stock. Open **Machine**,
+      tick **Check the job against this machine** and **A vice**: the arcs
+      are now at the right of the cube, between the jaws, and nothing
+      under the list says the tool runs into a jaw. Set the Contour's
+      depth to 12, which stops above the jaws: the arcs are at the front
+      again.
 - [ ] On `samples/cube.step`, give a Contour of the first setup an outline
       by clicking it, then **Add setup** (it comes bottom up) and give a
       Contour there an outline too. Click the first setup, then the second:
